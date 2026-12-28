@@ -12,7 +12,7 @@ import copy
 import types
 from llm_bench_utils.hook_common import get_bench_hook
 from llm_bench_utils.hook_forward import MeanStdPair, RawImGenPerfMetrics
-from llm_bench_utils.model_utils import get_version_in_format_to_pars
+from llm_bench_utils.model_utils import get_version_in_format_to_pars, resolve_model_dir
 from llm_bench_utils.config_class import UseCaseSpeech2Text, UseCaseTextGen, UseCaseTextReranker, PA_ATTENTION_BACKEND
 from llm_bench_utils.tts_utils import (
     is_kokoro_model_id,
@@ -115,10 +115,7 @@ def create_text_gen_model(model_path, device, memory_data_collector, **kwargs):
     use_case = kwargs['use_case']
     model_class = use_case.ov_cls
     token_class = use_case.tokenizer_cls
-    model_path = Path(model_path)
-    # specify the model path
-    if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+    model_path = resolve_model_dir(model_path)
 
     ov_config = kwargs['config']
 
@@ -932,10 +929,7 @@ def create_text_embeddings_model(model_path, device, memory_data_collector, **kw
 
 
 def create_image_text_gen_model(model_path, device, memory_data_collector, **kwargs):
-    model_path = Path(model_path)
-    # specify the model path
-    if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+    model_path = resolve_model_dir(model_path)
 
     ov_config = kwargs['config']
 
@@ -1047,10 +1041,7 @@ def create_optimum_omni_text_2_speech_model(
 
 
 def create_text_2_speech_model(model_path, device, memory_data_collector, **kwargs):
-    model_path = Path(model_path)
-    # specify the model path
-    if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+    model_path = resolve_model_dir(model_path)
 
     ov_config = kwargs['config']
 
@@ -1437,8 +1428,7 @@ def create_genai_text_reranker_model(
 
 
 def create_text_reranker_model(model_path: Path, device: str, memory_monitor, **kwargs):
-    if model_path.name.endswith('xml'):
-        model_path = model_path.parents[2]
+    model_path = resolve_model_dir(model_path)
 
     ov_config = kwargs['config']
 

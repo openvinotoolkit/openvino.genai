@@ -33,6 +33,7 @@ from test_speculative_decoding import (
     VLM_TARGET_PAIRS,
     _greedy_config,
     _target_ids,
+    _vlm_pipeline,
     model_pair,  # noqa: F401
 )
 from test_vlm_pipeline import (
@@ -119,21 +120,30 @@ def test_vlm_prefix_caching_without_explicit_assistant_tokens(model_pair, cat_te
 
 
 @pytest.mark.parametrize("model_pair", [QWEN35_DFLASH], indirect=True)
-def test_vlm_sampling_on_linear_attention_target_rejects_prefix_caching(model_pair, cat_tensor):
-    # With prefix caching, a target with linear-attention state verifies greedy requests only.
-    prefix_config = SchedulerConfig()
-    prefix_config.enable_prefix_caching = True
-    ov_pipe = VLMPipeline(
-        model_pair.target_path,
-        "CPU",
-        draft_model=draft_model(model_pair.draft_path, "CPU"),
-        scheduler_config=prefix_config,
-    )
-    generation_config = _setup_generation_config(ov_pipe, max_new_tokens=8, do_sample=True)
-    generation_config.num_assistant_tokens = 3
+def test_vlm_sampling_on_linear_attention_target_reuses_prefix(model_pair, cat_tensor):
+    def pipeline(enabled):
+        scheduler = SchedulerConfig()
+        scheduler.enable_prefix_caching = enabled
+        scheduler.cache_interval_multiplier = 1
+        return _vlm_pipeline(model_pair, scheduler)
 
-    with pytest.raises(RuntimeError, match="set enable_prefix_caching to false"):
-        ov_pipe.generate(PROMPTS[2], images=[cat_tensor], generation_config=generation_config)
+    pipe = pipeline(True)
+    config = _setup_generation_config(pipe, max_new_tokens=16, ignore_eos=True, do_sample=True)
+    config.num_assistant_tokens = 3
+    config.rng_seed = 5
+
+    def generate(pipeline):
+        result = pipeline.generate(PROMPTS[2], images=[cat_tensor], generation_config=config)
+        assert result.extended_perf_metrics.get_num_draft_tokens() > 0
+        return result
+
+    # Use the same drafter as the reference: target-only sampling consumes different random draws.
+    reference = generate(pipeline(False))
+    cold = generate(pipe)
+    warm = generate(pipe)
+    assert cold.perf_metrics.get_num_prefix_cache_hit_tokens() == 0
+    assert warm.perf_metrics.get_num_prefix_cache_hit_tokens() > 0
+    assert warm.texts == cold.texts == reference.texts
 
 
 @pytest.mark.parametrize("model_pair", [QWEN3_DFLASH], indirect=True)
