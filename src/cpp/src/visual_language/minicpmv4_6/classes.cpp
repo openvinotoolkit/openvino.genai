@@ -126,18 +126,10 @@ std::vector<int64_t> grouping_index(int h, int w, int kernel_h, int kernel_w) {
 
 } // namespace
 
-VisionEncoderMiniCPMV4_6::VisionEncoderMiniCPMV4_6(
-    const std::filesystem::path& model_dir,
-    const std::string& device,
-    const ov::AnyMap properties) :
-    VisionEncoder(model_dir, device, properties) {}
-
-VisionEncoderMiniCPMV4_6::VisionEncoderMiniCPMV4_6(
-    const ModelsMap& models_map,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    VisionEncoder(models_map, config_dir_path, device, device_config) {}
+VisionEncoderMiniCPMV4_6::VisionEncoderMiniCPMV4_6(const VLMModelSource& source,
+                                                   const std::string& device,
+                                                   const ov::AnyMap properties)
+    : VisionEncoder(source, device, properties) {}
 
 void VisionEncoderMiniCPMV4_6::update_vision_config(const VLMConfig& vlm_config) {
     m_processor_config.image_size = vlm_config.vision_config_image_size;
@@ -285,24 +277,12 @@ EncodedImage VisionEncoderMiniCPMV4_6::encode(const ov::Tensor& image, const ov:
     return encoded;
 }
 
-InputsEmbedderMiniCPMV4_6::InputsEmbedderMiniCPMV4_6(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-    static_cast<VisionEncoderMiniCPMV4_6&>(*m_vision_encoder).update_vision_config(m_vlm_config);
-}
-
-InputsEmbedderMiniCPMV4_6::InputsEmbedderMiniCPMV4_6(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
+InputsEmbedderMiniCPMV4_6::InputsEmbedderMiniCPMV4_6(const VLMConfig& vlm_config,
+                                                     const VLMModelSource& source,
+                                                     const Tokenizer& tokenizer,
+                                                     const std::string& device,
+                                                     const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
     static_cast<VisionEncoderMiniCPMV4_6&>(*m_vision_encoder).update_vision_config(m_vlm_config);
 }
 

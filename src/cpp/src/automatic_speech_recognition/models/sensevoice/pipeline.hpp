@@ -41,6 +41,9 @@ private:
     size_t m_max_batch = std::numeric_limits<size_t>::max();
     size_t m_padded_frames = 0;
     size_t m_max_window_samples = std::numeric_limits<size_t>::max();
+    // Without a mask, audio is padded with silence to `m_padded_frames` frames, whose features are extracted once.
+    bool m_mask_padding = true;
+    ov::Tensor m_silence_features;
 };
 
 }  // namespace ov::genai

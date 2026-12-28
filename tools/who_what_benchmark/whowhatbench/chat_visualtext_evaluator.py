@@ -38,7 +38,9 @@ full_chat_types = [
     "qwen3_vl",
     "qwen3_5",
     "qwen3_5_moe",
+    "qwen4",
     "qwen4_exp",
+    "qwen4_moe",
     "llava_next",
     "llava-qwen2",
     "qwen3_omni",
@@ -252,14 +254,19 @@ class ChatVisualTextEvaluator(TextEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_folder)
+        if self.num_samples is not None:
+            predictions = predictions.iloc[: self.num_samples]
+        compared_rows = min(len(self.gt_data), len(predictions))
+        gt_data = self.gt_data.iloc[:compared_rows]
+        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
         # gt_data/predictions contains path to the prompts/answers, let's collect text
-        gt_data_text = self.read_data_to_evaluation_scores(self.gt_data)
-        predictions_text = self.read_data_to_evaluation_scores(self.predictions)
+        gt_data_text = self.read_data_to_evaluation_scores(gt_data)
+        predictions_text = self.read_data_to_evaluation_scores(predictions)
 
         if self.similarity:
             metric_dict, metric_per_question = self.similarity.evaluate(gt_data_text, predictions_text)
@@ -297,7 +304,7 @@ class ChatVisualTextEvaluator(TextEvaluator):
 
         data_path = custom_path or files("whowhatbench.prompts").joinpath(self.CHAT_PROMPTS_FILE)
         data = []
-        with open(data_path) as input_file:
+        with open(data_path, encoding="utf-8") as input_file:
             data = json.load(input_file)
 
         def_chat_inputs = []

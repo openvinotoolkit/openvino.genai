@@ -1054,18 +1054,16 @@ ov::Tensor VisionEncoderMiniCPM::resample(const ov::Tensor& encoded_image,
     return res;  // [N, query_num, new_hidden_size]
 }
 
-VisionEncoderMiniCPM::VisionEncoderMiniCPM(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties)
-    : VisionEncoder{model_dir, device, properties},
-      m_padding_mask_value{get_resampler_padding_mask_value(model_dir)} {
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(model_dir, "config.json");
+VisionEncoderMiniCPM::VisionEncoderMiniCPM(const VLMModelSource& source,
+                                           const std::string& device,
+                                           const ov::AnyMap properties)
+    : VisionEncoder{source, device, properties},
+      m_padding_mask_value{get_resampler_padding_mask_value(source.get_config_dir())} {
+    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
     OPENVINO_ASSERT(m_vlm_config.query_num > 0,
                     "MiniCPM query_num must be positive, got ", m_vlm_config.query_num, ".");
-    auto compiled_model = utils::singleton_core().compile_model(
-        model_dir / "openvino_resampler_model.xml", device,
-        utils::get_model_properties(properties, "resampler", device));
+    auto compiled_model =
+        source.compile_model("resampler", device, utils::get_model_properties(properties, "resampler", device));
     ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM resampler model");
     m_ireq_queue_resampler = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         compiled_model.get_property(ov::optimal_number_of_infer_requests),
@@ -1075,46 +1073,11 @@ VisionEncoderMiniCPM::VisionEncoderMiniCPM(
     m_pos_embed_cache = get_2d_sincos_pos_embed(m_vlm_config.hidden_size, {70, 70});
 }
 
-VisionEncoderMiniCPM::VisionEncoderMiniCPM(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config)
-    : VisionEncoder{models_map, config_dir_path, device, device_config},
-      m_padding_mask_value{get_resampler_padding_mask_value(config_dir_path)} {
-    const auto& resampler_model = utils::get_model_weights_pair(models_map, "resampler").first;
-    const auto& resampler_weights = utils::get_model_weights_pair(models_map, "resampler").second;
-    m_vlm_config = utils::from_config_json_if_exists<VLMConfig>(config_dir_path, "config.json");
-    OPENVINO_ASSERT(m_vlm_config.query_num > 0,
-                    "MiniCPM query_num must be positive, got ", m_vlm_config.query_num, ".");
-    auto compiled_model = utils::singleton_core().compile_model(
-        resampler_model, resampler_weights, device,
-        utils::get_model_properties(device_config, "resampler", device));
-    ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM resampler model");
-    m_ireq_queue_resampler = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-        compiled_model.get_property(ov::optimal_number_of_infer_requests),
-        [&compiled_model]() -> ov::InferRequest {
-            return compiled_model.create_infer_request();
-        }); 
-    m_pos_embed_cache = get_2d_sincos_pos_embed(m_vlm_config.hidden_size, {70, 70});
-}
-
-
-InputsEmbedderMiniCPM::InputsEmbedderMiniCPM(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {}
-
-InputsEmbedderMiniCPM::InputsEmbedderMiniCPM(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {}
+InputsEmbedderMiniCPM::InputsEmbedderMiniCPM(const VLMConfig& vlm_config,
+                                             const VLMModelSource& source,
+                                             const Tokenizer& tokenizer,
+                                             const std::string& device,
+                                             const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {}
 
 } // namespace ov::genai

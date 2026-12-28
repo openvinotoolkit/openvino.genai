@@ -33,12 +33,7 @@ public:
         size_t pooling_w = 2;
     };
 
-    VisionEncoderMolmo2(const std::filesystem::path& model_dir, const std::string& device, const ov::AnyMap properties);
-
-    VisionEncoderMolmo2(const ModelsMap& models_map,
-                        const std::filesystem::path& config_dir_path,
-                        const std::string& device,
-                        const ov::AnyMap properties);
+    VisionEncoderMolmo2(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 
@@ -63,20 +58,11 @@ private:
 /// so the language model can apply bidirectional attention between them at prefill.
 class InputsEmbedderMolmo2 : public InputsEmbedder::IInputsEmbedder {
 public:
-    InputsEmbedderMolmo2(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config);
-
-    InputsEmbedderMolmo2(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderMolmo2(const VLMConfig& vlm_config,
+                         const VLMModelSource& source,
+                         const Tokenizer& tokenizer,
+                         const std::string& device,
+                         const ov::AnyMap device_config);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
 

@@ -7,17 +7,23 @@
 #include <algorithm>
 #include <variant>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <regex>
 
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/genai/text_streamer.hpp"
@@ -339,6 +345,9 @@ std::tuple<std::shared_ptr<ov::Node>, int64_t> find_llm_matmul(const std::shared
         }
     }
     auto last_node = logits_output.get_node()->input_value(0).get_node_shared_ptr();
+    if (ov::as_type_ptr<ov::op::v0::Concat>(last_node) &&
+        last_node->get_rt_info().count(gguf_utils::LOGITS_VOCAB_EXTENSION))
+        last_node = last_node->input_value(0).get_node_shared_ptr();
     std::shared_ptr<ov::Node> matmul = ov::as_type_ptr<ov::op::v0::MatMul>(last_node);
 
     // in case of PA all tokens are moved to batch dimension and we have to slice / gather accordingly
@@ -380,6 +389,29 @@ std::tuple<std::shared_ptr<ov::Node>, int64_t> find_llm_matmul(const std::shared
         }
     }
     return std::make_tuple(matmul, slice_gather_dim);
+}
+
+std::shared_ptr<ov::Node> last_token_pooling(const ov::Output<ov::Node>& hidden_states,
+                                             const ov::Output<ov::Node>& attention_mask,
+                                             bool left_padding) {
+    auto axis_1 = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+
+    // shortcut for left padding. We can slice last token directly
+    if (left_padding) {
+        auto start = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1});
+        auto stop = std::make_shared<ov::op::v0::Constant>(ov::element::i64,
+                                                           ov::Shape{1},
+                                                           std::vector<int64_t>{std::numeric_limits<int64_t>::max()});
+        auto step = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+        auto slice = std::make_shared<ov::op::v8::Slice>(hidden_states, start, stop, step, axis_1);
+        return std::make_shared<ov::op::v15::Squeeze>(slice, axis_1);
+    }
+
+    auto reduce_sum = std::make_shared<ov::op::v1::ReduceSum>(attention_mask, axis_1);
+    auto subtract_1 = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+    auto subtract = std::make_shared<ov::op::v1::Subtract>(reduce_sum, subtract_1);
+
+    return std::make_shared<ov::op::v8::Gather>(hidden_states, subtract, axis_1, 1);
 }
 
 void apply_slice_before_matmul_transformation(std::shared_ptr<ov::Model> model) {
@@ -1190,7 +1222,7 @@ ov::Tensor merge_text_and_image_embeddings_llava(const ov::Tensor& input_ids, ov
     auto text_embeds_data = text_embeds.data<float>();
     const float* text_embeds_end = text_embeds_data + text_embeds_seq_length * hidden_size;
 
-    // Copy in reversed order because a tokenizer may truncate the input removing the prefix.
+    // Match retained image slots from the end so left-truncated images use their corresponding final embedding rows.
     for (auto image_embed_it = image_embeds.rbegin(); image_embed_it != image_embeds.rend(); ++image_embed_it) {
         for (; token_offset != -1; --token_offset) {
             if (input_ids_data[token_offset] == image_token_id) {
@@ -1208,14 +1240,14 @@ ov::Tensor merge_text_and_image_embeddings_llava(const ov::Tensor& input_ids, ov
         }
         size_t n_tokens = std::min(image_embed_it->get_shape().at(1), size_t(token_offset - changed_token_offset));
         size_t n_floats = n_tokens * hidden_size;
-        auto text_embeds_idx = text_embeds_data + (changed_token_offset + 1) * hidden_size;
+        auto text_embeds_idx = text_embeds_data + (static_cast<size_t>(token_offset) + 1 - n_tokens) * hidden_size;
         OPENVINO_ASSERT(text_embeds_idx + n_floats <= text_embeds_end);
         std::copy_n(
             image_embed_it->data<const float>() + image_embed_it->get_size() - n_floats,
             n_floats,
             text_embeds_idx
         );
-        token_offset -= n_tokens + 1;
+        token_offset -= static_cast<int>(n_tokens);
     }
     // text_embeds is bound to infer request that can be used by another thread after leaving embeddings calculation scope
     // so we need to return a copy to make sure data does not get corrupted

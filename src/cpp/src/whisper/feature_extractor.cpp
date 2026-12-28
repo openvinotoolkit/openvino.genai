@@ -419,9 +419,14 @@ WhisperFeatures mel_spectrogram_convert_audio(const std::vector<float>& raw_spee
     features.n_active_frames = (raw_speech.size()) / hop_length;
     features.data.resize(features.feature_size * features.n_frames);
 
+    const size_t raw_end = reflect_pad_size + raw_speech.size();
+
+    // Skip the tail only when the right reflection contains zeros alone.
+    const size_t n_active_samples = raw_end < minimum_length ? raw_end : padded_raw_speech.size();
+
     run_log_mel_workers(hann,
                         padded_raw_speech,
-                        raw_speech.size() + reflect_pad_size,
+                        static_cast<int>(n_active_samples),
                         n_fft,
                         hop_length,
                         n_threads,

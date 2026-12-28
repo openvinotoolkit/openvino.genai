@@ -294,15 +294,13 @@ def get_speech_files(args):
         speech_args["prompt_file"] = [str(default_prompt_file)]
         log.info(f"Default speech prompt file is used: {default_prompt_file}")
 
-    output_data_list, is_json_data = model_utils.get_param_from_file(speech_args, "media")
+    output_data_list, is_json_data, sources = model_utils.get_param_from_file(speech_args, "media")
     if is_json_data is True:
         speech_param_list = parse_json_data.parse_speech_json_data(output_data_list)
         if len(speech_param_list) > 0:
-            for speech_file in speech_param_list:
-                if speech_args["prompt_file"] is not None and len(speech_args["prompt_file"]) > 0:
-                    speech_file["media"] = model_utils.resolve_media_file_path(
-                        speech_file.get("media"), speech_args["prompt_file"][0]
-                    )
+            for speech_file, source in model_utils.with_prompt_files(speech_param_list, sources):
+                if source:
+                    speech_file["media"] = model_utils.resolve_media_file_path(speech_file.get("media"), source)
                     if not str(speech_file["media"]).startswith(("http://", "https://")):
                         speech_file["media"] = Path(speech_file["media"])
                 speech_file_list.append(speech_file)

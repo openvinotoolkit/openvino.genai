@@ -8,8 +8,6 @@
 
 #include <openvino/runtime/properties.hpp>
 
-#include "openvino/genai/visibility.hpp"
-
 namespace ov::genai {
 
 enum class VLMModelType {
@@ -28,7 +26,9 @@ enum class VLMModelType {
     QWEN3_VL,
     QWEN3_5,
     QWEN3_5_MOE,
+    QWEN4,
     QWEN4_EXP,
+    QWEN4_MOE,
     GEMMA3,
     GEMMA3N,
     GEMMA4,
@@ -159,8 +159,8 @@ public:
     /// @brief DeepStack visual indexes for Qwen3-VL model.
     std::vector<size_t> vision_config_deepstack_visual_indexes;
 
-    // qwen4_exp specific config
-    /// @brief EOS token ID for qwen4_exp model.
+    // qwen4 specific config
+    /// @brief EOS token ID for qwen4 model.
     int64_t text_config_eos_token_id = -1;
 
     // Qwen3-Omni specific config

@@ -315,3 +315,26 @@ def test_dynamic_whisper_stateful_generation_compare_with_cpu(model_descr, sampl
     expected, actual_out = get_results_cpu_npu_dynamic(model_path, sample_from_dataset)
 
     compare_results_with_assert(expected, actual_out)
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_dynamic_whisper_stateful_pipeline_from_blob(model_descr, sample_from_dataset, tmp_path):
+    model_id, model_path = load_and_save_whisper_model(model_descr, stateful=True)
+
+    cpu_pipe = ov_genai.WhisperPipeline(model_path, "CPU")
+    expected = cpu_pipe.generate(sample_from_dataset)
+
+    blob_path = tmp_path / "compiled_model.blob"
+
+    export_config = {"EXPORT_BLOB": "YES", "BLOB_PATH": str(blob_path), "CACHE_MODE": "OPTIMIZE_SPEED"}
+    export_config |= dynamic_config
+    export_pipe = ov_genai.WhisperPipeline(model_path, "NPU", **export_config)
+    compare_results_with_assert(expected, export_pipe.generate(sample_from_dataset))
+    del export_pipe
+
+    assert blob_path.is_file() and blob_path.stat().st_size > 0, "Blob was not exported"
+
+    import_config = {"BLOB_PATH": str(blob_path)} | dynamic_config
+    import_pipe = ov_genai.WhisperPipeline(model_path, "NPU", **import_config)
+    compare_results_with_assert(expected, import_pipe.generate(sample_from_dataset))
