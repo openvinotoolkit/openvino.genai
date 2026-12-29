@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import re
 
 import pandas as pd
 import yaml
@@ -26,6 +27,8 @@ from .inputs_preprocessors import MODEL_TYPE_TO_CLS_MAPPING
 
 DEF_VIDEO_FRAMES_AMOUNT = 10
 DEF_VIDEO_FRAMES_AMOUNT_GEMMA4 = 32
+# Path produced by ArtifactsManager.store() for prompts stored as MetricStorageKind.TEXT_FILE
+PROMPT_FILE_PATH_PATTERN = re.compile(r"(?:^|[/\\])sample_(\d{5,})[/\\]prompts_\d+\.txt\Z")
 
 
 @register_evaluator("visual-text", "visual-video-text", "visual-text-only")
@@ -84,10 +87,29 @@ class VisualTextEvaluator(TextEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, self.generation_config)
-        self.predictions = predictions
+
+        def has_file_prompts(prompts):
+            if len(prompts) == 0 or not isinstance(prompts.iloc[0], str):
+                return False
+            prompt = prompts.iloc[0]
+            return PROMPT_FILE_PATH_PATTERN.search(prompt) is not None
 
         # Align gt_data with predictions (handles skipped prompts)
-        self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+        gt_is_file = has_file_prompts(self.gt_data["prompts"])
+        pred_is_file = has_file_prompts(predictions["prompts"])
+        if gt_is_file and pred_is_file:
+            gt_ids = self.gt_data["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False)
+            pred_ids = predictions["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False)
+            self.gt_data = self.gt_data[gt_ids.isin(pred_ids)]
+            predictions = predictions[pred_ids.isin(gt_ids)]
+        elif gt_is_file or pred_is_file:
+            # Text and path prompts can't be matched, so compare by position
+            num_rows = min(len(self.gt_data), len(predictions))
+            self.gt_data = self.gt_data.iloc[:num_rows]
+            predictions = predictions.iloc[:num_rows]
+        else:
+            self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+        self.predictions = predictions
 
         all_metrics_per_prompt = {}
         all_metrics = {}
@@ -157,6 +179,12 @@ class VisualTextEvaluator(TextEvaluator):
                 preprocess_inputs = MODEL_TYPE_TO_CLS_MAPPING_OPT[model.config.model_type].preprocess_inputs
             inputs = preprocess_inputs(prompt, image, processor, tokenizer, config=model.config, video=video)
             input_ids_len = inputs["input_ids"].shape[-1]
+
+            # generate() rejects unknown kwargs that the model doesn't use (such as video_metadata).
+            # Removing this from inputs, as remote-code Qwen4VLProcessor returns `video_metadata` by default.
+            # HF discussion: https://huggingface.co/Qwen/Qwen4-35B-A3B/discussions/205
+            inputs.pop("video_metadata", None)
+
             # videochat_flash_qwen expects "inputs" instead of "input_ids" and requires "modalities" field to be set
             if model.config.model_type == "videochat_flash_qwen":
                 inputs["inputs"] = inputs.pop("input_ids")
@@ -221,6 +249,9 @@ class VisualTextEvaluator(TextEvaluator):
             else:
                 input_data = prepare_default_data_video(self.num_samples, self.frames_num)
             data = pd.DataFrame.from_dict(input_data)
+
+        if self.num_samples is not None:
+            data = data.iloc[: self.num_samples]
 
         # Skip prompts that cause issues for specific models
         self._skip_prompts_for_model(data, model)

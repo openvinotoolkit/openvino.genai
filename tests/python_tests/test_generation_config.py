@@ -47,6 +47,9 @@ configs = [
     dict(max_new_tokens=1, do_sample=True, min_p=0.05),  # typical value
     dict(max_new_tokens=1, do_sample=True, min_p=0.1),
     dict(max_new_tokens=1, do_sample=True, top_k=40, top_p=0.95, min_p=0.05),  # combined
+    dict(max_new_tokens=1, no_repeat_ngram_size=2),
+    dict(max_new_tokens=1, do_sample=True, no_repeat_ngram_size=2),
+    dict(max_new_tokens=1, no_repeat_ngram_size=0),  # 0 disables the n-gram ban, as in Hugging Face
     # parameters requiring multinomial are ignored when do_sample=False
     dict(max_new_tokens=1, top_k=1), # requires do_sample=True
     dict(max_new_tokens=1, top_p=0.5), # requires do_sample=True
@@ -60,7 +63,6 @@ configs = [
     dict(max_new_tokens=1, num_beams=4, no_repeat_ngram_size=2),
     # parameters requiring beam search are ignored when num_beams == 1
     dict(max_new_tokens=1, num_beam_groups=2), # requiring beam search
-    dict(max_new_tokens=1, no_repeat_ngram_size=2), # requiring beam search
     dict(max_new_tokens=1, diversity_penalty=1.0), # requiring beam search
     dict(max_new_tokens=1, length_penalty=2), # requiring beam search
     # assistant generation
@@ -180,6 +182,9 @@ invalid_configs = [
         tree_depth=1,
         reasoning_config=ReasoningConfig(budget=5, end_token_id=1),
     ),  # tree search (EAGLE) is unsupported
+    dict(
+        max_new_tokens=10, num_assistant_tokens=2, branching_factor=2, tree_depth=1, no_repeat_ngram_size=2
+    ),  # 'no_repeat_ngram_size' is not supported by tree search (EAGLE)
     # TODO: add tests for invalid properties
 ]
 @pytest.mark.parametrize("generation_config_kwargs", invalid_configs)
