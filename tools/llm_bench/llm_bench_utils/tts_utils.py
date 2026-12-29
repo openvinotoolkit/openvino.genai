@@ -120,9 +120,9 @@ def get_tts_sample_rate(args):
 
 
 def get_qwen3_tts_variant(model_id_or_path):
-    model_path = Path(str(model_id_or_path))
-    if model_path.name.endswith("xml"):
-        model_path = model_path.parents[2]
+    from llm_bench_utils.model_utils import resolve_model_dir
+
+    model_path = resolve_model_dir(model_id_or_path)
 
     config_path = model_path / "config.json"
     config = None
