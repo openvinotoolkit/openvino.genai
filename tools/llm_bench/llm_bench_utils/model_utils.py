@@ -166,8 +166,17 @@ def resolve_model_dir(model_path: str | Path) -> Path:
 
 
 def is_pa_supported():
-    # shortcut: detects only Apple Silicon; GenAI also rejects other ARM64 builds without SVE
-    return not (platform.system() == "Darwin" and platform.machine() == "arm64")
+    # same rule as is_paged_attention_available() in src/cpp/src/utils.cpp
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return True
+    if machine in ("aarch64", "arm64") and platform.system() == "Linux":
+        try:
+            with open("/proc/cpuinfo") as f:
+                return any(line.startswith("Features") and "sve" in line.split() for line in f)
+        except OSError:
+            return False
+    return False
 
 
 def set_default_param_for_ov_config(ov_config):
