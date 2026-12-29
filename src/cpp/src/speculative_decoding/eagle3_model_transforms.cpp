@@ -505,7 +505,8 @@ void apply_eagle3_attention_mask_transform(std::shared_ptr<ov::Model>& model) {
         auto& add_op = masked_sources[source];
         if (!add_op) {
             add_op = std::make_shared<ov::op::v1::Add>(source, eagle_tree_mask_param->output(0));
-            add_op->set_friendly_name("eagle_tree_mask_add_" + std::to_string(masked_sources.size() - 1));
+            const size_t index = masked_sources.size() - 1;
+            add_op->set_friendly_name(index ? "eagle_tree_mask_add_" + std::to_string(index) : "eagle_tree_mask_add");
         }
         sdpa->input(SDPA_ATTENTION_MASK_INPUT_INDEX).replace_source_output(add_op->output(0));
     }
