@@ -173,6 +173,32 @@ def test_stop_strings_in_first_validation_window(
     generate_and_compare(model_facebook_opt_125m, prompts, generation_config, pipeline_type=pipeline_type)
 
 
+@pytest.mark.parametrize("include_stop_str_in_output", [True, False])
+@pytest.mark.parametrize("pipeline_type", MAIN_PIPELINE_TYPES)
+def test_stop_string_in_same_window_as_stop_token(
+    model_facebook_opt_125m: OVConvertedModelSchema, include_stop_str_in_output: bool, pipeline_type
+):
+    # Prompt lookup can accept the stop string and the stop token after it in one step.
+    from openvino_genai import Tokenizer
+
+    tokenizer = Tokenizer(model_facebook_opt_125m.models_path)
+    period_id = int(tokenizer.encode(".", add_special_tokens=False).input_ids.data[0][-1])
+    prompts = ["OpenVINO is a toolkit. OpenVINO is a toolkit. OpenVINO is a toolkit. OpenVINO"]
+    generation_config = GenerationConfig(
+        max_new_tokens=30,
+        stop_strings={"toolkit"},
+        stop_token_ids={period_id},
+        include_stop_str_in_output=include_stop_str_in_output,
+    )
+    results = run_ov_pipeline(model_facebook_opt_125m.models_path, prompts, generation_config, pipeline_type)
+
+    text = results[0].m_generation_ids[0]
+    if include_stop_str_in_output:
+        assert text.endswith("toolkit"), text
+    else:
+        assert "toolkit" not in text, text
+
+
 @pytest.mark.parametrize("pipeline_type", MAIN_PIPELINE_TYPES)
 def test_stop_string_at_start_of_generation(model_facebook_opt_125m: OVConvertedModelSchema, pipeline_type):
     # The generation starts with " is", so excluding the stop string leaves only the space before it, which is
