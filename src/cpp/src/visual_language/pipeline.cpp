@@ -18,6 +18,8 @@
 #include "sampling/sampler.hpp"
 #include "utils.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"
+#include "speculative_decoding/stateful/dflash_npu.hpp"
+#include "model_desc.hpp"
 #include "visual_language/continuous_batching_adapter.hpp"
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/inputs_embedder.hpp"
@@ -152,6 +154,8 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     size_t m_max_prompt_len = std::numeric_limits<size_t>::max();
     bool m_is_npu = false;
     bool m_has_position_ids = true;
+    // DFlash speculative decoding on NPU; it owns the target's compiled model then.
+    std::unique_ptr<DFlashNPU> m_dflash;
 
     // if True, full history will be used as prompt on each chat generation
     bool m_use_full_chat_history = false;
@@ -222,6 +226,10 @@ private:
 
         auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
         auto& properties_copy = filtered_properties.fork();
+        ModelDesc dflash_draft;
+        if (m_is_npu) {
+            dflash_draft = extract_draft_model_from_config(properties_copy);
+        }
         if (m_generation_config.adapters) {
             // Forward the adapters to InputsEmbedder sub-models before the language model prefix is set below.
             properties_copy[utils::FORWARDED_ADAPTERS_PROPERTY] = *m_generation_config.adapters;
@@ -262,7 +270,18 @@ private:
         }
 
         ov::CompiledModel compiled_language_model;
-        if (m_is_npu) {
+        if (dflash_draft.model) {
+            OPENVINO_ASSERT(!m_generation_config.adapters, "LoRA adapters are not supported with DFlash on NPU");
+            update_npu_properties(models_dir, lm_properties);
+            m_dflash = std::make_unique<DFlashNPU>(language_model,
+                                                   lm_properties,
+                                                   models_dir,
+                                                   kv_pos,
+                                                   std::move(dflash_draft),
+                                                   m_inputs_embedder->get_embedding_model());
+            compiled_language_model = m_dflash->compiled_target();
+            m_max_prompt_len = m_dflash->max_prompt_len();
+        } else if (m_is_npu) {
             utils::KVDesc kv_desc;
             update_npu_properties(models_dir, lm_properties);
             std::tie(compiled_language_model, kv_desc) = utils::compile_decoder_for_npu(
@@ -280,7 +299,7 @@ private:
         }
         ov::genai::utils::print_compiled_model_properties(compiled_language_model, "VLM language model");
 
-        m_language = compiled_language_model.create_infer_request();
+        m_language = m_dflash ? m_dflash->target_request() : compiled_language_model.create_infer_request();
         m_language.get_tensor("attention_mask").set_shape({1, 0});
         if (m_adapter_controller) {
             // Initialize LoRA state before the first generation and reuse constructor-prepared tensors.
@@ -1002,6 +1021,8 @@ private:
             "Currently only greedy and multinomial decoding are supported for NPU device!");
         OPENVINO_ASSERT(generation_config.num_return_sequences == 1u,
             "Currently only \"num_return_sequences\" equal to 1 is supported for NPU device!");
+        OPENVINO_ASSERT(!m_dflash || (images.empty() && videos.empty()),
+            "DFlash on NPU supports text prompts only");
         if (m_is_chat_conversation)
             OPENVINO_ASSERT(videos.empty(), "Chat mode is currently not supported with video input for NPU device!");
     }
@@ -1091,6 +1112,10 @@ private:
         OPENVINO_ASSERT(streamer_ptr == nullptr || generation_config.num_return_sequences == 1 &&
             (generation_config.is_greedy_decoding() || generation_config.is_multinomial()),
             "Currently streaming is possible only with batch size=1 and only for greedy or multinomial decoding");
+
+        if (m_dflash) {
+            return m_dflash->generate(inputs_embeds, generation_config, streamer_ptr);
+        }
 
         ov::Tensor new_atten_mask = ov::Tensor{ov::element::i64, { 1, history_size + inputs_embeds_size }};
         std::fill_n(new_atten_mask.data<int64_t>(), new_atten_mask.get_size(), 1);
@@ -1224,7 +1249,9 @@ VLMPipeline::VLMPipeline(
     }
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
-    utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
+    if (device != "NPU") {
+        utils::dflash::reject_dflash_draft_on_npu(utils::is_npu_requested(device, properties), properties);
+    }
     if (device == "NPU") {
         auto it = properties.find("scheduler_config");
         OPENVINO_ASSERT(it == properties.end(), "scheduler_config should be removed for VLMPipeline initialization");
