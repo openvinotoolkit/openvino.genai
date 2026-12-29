@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include "lazy_prompt_embeds.hpp"
 #include "dflash_strategy.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 
@@ -277,7 +278,11 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     validate_request_config(sampling_params);
     const auto input_shape = input_ids.get_shape();
-    if (m_model_input_type == ModelInputType::EMBEDDINGS) {
+    if (m_model_input_type == ModelInputType::EMBEDDINGS && LazyPromptEmbedsRegistry::find(input_ids)) {
+        // Lazy prompt: the embeddings are produced chunk by chunk from the token ids [1, seq_len].
+        OPENVINO_ASSERT(input_shape.size() == 2 && input_shape[0] == 1 && input_shape[1] > 0,
+                        "DFlash expects lazy prompt token ids with shape [1, seq_len]; got ", input_shape);
+    } else if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         OPENVINO_ASSERT(input_ids.get_element_type() == ov::element::f32 && input_shape.size() == 3 &&
                             input_shape[0] == 1 && input_shape[1] > 0,
                         "DFlash expects input embeddings with shape [1, rows, hidden]; got ", input_shape);

@@ -49,6 +49,10 @@ public:
                                       const std::vector<EncodedImage>& images,
                                       const std::vector<EncodedVideo>& videos) const override;
 
+    std::shared_ptr<LazyPromptEmbeds> get_lazy_text_inputs_embeds(const std::string& prompt,
+                                                                  ov::Tensor& token_ids,
+                                                                  VLMPerfMetrics& metrics) override;
+
     ov::Tensor get_inputs_embeds(const std::string& prompt,
                                  const std::vector<EncodedImage>& images,
                                  VLMPerfMetrics& metrics,

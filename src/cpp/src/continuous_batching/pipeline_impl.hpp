@@ -204,6 +204,8 @@ public:
 
     void step() override;
 
+    bool supports_lazy_prompt_embeds() const override { return true; }
+
     /**
      * input_ids is a batch of input ids for generation, which can be either raw prompts or already encoded token ids,
      * depending on the pipeline configuration. prompt_ids is an optional batch of prompt ids, which represents the

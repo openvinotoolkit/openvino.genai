@@ -426,6 +426,12 @@ ov::Tensor InputsEmbedderMuseGlimmer::get_inputs_embeds(
     ov::Tensor text_embeds = get_text_embedding(req, input_ids, metrics);
 
     if (image_embeds.empty() && videos_sequence.empty()) {
+        // Long prompts are embedded chunk by chunk into a freshly allocated tensor that nothing else references,
+        // so it can be returned as is. Otherwise `text_embeds` aliases the request's output buffer, which the next
+        // infer overwrites, and must be copied. Skipping the copy saves one full [1, S, hidden] f32 tensor at peak.
+        if (req.cpu_tensor && text_embeds.data() != req.cpu_tensor.data() && !utils::is_lazy_prompt_embeds_disabled()) {
+            return text_embeds;
+        }
         ov::Tensor inputs_embeds(text_embeds.get_element_type(), text_embeds.get_shape());
         std::memcpy(inputs_embeds.data(), text_embeds.data(), text_embeds.get_byte_size());
         return inputs_embeds;
@@ -461,6 +467,51 @@ ov::Tensor InputsEmbedderMuseGlimmer::get_inputs_embeds(
     }
 
     return inputs_embeds;
+}
+
+std::shared_ptr<LazyPromptEmbeds> InputsEmbedderMuseGlimmer::get_lazy_text_inputs_embeds(
+    const std::string& unified_prompt,
+    ov::Tensor& token_ids,
+    VLMPerfMetrics& metrics) {
+    token_ids = get_encoded_input_ids(unified_prompt, metrics);
+    const auto& ids_shape = token_ids.get_shape();
+    OPENVINO_ASSERT(token_ids.get_element_type() == ov::element::i64 && ids_shape.size() == 2 && ids_shape[0] == 1 &&
+                        ids_shape[1] > 0,
+                    "Muse Glimmer lazy prompt expects token ids [1, seq_len], got ", ids_shape);
+
+    auto embedding = m_embedding;
+    const ov::Tensor ids = token_ids;  // keeps the ids alive as long as the provider
+    auto embed = [embedding, ids](size_t begin, size_t count, float* dst) {
+        CircularBufferQueueElementGuard<EmbeddingsRequest> guard(embedding->get_request_queue().get());
+        EmbeddingsRequest& req = guard.get();
+        ov::Tensor chunk_ids(ov::element::i64, ov::Shape{1, count}, const_cast<int64_t*>(ids.data<const int64_t>()) + begin);
+        const ov::Tensor out = embedding->infer(req, chunk_ids);
+        OPENVINO_ASSERT(out.get_element_type() == ov::element::f32 && out.get_shape().size() == 3 &&
+                            out.get_shape()[1] == count,
+                        "Unexpected text embeddings output for a lazy prompt chunk");
+        std::memcpy(dst, out.data<const float>(), out.get_byte_size());
+    };
+
+    auto lazy = std::make_shared<LazyPromptEmbeds>();
+    lazy->num_tokens = ids_shape[1];
+    // Probe one token to learn the hidden size instead of assuming it from the config.
+    {
+        CircularBufferQueueElementGuard<EmbeddingsRequest> guard(embedding->get_request_queue().get());
+        EmbeddingsRequest& req = guard.get();
+        ov::Tensor probe_ids(ov::element::i64, ov::Shape{1, 1}, const_cast<int64_t*>(ids.data<const int64_t>()));
+        lazy->hidden_size = embedding->infer(req, probe_ids).get_shape().at(2);
+    }
+    const size_t hidden_size = lazy->hidden_size;
+    lazy->fill = [embed, hidden_size](size_t begin, size_t count, float* dst) {
+        // Run the embeddings model in sub-chunks that bound the plugin's activation buffers.
+        constexpr size_t k_infer_chunk = 1024;
+        for (size_t done = 0; done < count;) {
+            const size_t n = std::min(k_infer_chunk, count - done);
+            embed(begin + done, n, dst + done * hidden_size);
+            done += n;
+        }
+    };
+    return lazy;
 }
 
 ov::Tensor InputsEmbedderMuseGlimmer::apply_chat_template_tokenize(const std::string& prompt, VLMPerfMetrics& metrics) {

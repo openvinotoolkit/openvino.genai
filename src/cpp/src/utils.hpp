@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <string_view>
+#include <cstdlib>
 #include <type_traits>
 #include <optional>
 #include <set>
@@ -534,6 +536,12 @@ std::string patch_chat_template_multiline_strings(const std::string& chat_templa
  * @brief Rewrites "var is undefined" tests, which minja does not support, to the equivalent "not var is defined".
  */
 std::string patch_chat_template_undefined_tests(const std::string& chat_template);
+
+// Lazy (chunk by chunk) prompt embeddings are on by default; OV_GENAI_LAZY_PROMPT_EMBEDS=0 restores the eager path.
+inline bool is_lazy_prompt_embeds_disabled() {
+    const char* env = std::getenv("OV_GENAI_LAZY_PROMPT_EMBEDS");
+    return env != nullptr && std::string_view(env) == "0";
+}
 
 }  // namespace utils
 }  // namespace genai

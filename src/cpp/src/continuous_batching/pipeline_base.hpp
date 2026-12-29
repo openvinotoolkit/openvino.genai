@@ -81,6 +81,9 @@ protected:
 
 protected:
     virtual void prepare_inputs_embedder(const GenerationConfig& sampling_params) const;
+    // True if every add_request() of this pipeline accepts a lazy prompt (i64 token ids registered in
+    // LazyPromptEmbedsRegistry) instead of the f32 prompt embeddings, and never reads those embeddings elsewhere.
+    virtual bool supports_lazy_prompt_embeds() const { return false; }
     virtual std::unordered_map<std::string, ov::Tensor> prepare_lm_extra_inputs(
         std::unordered_map<std::string, ov::Tensor> lm_extra_inputs) const;
 public:
