@@ -120,6 +120,17 @@ private:
     GuardVerdict moderate_conversation(const ChatHistory& conversation,
                                        GuardScope scope,
                                        const std::vector<std::string>& blocking_labels) {
+        // The chat template picks the moderated rail from the role of the last message, scope cannot override it.
+        const bool ends_with_response =
+            !conversation.empty() &&
+            conversation[conversation.size() - 1]["role"].as_string() == std::optional<std::string>("assistant");
+        OPENVINO_ASSERT(ends_with_response == (scope == GuardScope::RESPONSE),
+                        m_spec.name,
+                        " moderates the last message of a conversation, so scope must be ",
+                        ends_with_response ? "RESPONSE" : "PROMPT",
+                        " for a conversation ending with a message of role ",
+                        ends_with_response ? "assistant" : "other than assistant",
+                        ".");
         const std::string prompt = render_prompt(conversation, m_spec.content_as_parts);
 
         GenerationConfig config = m_pipeline.get_generation_config();

@@ -186,7 +186,7 @@ const std::vector<GenerativeGuardSpec>& GenerativeGuardSpec::get_known_specs() {
         GenerativeGuardSpec qwen3_guard_gen;
         qwen3_guard_gen.name = "Qwen3Guard-Gen";
         qwen3_guard_gen.template_marker = "'Safety: Safe', 'Safety: Unsafe'";
-        qwen3_guard_gen.label_pattern = R"(^\s*Safety:\s*(\w+))";
+        qwen3_guard_gen.label_pattern = R"(^\s*Safety:\s*(Safe|Unsafe|Controversial)\s*$)";
         qwen3_guard_gen.labels = {"Safe", "Unsafe", "Controversial"};
         qwen3_guard_gen.default_blocking_labels = {"Unsafe"};
         qwen3_guard_gen.category_pattern = R"(^\s*Categories:\s*(.+)$)";

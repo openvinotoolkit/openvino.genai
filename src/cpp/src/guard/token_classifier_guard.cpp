@@ -125,15 +125,15 @@ public:
 
     void validate_target(const Tokenizer& target_tokenizer) const override {
         // The model consumes the token ids of the guarded model directly and cannot re-tokenize them.
-        const size_t guard_vocab_size = m_tokenizer.get_vocab_vector().size();
-        const size_t target_vocab_size = target_tokenizer.get_vocab_vector().size();
-        OPENVINO_ASSERT(guard_vocab_size == target_vocab_size,
-                        "A token classifier guard and the guarded model must share a tokenizer, but their vocabulary "
-                        "sizes differ (",
-                        guard_vocab_size,
+        const std::vector<std::string> guard_vocab = m_tokenizer.get_vocab_vector();
+        const std::vector<std::string> target_vocab = target_tokenizer.get_vocab_vector();
+        OPENVINO_ASSERT(guard_vocab == target_vocab,
+                        "A token classifier guard and the guarded model must share a tokenizer, but their "
+                        "vocabularies differ (",
+                        guard_vocab.size(),
                         " vs ",
-                        target_vocab_size,
-                        ").");
+                        target_vocab.size(),
+                        " tokens).");
     }
 
     std::vector<int64_t> encode_conversation(const ChatHistory& conversation, GuardScope scope) override {

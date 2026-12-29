@@ -6,6 +6,7 @@
 #include <set>
 
 #include "guard/guard_backend.hpp"
+#include "openvino/genai/text_streamer.hpp"
 #include "utils.hpp"
 
 namespace ov::genai {
@@ -32,6 +33,8 @@ public:
           // explicitly asks for intermediate checks
           m_chunk_size(m_config.chunk_size.value_or(m_backend->is_token_level() ? 1 : 0)) {
         m_config.validate();
+        // The PA backend prepends echoed prompt ids to the results, which would be moderated as response tokens.
+        OPENVINO_ASSERT(!config.echo, "Guarded generation requires echo=false, but got echo=true.");
         if (m_backend->is_token_level()) {
             m_backend->validate_target(m_tokenizer);
         }
@@ -52,6 +55,11 @@ public:
     }
 
     void set_prompts(const ov::Tensor& input_ids, const ov::Tensor& attention_mask) {
+        OPENVINO_ASSERT(!attention_mask || attention_mask.get_shape() == input_ids.get_shape(),
+                        "attention_mask must have shape ",
+                        input_ids.get_shape(),
+                        ", but got ",
+                        attention_mask.get_shape());
         const size_t batch_size = input_ids.get_shape().at(0);
         const size_t length = input_ids.get_shape().at(1);
         for (size_t row = 0; row < batch_size; ++row) {
@@ -286,48 +294,52 @@ public:
           m_streamer(std::move(streamer)) {}
 
     StreamingStatus write(int64_t token) override {
-        StreamingStatus status = StreamingStatus::RUNNING;
-        if (m_streamer && m_session.emits_before_check()) {
-            status = m_streamer->write(token);
+        if (m_streamer && m_session.emits_before_check() && m_status == StreamingStatus::RUNNING) {
+            m_status = m_streamer->write(token);
+            ++m_emitted;
         }
         const StreamingStatus guard_status = m_session.write(token);
-        if (m_streamer && !m_session.emits_before_check()) {
-            status = release();
+        if (!m_session.emits_before_check()) {
+            release();
         }
-        m_stopped_by_streamer = m_stopped_by_streamer || status != StreamingStatus::RUNNING;
-        return status != StreamingStatus::RUNNING ? status : guard_status;
+        return m_status != StreamingStatus::RUNNING ? m_status : guard_status;
     }
 
     void end() override {
         // The last chunk is still unmoderated at this point.
         m_session.flush();
+        if (!m_session.emits_before_check()) {
+            release();
+        }
         if (m_streamer) {
-            if (!m_session.emits_before_check()) {
-                release();
-            }
             m_streamer->end();
         }
     }
 
     bool stopped_by_streamer() const {
-        return m_stopped_by_streamer;
+        return m_status != StreamingStatus::RUNNING;
+    }
+
+    /// Tokens the wrapped streamer has received.
+    std::vector<int64_t> get_emitted() const {
+        const std::vector<int64_t>& response = m_session.get_response(0);
+        return {response.begin(), response.begin() + m_emitted};
     }
 
 private:
-    StreamingStatus release() {
+    // Forwards the cleared tokens, unless the wrapped streamer has already stopped or cancelled generation.
+    void release() {
         const std::vector<int64_t>& response = m_session.get_response(0);
         const size_t cleared = std::min(m_session.get_cleared_tokens(0), response.size());
-        StreamingStatus status = StreamingStatus::RUNNING;
-        while (m_released < cleared && status == StreamingStatus::RUNNING) {
-            status = m_streamer->write(response[m_released++]);
+        while (m_streamer && m_emitted < cleared && m_status == StreamingStatus::RUNNING) {
+            m_status = m_streamer->write(response[m_emitted++]);
         }
-        return status;
     }
 
     GuardSession& m_session;
     std::shared_ptr<StreamerBase> m_streamer;
-    size_t m_released = 0;
-    bool m_stopped_by_streamer = false;
+    size_t m_emitted = 0;
+    StreamingStatus m_status = StreamingStatus::RUNNING;
 };
 
 std::vector<std::vector<int64_t>> get_responses(const EncodedResults& results, Tokenizer&) {
@@ -345,6 +357,13 @@ std::vector<std::vector<int64_t>> get_responses(const DecodedResults& results, T
 
 void redact(EncodedResults& results, size_t result, const std::vector<int64_t>&, size_t length, Tokenizer&) {
     results.tokens[result].resize(std::min(length, results.tokens[result].size()));
+    // Per-token results are empty unless requested.
+    if (result < results.top_logprobs.size()) {
+        results.top_logprobs[result].resize(std::min(length, results.top_logprobs[result].size()));
+    }
+    if (result < results.token_id_logprobs.size()) {
+        results.token_id_logprobs[result].resize(std::min(length, results.token_id_logprobs[result].size()));
+    }
 }
 
 void redact(DecodedResults& results,
@@ -373,14 +392,17 @@ Results run_guarded(GuardSession& session,
         auto guarded_streamer = std::make_shared<GuardedStreamer>(session, utils::create_streamer(streamer, tokenizer));
         results = generate(unguarded_config, std::shared_ptr<StreamerBase>(guarded_streamer));
         // The PA backend can generate a few tokens after its streamer stopped it; they never reached the guard.
-        if constexpr (std::is_same_v<Results, EncodedResults>) {
-            session.set_responses(results.tokens);
-        } else if (guarded_streamer->stopped_by_streamer()) {
-            const std::string streamed =
-                tokenizer.decode(session.get_response(0), ov::genai::skip_special_tokens(true));
-            if (streamed.size() < results.texts[0].size()) {
-                results.texts[0] = streamed;
+        if (guarded_streamer->stopped_by_streamer()) {
+            // Only what the caller's streamer accepted is returned.
+            const std::vector<int64_t> emitted = guarded_streamer->get_emitted();
+            if constexpr (std::is_same_v<Results, EncodedResults>) {
+                redact(results, 0, emitted, emitted.size(), tokenizer);
+            } else {
+                results.texts[0] = tokenizer.decode(emitted, ov::genai::skip_special_tokens(true));
             }
+            session.set_responses({emitted});
+        } else if constexpr (std::is_same_v<Results, EncodedResults>) {
+            session.set_responses(results.tokens);
         }
     } else {
         results = generate(unguarded_config, streamer);
@@ -391,6 +413,12 @@ Results run_guarded(GuardSession& session,
     for (size_t result = 0; result < results.scores.size(); ++result) {
         if (const auto length = session.get_redacted_length(result)) {
             redact(results, result, session.get_response(result), *length, tokenizer);
+            // A parser streamer has parsed the removed tokens too; clear it so results.parsed does not carry them.
+            if (const auto* user_streamer = std::get_if<std::shared_ptr<StreamerBase>>(&streamer)) {
+                if (const auto parser_streamer = std::dynamic_pointer_cast<TextParserStreamer>(*user_streamer)) {
+                    parser_streamer->reset();
+                }
+            }
         }
     }
     results.guard = session.get_report();
