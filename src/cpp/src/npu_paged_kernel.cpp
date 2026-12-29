@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <set>
+#include <tuple>
 #include <vector>
 
 #include "utils.hpp"
@@ -62,21 +63,23 @@ void check_interface(const std::shared_ptr<ov::Model>& model) {
         key_cache.is_static() && key_cache.size() == 4 && key_cache[0] != 0 && key_cache[2] != 0,
         "key_cache.0 of the NPU paged-kernel model must be static [blocks, heads, block size, head size], got ",
         key_cache);
-    // Bound on every step: the first dimension has to hold one full step of one sequence
+    // Bound on every step: a static input keeps its rank, and its first dimension has to hold one step of one sequence
     const int64_t tokens = position_ids[0].get_length();
-    const std::vector<std::pair<std::string, int64_t>> bound{{"input_ids", tokens},
-                                                             {"past_lens", 1},
-                                                             {"subsequence_begins", 2},
-                                                             {"block_indices", key_cache[0].get_length()},
-                                                             {"block_indices_begins", 2},
-                                                             {"max_context_len", 1}};
-    for (const auto& [name, size] : bound) {
+    const std::vector<std::tuple<std::string, size_t, int64_t>> bound{{"input_ids", 1, tokens},
+                                                                      {"past_lens", 1, 1},
+                                                                      {"subsequence_begins", 1, 2},
+                                                                      {"block_indices", 1, key_cache[0].get_length()},
+                                                                      {"block_indices_begins", 1, 2},
+                                                                      {"max_context_len", 0, 1}};
+    for (const auto& [name, rank, size] : bound) {
         const ov::PartialShape shape = model->input(name).get_partial_shape();  // throws if it is missing
-        OPENVINO_ASSERT(shape.is_static() && (shape.size() == 0 ? 1 : shape[0].get_length()) >= size,
+        OPENVINO_ASSERT(shape.is_static() && shape.size() == rank && (rank == 0 || shape[0].get_length() >= size),
                         name,
-                        " of the NPU paged-kernel model must have a static first dimension of at least ",
+                        " of the NPU paged-kernel model must be static, of rank ",
+                        rank,
+                        " and hold at least ",
                         size,
-                        ", got ",
+                        " values in its first dimension, got ",
                         shape);
     }
     const auto logits = model->output("logits");

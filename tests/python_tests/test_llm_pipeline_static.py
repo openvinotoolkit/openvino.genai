@@ -659,8 +659,22 @@ def sparse_attention_config() -> SchedulerConfig:
             {"input_ids": (ov.Type.i64, [4])},
             1,
             {"NPU_USE_NPUW": "NO"},
-            "input_ids .* at least 8",
+            "input_ids .* hold at least 8",
             id="short_input_ids",
+        ),
+        pytest.param(
+            {"past_lens": (ov.Type.i32, [1, 1])},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "past_lens .* of rank 1",
+            id="past_lens_rank",
+        ),
+        pytest.param(
+            {"max_context_len": (ov.Type.i32, [1])},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "max_context_len .* of rank 0",
+            id="max_context_len_rank",
         ),
         pytest.param(
             {"logits_type": np.float16},
