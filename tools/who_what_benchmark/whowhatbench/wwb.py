@@ -655,6 +655,12 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
+    if args.llamacpp_chat and args.metrics and Metrics.KL_DIVERGENCY.value in args.metrics:
+        raise ValueError(
+            "--llamacpp-chat cannot be combined with --metrics kl_divergency; "
+            "KLD requires raw logits, which llama.cpp chat-completions mode does not expose"
+        )
+
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 

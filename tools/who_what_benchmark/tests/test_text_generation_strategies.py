@@ -59,6 +59,33 @@ def test_factory_creates_single_strategy(metrics_list, is_genai, is_llamacpp, ex
     assert type(strategy) is expected_cls
 
 
+def test_llamacpp_kld_rejects_chat_template_mode():
+    strategy = LlamaCPPKLDivergencyGeneration([KL_DIVERGENCY], kld_ctx=4, kld_chunk=1)
+
+    with pytest.raises(ValueError, match="llama.cpp chat-template mode is unsupported for KLD"):
+        strategy.run_generation(None, None, "prompt", 8, True, use_chat_template=True)
+
+
+def test_llamacpp_kld_raw_mode_accepts_none_tokenizer():
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.tokenize.return_value = [1, 2, 3, 4]
+    model.n_tokens = 0
+    model.scores = [[0.1], [0.2], [0.3], [0.4]]
+
+    def eval_chunk(chunk_tokens):
+        model.n_tokens = len(chunk_tokens)
+
+    model.eval.side_effect = eval_chunk
+    strategy = LlamaCPPKLDivergencyGeneration([KL_DIVERGENCY], kld_ctx=4, kld_chunk=1)
+
+    result = strategy.run_generation(model, None, "prompt", 8, True, use_chat_template=False)
+
+    model.tokenize.assert_called_once_with(b"prompt", add_bos=True, special=False)
+    assert result.prompt_input_ids.tolist() == [[1, 2, 3, 4]]
+
+
 @pytest.mark.parametrize("use_chat_template", [False, True])
 def test_llamacpp_generation_preserves_special_tokens(use_chat_template):
     from unittest.mock import Mock

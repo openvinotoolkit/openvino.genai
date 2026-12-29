@@ -52,10 +52,12 @@ def test_text_evaluator_replay_respects_num_samples(tmp_path):
 
     evaluator = TextEvaluator.__new__(TextEvaluator)
     evaluator.test_data = [f"dataset prompt {index}" for index in range(10)]
-    evaluator.gt_data = pd.DataFrame({
-        "prompts": [f"reference prompt {index}" for index in range(10)],
-        "prompt_input_ids_path": reference_token_paths,
-    })
+    evaluator.gt_data = pd.DataFrame(
+        {
+            "prompts": [f"reference prompt {index}" for index in range(10)],
+            "prompt_input_ids_path": reference_token_paths,
+        }
+    )
     evaluator.metrics_list = [Metrics.TOKEN_SIMILARITY.value]
     evaluator.requisted_artifacts = ArtifactsSchema(evaluator.metrics_list, long_prompts=False)
     evaluator.num_samples = 1

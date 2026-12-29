@@ -485,15 +485,13 @@ class LlamaCPPKLDivergencyGeneration(KLDivergencyGeneration):
     ):
         prompt_input_ids = None
         model_device = _resolve_torch_model_device(model)
+        if use_chat_template:
+            raise ValueError(
+                "llama.cpp chat-template mode is unsupported for KLD; use raw prompts with llama.cpp KLD"
+            )
         if context is not None and context.reference_tokens is not None:
             prompt_input_ids = torch.from_numpy(context.reference_tokens).to(dtype=torch.long, device=model_device)
         else:
-            if use_chat_template:
-                prompt = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": prompt}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
             prompt_ids = model.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
             prompt_input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=model_device)
 
