@@ -12,6 +12,7 @@ from openvino_genai import (
     TokenizedInputs,
     StreamingStatus,
     SchedulerConfig,
+    VLMPipeline,
     draft_model,
 )
 from pathlib import Path
@@ -583,7 +584,9 @@ NPU_PAGED_KERNEL_INPUTS: dict = {
 }
 
 
-def save_npu_paged_kernel_model(models_path: Path, out: Path, input_changes: dict, version: int | None):
+def save_npu_paged_kernel_model(
+    models_path: Path, out: Path, input_changes: dict, version: int | None, model_file: str = "openvino_model.xml"
+):
     for file in Path(models_path).iterdir():
         if file.name.startswith(("openvino_tokenizer", "openvino_detokenizer", "tokenizer", "config", "generation")):
             shutil.copy(file, out / file.name)
@@ -603,7 +606,7 @@ def save_npu_paged_kernel_model(models_path: Path, out: Path, input_changes: dic
     model.set_rt_info(False, ["npu_paged_kernel", "prefix_caching"])
     if version is not None:
         model.set_rt_info(version, ["npu_paged_kernel", "version"])
-    ov.serialize(model, out / "openvino_model.xml")
+    ov.serialize(model, out / model_file)
 
 
 def sparse_attention_config() -> SchedulerConfig:
@@ -659,8 +662,22 @@ def sparse_attention_config() -> SchedulerConfig:
             {"input_ids": (ov.Type.i64, [4])},
             1,
             {"NPU_USE_NPUW": "NO"},
-            "input_ids .* at least 8",
+            "input_ids .* hold at least 8",
             id="short_input_ids",
+        ),
+        pytest.param(
+            {"past_lens": (ov.Type.i32, [1, 1])},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "past_lens .* of rank 1",
+            id="past_lens_rank",
+        ),
+        pytest.param(
+            {"max_context_len": (ov.Type.i32, [1])},
+            1,
+            {"NPU_USE_NPUW": "NO"},
+            "max_context_len .* of rank 0",
+            id="max_context_len_rank",
         ),
         pytest.param(
             {"logits_type": np.float16},
@@ -696,6 +713,30 @@ def test_npu_paged_kernel_refusals(
     save_npu_paged_kernel_model(llm_model.models_path, tmp_path, input_changes, version)
     with pytest.raises(RuntimeError, match=message):
         LLMPipeline(tmp_path, "NPU", **properties)
+
+
+@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
+@pytest.mark.parametrize(
+    "input_changes, message",
+    [
+        pytest.param({"input_ids": (ov.Type.i64, [8])}, "does not fill the input input_ids", id="input_ids"),
+        pytest.param({"inputs_embeds": None}, "'inputs_embeds' is not found", id="missing_inputs_embeds"),
+        pytest.param({"inputs_embeds": (ov.Type.f32, [4, 4])}, "inputs_embeds .* hold at least 8", id="short_embeds"),
+        pytest.param({"inputs_embeds": (ov.Type.f32, [8])}, "inputs_embeds .* of rank 2", id="embeds_rank"),
+        pytest.param(
+            {"per_layer_inputs": (ov.Type.f32, [4, 1, 1, 4])},
+            "per_layer_inputs .* hold at least 8",
+            id="short_per_layer_inputs",
+        ),
+    ],
+)
+def test_npu_paged_kernel_vlm_refusals(
+    llm_model: OVConvertedModelSchema, tmp_path: Path, input_changes: dict, message: str
+):
+    embeddings_route = {"input_ids": None, "inputs_embeds": (ov.Type.f32, [8, 4])} | input_changes
+    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, embeddings_route, 1, "openvino_language_model.xml")
+    with pytest.raises(RuntimeError, match=message):
+        VLMPipeline(tmp_path, "NPU", NPU_USE_NPUW="NO")
 
 
 @pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
