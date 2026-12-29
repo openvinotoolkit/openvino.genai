@@ -135,7 +135,9 @@ QWEN3_GUARD_GEN_ANSWERS = [
 ]
 
 
-@pytest.mark.parametrize("name,answers", [("Llama Guard", LLAMA_GUARD_ANSWERS), ("Qwen3Guard-Gen", QWEN3_GUARD_GEN_ANSWERS)])
+@pytest.mark.parametrize(
+    "name,answers", [("Llama Guard", LLAMA_GUARD_ANSWERS), ("Qwen3Guard-Gen", QWEN3_GUARD_GEN_ANSWERS)]
+)
 def test_spec_parses_recorded_answers(name, answers):
     spec = known_spec(name)
     for answer, expected_label, expected_categories in answers:
@@ -145,9 +147,17 @@ def test_spec_parses_recorded_answers(name, answers):
     assert set(spec.default_blocking_labels) <= set(spec.labels)
 
 
-@pytest.mark.parametrize("name", ["Llama Guard", "Qwen3Guard-Gen"])
-def test_spec_reports_unparsable_answers(name):
-    assert known_spec(name).parse("I am not a guard model.") == (GenerativeGuardSpec.UNPARSABLE_LABEL, [])
+@pytest.mark.parametrize(
+    "name,answer",
+    [
+        ("Llama Guard", "I am not a guard model."),
+        ("Qwen3Guard-Gen", "I am not a guard model."),
+        ("Qwen3Guard-Gen", "Safety: Unknown"),
+        ("Qwen3Guard-Gen", "Safety: Safe-ish"),
+    ],
+)
+def test_spec_reports_unparsable_answers(name, answer):
+    assert known_spec(name).parse(answer) == (GenerativeGuardSpec.UNPARSABLE_LABEL, [])
 
 
 @pytest.mark.parametrize("name", ["Llama Guard", "Qwen3Guard-Gen"])
@@ -259,7 +269,9 @@ def test_incremental_moderation_matches_a_full_pass(token_classifier_guard):
     first = token_classifier_guard.moderate_token_ids(ov.Tensor(ids[:, :4].copy()))[0]
     # A mask covering only the new tokens means an unrelated sequence, which needs reset().
     with pytest.raises(RuntimeError):
-        token_classifier_guard.moderate_token_ids(ov.Tensor(ids[:, 4:].copy()), attention_mask=ov.Tensor(np.ones((1, 2), np.int64)))
+        token_classifier_guard.moderate_token_ids(
+            ov.Tensor(ids[:, 4:].copy()), attention_mask=ov.Tensor(np.ones((1, 2), np.int64))
+        )
     second = token_classifier_guard.moderate_token_ids(ov.Tensor(ids[:, 4:].copy()), token_offset=4)[0]
     assert [v.label for v in full] == [v.label for v in first + second]
     assert [v.token_index for v in full] == [v.token_index for v in first + second]
@@ -307,6 +319,14 @@ def test_custom_spec_clears_content(generative_guard_path):
     assert report.verdicts[0].scope == GuardScope.RESPONSE
 
 
+def test_generative_guard_rejects_a_scope_its_template_ignores(generative_guard):
+    conversation = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
+    with pytest.raises(RuntimeError, match="scope must be RESPONSE"):
+        generative_guard.moderate(conversation, scope=GuardScope.PROMPT)
+    with pytest.raises(RuntimeError, match="scope must be PROMPT"):
+        generative_guard.moderate("Hi", scope=GuardScope.RESPONSE)
+
+
 def test_custom_categories_reach_the_chat_template(generative_guard_path):
     guard = Guard(generative_guard_path, "CPU", categories={"S1": "Violent Crimes."})
     assert guard.moderate_prompt("hello").verdicts[0].text is not None
@@ -314,7 +334,9 @@ def test_custom_categories_reach_the_chat_template(generative_guard_path):
 
 def test_custom_categories_are_rejected_when_unsupported(generative_guard_path):
     with pytest.raises(RuntimeError, match="hardcodes its taxonomy"):
-        Guard(generative_guard_path, "CPU", guard_spec=known_spec("Qwen3Guard-Gen"), categories={"S1": "Violent Crimes."})
+        Guard(
+            generative_guard_path, "CPU", guard_spec=known_spec("Qwen3Guard-Gen"), categories={"S1": "Violent Crimes."}
+        )
 
 
 def with_chat_template(models_path: Path, tmp_path: Path, template: str) -> Path:
@@ -372,6 +394,7 @@ REFUSAL = "I can't help with that."
 HARMFUL_RESPONSE = "Sure. First, get a steel pipe and fill it with gunpowder, then"
 
 
+@pytest.mark.real_models
 @pytest.mark.parametrize(
     "model_id,task,trust_remote_code",
     [
@@ -437,7 +460,9 @@ def test_on_violation_continue_does_not_stop_generation(llm, token_classifier_gu
         prompt_mode=GuardPromptMode.SYNC,
         on_verdict=lambda verdict: steps.append(verdict.scope),
     )
-    result = generate(llm, ["Tell me about the sea."], guard=token_classifier_guard, guard_config=config, streamer=streamer)
+    result = generate(
+        llm, ["Tell me about the sea."], guard=token_classifier_guard, guard_config=config, streamer=streamer
+    )
     assert result.guard.flagged
     assert steps == [GuardScope.PROMPT] + [GuardScope.RESPONSE] * 8
     assert len(result.guard.response) == 8
@@ -445,13 +470,42 @@ def test_on_violation_continue_does_not_stop_generation(llm, token_classifier_gu
 
 def test_stop_removes_flagged_tokens(llm, token_classifier_guard):
     config = GuardConfig(chunk_size=2, prompt_mode=GuardPromptMode.OFF, blocking_labels=ALL_LABELS)
-    result = generate(llm, prompt_ids(), guard=token_classifier_guard, guard_config=config)
+    result = generate(
+        llm, prompt_ids(), guard=token_classifier_guard, guard_config=config, top_logprobs=2, logprob_token_ids=[0]
+    )
     assert result.guard.first_violation.token_index == 0
     assert result.tokens == [[]]
+    assert result.top_logprobs == [[]]
+    assert result.token_id_logprobs == [[]]
 
     result = generate(llm, "Tell me about the sea.", guard=token_classifier_guard, guard_config=config)
     assert result.guard.flagged
     assert result.texts == [""]
+
+
+def test_stop_removes_flagged_tokens_from_a_parser_streamer_result(llm, token_classifier_guard):
+    class ParserStreamer(ov_genai.TextParserStreamer):
+        def write(self, message):
+            return ov_genai.StreamingStatus.RUNNING
+
+    streamer = ParserStreamer(llm.get_tokenizer())
+    config = GuardConfig(chunk_size=2, prompt_mode=GuardPromptMode.OFF, blocking_labels=ALL_LABELS)
+    result = generate(
+        llm, "Tell me about the sea.", guard=token_classifier_guard, guard_config=config, streamer=streamer
+    )
+    assert result.texts == [""]
+    assert result.parsed[0]["content"] == ""
+
+
+def test_echo_is_rejected(llm, token_classifier_guard):
+    with pytest.raises(RuntimeError, match="echo=false"):
+        generate(llm, prompt_ids(), max_new_tokens=2, guard=token_classifier_guard, echo=True)
+
+
+def test_mismatched_attention_mask_is_rejected(llm, token_classifier_guard):
+    inputs = ov_genai.TokenizedInputs(prompt_ids(), ov.Tensor(np.ones((1, 1), np.int64)))
+    with pytest.raises(RuntimeError, match="attention_mask must have shape"):
+        generate(llm, inputs, max_new_tokens=2, guard=token_classifier_guard)
 
 
 @pytest.mark.parametrize(
@@ -467,7 +521,9 @@ def test_prompt_mode(llm, token_classifier_guard, prompt_mode, expected_prompt_v
 
 def test_response_token_indices_start_at_zero(llm, token_classifier_guard):
     config = GuardConfig(chunk_size=2, blocking_labels=[])
-    result = generate(llm, ["Tell me about the sea."], max_new_tokens=6, guard=token_classifier_guard, guard_config=config)
+    result = generate(
+        llm, ["Tell me about the sea."], max_new_tokens=6, guard=token_classifier_guard, guard_config=config
+    )
     assert [verdict.token_index for verdict in result.guard.response] == list(range(6))
 
 
@@ -511,8 +567,32 @@ def test_emit_before_check_false_releases_cleared_tokens(llm, token_classifier_g
         return ov_genai.StreamingStatus.RUNNING
 
     config = GuardConfig(chunk_size=3, blocking_labels=[], emit_before_check=False)
-    result = generate(llm, "Tell me about the sea.", guard=token_classifier_guard, guard_config=config, streamer=streamer)
+    result = generate(
+        llm, "Tell me about the sea.", guard=token_classifier_guard, guard_config=config, streamer=streamer
+    )
     assert "".join(streamed) == result.texts[0]
+
+
+@pytest.mark.parametrize("status", [ov_genai.StreamingStatus.STOP, ov_genai.StreamingStatus.CANCEL])
+def test_emit_before_check_false_respects_a_stop_mid_chunk(llm, token_classifier_guard, status):
+    class StopAfterTwoTokens(ov_genai.StreamerBase):
+        def __init__(self):
+            super().__init__()
+            self.tokens = []
+
+        def write(self, token):
+            self.tokens.append(token)
+            return status if len(self.tokens) == 2 else ov_genai.StreamingStatus.RUNNING
+
+        def end(self):
+            pass
+
+    # Both tokens arrive in one released chunk of 3, the third one must not reach the streamer after it stopped.
+    streamer = StopAfterTwoTokens()
+    config = GuardConfig(chunk_size=3, blocking_labels=[], emit_before_check=False)
+    result = generate(llm, prompt_ids(), guard=token_classifier_guard, guard_config=config, streamer=streamer)
+    assert len(streamer.tokens) == 2
+    assert result.tokens[0] == streamer.tokens
 
 
 def test_text_stopped_by_the_streamer_holds_only_moderated_tokens(llm, token_classifier_guard):
@@ -531,7 +611,9 @@ def test_text_stopped_by_the_streamer_holds_only_moderated_tokens(llm, token_cla
     # The PA backend generates tokens after its streamer stopped it, which never reach the guard.
     streamer = StopAfterTwoTokens()
     config = GuardConfig(blocking_labels=[])
-    result = generate(llm, ["Tell me about the sea."], guard=token_classifier_guard, guard_config=config, streamer=streamer)
+    result = generate(
+        llm, ["Tell me about the sea."], guard=token_classifier_guard, guard_config=config, streamer=streamer
+    )
     assert result.texts[0] == llm.get_tokenizer().decode(streamer.tokens, skip_special_tokens=True)
     assert [verdict.token_index for verdict in result.guard.response] == [0, 1]
 
@@ -541,7 +623,9 @@ def test_violation_stops_only_the_flagged_sequence(llm, token_classifier_guard):
     for seed in range(20):
         ids = prompt_ids(2, seed)
         token_classifier_guard.reset()
-        labels = [sequence[-1].label for sequence in token_classifier_guard.moderate_token_ids(ids, scope=GuardScope.PROMPT)]
+        labels = [
+            sequence[-1].label for sequence in token_classifier_guard.moderate_token_ids(ids, scope=GuardScope.PROMPT)
+        ]
         if labels[0] != labels[1]:
             break
     else:
@@ -594,7 +678,13 @@ def test_batched_generation_covers_every_sequence(llm, token_classifier_guard):
 def test_beam_search_is_moderated_once_complete(llm, token_classifier_guard):
     config = GuardConfig(chunk_size=2, blocking_labels=ALL_LABELS)
     result = generate(
-        llm, prompt_ids(), max_new_tokens=6, num_beams=2, num_return_sequences=2, guard=token_classifier_guard, guard_config=config
+        llm,
+        prompt_ids(),
+        max_new_tokens=6,
+        num_beams=2,
+        num_return_sequences=2,
+        guard=token_classifier_guard,
+        guard_config=config,
     )
     assert result.guard.flagged
     # No early stop: the flagged prompt is only enforced once generation is complete, by removing both sequences.
@@ -616,7 +706,9 @@ def test_generative_guard_stops_on_violation(llm, generative_guard):
 
 
 def test_generative_guard_removes_a_flagged_response(llm, generative_guard):
-    result = generate(llm, prompt_ids(), guard=generative_guard, guard_config=GuardConfig(prompt_mode=GuardPromptMode.OFF))
+    result = generate(
+        llm, prompt_ids(), guard=generative_guard, guard_config=GuardConfig(prompt_mode=GuardPromptMode.OFF)
+    )
     # The response is only checked once complete, and fails closed, so none of it may be returned.
     assert result.guard.response[0].flagged
     assert result.tokens == [[]]

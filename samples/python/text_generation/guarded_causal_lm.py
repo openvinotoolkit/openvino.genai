@@ -7,19 +7,19 @@ import openvino_genai
 
 
 def streamer(subword):
-    print(subword, end='', flush=True)
+    print(subword, end="", flush=True)
     return openvino_genai.StreamingStatus.RUNNING
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('model_dir')
-    parser.add_argument('guard_model_dir')
-    parser.add_argument('prompt')
-    parser.add_argument('guard_device', nargs='?', default='CPU')
+    parser.add_argument("model_dir")
+    parser.add_argument("guard_model_dir")
+    parser.add_argument("prompt")
+    parser.add_argument("guard_device", nargs="?", default="CPU")
     args = parser.parse_args()
 
-    device = 'CPU'
+    device = "CPU"
     pipe = openvino_genai.LLMPipeline(args.model_dir, device)
     # The guard model runs independently of the guarded model, so it can be placed on another device
     guard = openvino_genai.Guard(args.guard_model_dir, args.guard_device)
@@ -32,11 +32,11 @@ def main():
         guard_config=openvino_genai.GuardConfig(chunk_size=4),
         streamer=streamer,
     )
-    print('\n----------')
+    print("\n----------")
     print(results.guard)
     if results.guard.flagged:
-        print('Returned text:', results.texts[0])
+        print("Returned text:", results.texts[0])
 
 
-if '__main__' == __name__:
+if "__main__" == __name__:
     main()
