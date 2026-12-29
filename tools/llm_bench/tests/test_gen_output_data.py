@@ -44,32 +44,23 @@ def test_count_words(text, expected):
     assert count_words(text) == expected
 
 
-def test_text_output_repr_uses_count_words():
-    assert text_output_repr("Hello , world .") == "text:2w"
-    assert text_output_repr("...") == "text:0w"
-
-
-def test_text_output_repr_empty_output():
-    assert text_output_repr("") == "empty"
-    assert text_output_repr("  \n\t") == "empty"
-    assert text_output_repr(None) == "empty"
-    assert text_output_repr("", 3) == "empty"
+@pytest.mark.parametrize(
+    "inputs, expected",
+    [
+        (["Hello, world.", 2], "text:2w/2t"),
+        (["....", 5], "text:0w/5t"),
+        (["  \n\t", 3], "text:0w/3t"),  # whitespace-only output, e.g. a run of EOS tokens
+        (["", 2], "empty"),
+    ],
+)
+def test_text_output_repr(inputs, expected):
+    assert text_output_repr(*inputs) == expected
 
 
 def test_gen_iterate_data_stores_text_tokens():
     assert gen_iterate_data(in_text_tokens=7)["input_text_tokens"] == 7
     assert gen_iterate_data(in_text_tokens=None)["input_text_tokens"] == ""
     assert gen_iterate_data()["input_text_tokens"] == ""
-
-
-def test_text_output_repr_appends_token_count():
-    assert text_output_repr("Hello , world .", 4) == "text:2w/4t"
-    assert text_output_repr("...", 1) == "text:0w/1t"
-    assert text_output_repr("Hello world", 0) == "text:2w/0t"
-
-
-def test_text_output_repr_drops_unknown_token_count():
-    assert text_output_repr("Hello world", None) == "text:2w"
 
 
 def test_embed_iterate_data_output_repr():

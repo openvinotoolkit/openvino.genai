@@ -912,8 +912,6 @@ class BenchPrompter(list):
     def __init__(self, args, prompts=None):
         list.__init__(self)
         self._args = args
-        # The spec is resolved here rather than in _load_prompts() so that
-        # get_prefix() can read prefix_alias on the prompts=-supplied path too.
         # An unknown/absent task falls back to the default spec, i.e. "P".
         use_case = args.get("use_case")
         self._task = getattr(use_case, "task", None) if use_case else None

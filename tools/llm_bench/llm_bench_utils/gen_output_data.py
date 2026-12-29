@@ -31,16 +31,17 @@ def text_output_repr(text, text_tokens=None):
     ``"image:512x512"``). *text_tokens* is the number of tokens the pipeline
     generated for *text*, reused from the generation result so the output is
     not tokenized again; ``None`` drops the suffix. Returns ``"empty"`` when the
-    output is empty or whitespace only — e.g. a broken model whose generated
+    output decodes to an empty string — e.g. a broken model whose generated
     tokens all decode to nothing — so it is not mistaken for missing data.
-    Text with no words but some characters (``"..."``) is ``"text:0w/<M>t"``.
+    Text with no words but some characters (``"..."``, whitespace only) is
+    ``"text:0w/<M>t"``.
 
     Callers pass the single generated string they also report elsewhere (the
     first batch element) with its own token count, matching ``prompt_repr``,
     which likewise describes one item rather than the whole batch — so the
     token count is not comparable with ``output_size``, which is batch-total.
     """
-    if not text or not text.strip():
+    if not text:
         return "empty"
     n = count_words(text)
     return f"text:{n}w/{text_tokens}t" if text_tokens is not None else f"text:{n}w"
