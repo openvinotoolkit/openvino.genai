@@ -654,6 +654,8 @@ void init_vlm_pipeline(py::module_& m) {
         .def("get_total_image_slice_count", &ov::genai::VLMPerfMetrics::get_total_image_slice_count,
              R"(Returns the total number of image slices processed for the request.
 An input image without explicit slicing metadata counts as one slice.)")
+        .def("__add__", &ov::genai::VLMPerfMetrics::operator+, py::arg("metrics"))
+        .def("__iadd__", &ov::genai::VLMPerfMetrics::operator+=, py::arg("right"))
         .def_readonly("vlm_raw_metrics", &ov::genai::VLMPerfMetrics::vlm_raw_metrics);
 
     // Registered before VLMDecodedResults so its speech_result renders as a Python type.
