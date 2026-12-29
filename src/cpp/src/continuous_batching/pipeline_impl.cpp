@@ -1477,6 +1477,11 @@ std::vector<EncodedGenerationResult> ContinuousBatchingPipeline::ContinuousBatch
     if (!scheduler_config.enable_prefix_caching && scheduler_config.cache_size == 0 && scheduler_config.num_kv_blocks == 0) {
         m_scheduler->clear_cache();
     }
+    for (size_t i = 0; i < step_payloads.size(); ++i) {
+        if (const auto& payload = step_payloads[i]) {
+            payload->finish_generation(results[i]);
+        }
+    }
     return results;
 }
 
@@ -1578,7 +1583,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::drop_requests() {
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::_end_step_state(const SequenceGroup::Ptr& request,
                                                                          GenerationStatus status) {
-    const auto state = request->take_step_state();
+    const auto state = request->pop_step_state();
     if (!state) {
         return;
     }

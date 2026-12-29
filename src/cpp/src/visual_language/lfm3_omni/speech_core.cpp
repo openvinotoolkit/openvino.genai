@@ -479,9 +479,10 @@ std::optional<int64_t> LFM3SpeechState::forced_token() const {
 
 std::vector<std::vector<int64_t>> LFM3SpeechState::codebook_history() const {
     std::vector<std::vector<int64_t>> history(m_config.num_codebooks);
-    for (const auto& frame : m_audio_history) {
+    const size_t window = std::min(m_frames.size(), m_config.audio_repetition_window);
+    for (size_t i = m_frames.size() - window; i < m_frames.size(); ++i) {
         for (size_t codebook = 0; codebook < m_config.num_codebooks; ++codebook) {
-            history[codebook].push_back(frame[codebook]);
+            history[codebook].push_back(m_frames[i][codebook]);
         }
     }
     return history;
@@ -520,10 +521,6 @@ std::vector<int64_t> LFM3SpeechState::accept_frame(std::vector<int64_t> codes, L
         std::fill(codes.begin(), codes.end(), m_config.audio_eos_code);
         m_mode = Mode::TEXT;
     } else {
-        m_audio_history.push_back(codes);
-        if (m_audio_history.size() > m_config.audio_repetition_window) {
-            m_audio_history.pop_front();
-        }
         m_frames.push_back(codes);
         if (m_stream_chunks && m_frames.size() % m_audio_chunk_frames == 0) {
             const StreamingStatus status = stream_up_to(m_frames.size(), false, models);

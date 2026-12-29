@@ -1135,8 +1135,8 @@ public:
         m_step_state = std::move(state);
     }
 
-    /// @brief Detaches the state for IStepHook::after_remove_request(); null once taken, so each state ends once.
-    std::unique_ptr<StepRequestState> take_step_state() {
+    /// @brief Detaches the state for IStepHook::after_remove_request(); null once popped, so each state ends once.
+    std::unique_ptr<StepRequestState> pop_step_state() {
         return std::exchange(m_step_state, nullptr);
     }
 

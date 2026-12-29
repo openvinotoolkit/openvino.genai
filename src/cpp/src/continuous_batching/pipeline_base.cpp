@@ -8,7 +8,6 @@
 #include <limits>
 #include <utility>
 
-#include "continuous_batching/step_hook.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/vlm_chat_context.hpp"
 #include "visual_language/vlm_utils.hpp"
@@ -36,15 +35,6 @@ ov::genai::GenerationStatus status_from_vlm_finish_reasons(
         return ov::genai::GenerationStatus::FINISHED;
     }
     return ov::genai::GenerationStatus::RUNNING;
-}
-
-void finish_step_payloads(const std::vector<std::shared_ptr<ov::genai::StepRequestPayload>>& payloads,
-                          std::vector<ov::genai::EncodedGenerationResult>& results) {
-    for (size_t i = 0; i < payloads.size(); ++i) {
-        if (const auto& payload = payloads[i]) {
-            payload->finish_generation(results.at(i));
-        }
-    }
 }
 
 // _fill_prompt_log_probs() reads the prompt token ids for echo, the sampler for the repetition penalty and n-gram ban.
@@ -425,25 +415,14 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
         PerfMetrics::emplace_duration(vlm_perf_metrics[i].vlm_raw_metrics.prepare_embeddings_durations, start_get_inputs_embeds);
     }
     std::vector<VLMDecodedResults> results;
-    std::vector<EncodedGenerationResult> encoded_results;
-    if (omni_streamer || !step_payloads.empty()) {
-        encoded_results = generate_with_omni_streamer(input_embeds_list,
-                                                      sampling_params,
-                                                      streamer,
-                                                      std::exchange(omni_streamer, nullptr),
-                                                      position_ids_list,
-                                                      original_prompt_ids_list,
-                                                      lm_extra_inputs_list,
-                                                      step_payloads);
-        finish_step_payloads(step_payloads, encoded_results);
-    } else {
-        encoded_results = generate(input_embeds_list,
-                                   sampling_params,
-                                   streamer,
-                                   position_ids_list,
-                                   original_prompt_ids_list,
-                                   lm_extra_inputs_list);
-    }
+    auto encoded_results = generate_with_omni_streamer(input_embeds_list,
+                                                       sampling_params,
+                                                       streamer,
+                                                       std::exchange(omni_streamer, nullptr),
+                                                       position_ids_list,
+                                                       original_prompt_ids_list,
+                                                       lm_extra_inputs_list,
+                                                       step_payloads);
     for (size_t i = 0; i < prompts.size(); i++) {
         utils::assert_request_was_scheduled(encoded_results[i].m_status, encoded_results[i].m_request_id);
         auto result = encoded_results[i];
@@ -696,24 +675,14 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
 
     std::vector<EncodedGenerationResult> encoded_results;
     try {
-        if (omni_streamer || !step_payloads.empty()) {
-            encoded_results = generate_with_omni_streamer(input_embeds_list,
-                                                          sampling_params,
-                                                          streamer,
-                                                          std::exchange(omni_streamer, nullptr),
-                                                          position_ids_list,
-                                                          original_prompt_ids_list,
-                                                          lm_extra_inputs_list,
-                                                          step_payloads);
-            finish_step_payloads(step_payloads, encoded_results);
-        } else {
-            encoded_results = generate(input_embeds_list,
-                                       sampling_params,
-                                       streamer,
-                                       position_ids_list,
-                                       original_prompt_ids_list,
-                                       lm_extra_inputs_list);
-        }
+        encoded_results = generate_with_omni_streamer(input_embeds_list,
+                                                      sampling_params,
+                                                      streamer,
+                                                      std::exchange(omni_streamer, nullptr),
+                                                      position_ids_list,
+                                                      original_prompt_ids_list,
+                                                      lm_extra_inputs_list,
+                                                      step_payloads);
     } catch (...) {
         // A failed generate must leave every history as a cancelled turn would.
         for (auto& chat_context : chat_contexts) {

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <type_traits>
 
 #include "continuous_batching/pipeline_base.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
@@ -171,31 +172,11 @@ public:
                                            const GenerationConfig& generation_config,
                                            const StreamerVariant& streamer,
                                            const std::optional<SpeechRequest>& speech_request) override {
-        auto start_time = std::chrono::steady_clock::now();
-        const auto run = [&](const GenerationConfig& config,
-                             const StreamerVariant& text_streamer,
-                             const std::shared_ptr<StepRequestPayload>& payload) {
-            std::vector<std::shared_ptr<StepRequestPayload>> step_payloads;
-            if (payload) {
-                step_payloads.push_back(payload);
-            }
-            // ContinuousBatchingPipeline::generate() takes no step payload, so the backend is called directly.
-            return m_impl.m_impl->generate({prompt},
-                                           {images},
-                                           {videos},
-                                           {videos_metadata},
-                                           {audios},
-                                           {config},
-                                           text_streamer,
-                                           nullptr,
-                                           step_payloads)[0];
-        };
-        if (speech_request) {
-            return decode_with_speech(generation_config, streamer, *speech_request, start_time, run);
+        if (!speech_request) {
+            return generate(prompt, images, videos, audios, videos_metadata, generation_config, streamer, nullptr);
         }
-        const auto decoded_results = run(generation_config, streamer, nullptr);
-        auto stop_time = std::chrono::steady_clock::now();
-        return finalize_decoded_results(decoded_results, start_time, stop_time);
+        return decode_with_speech(prompt, images, videos, audios, videos_metadata,
+                                  generation_config, streamer, *speech_request);
     }
 
     VLMDecodedResults generate(const std::string& prompt,
@@ -260,32 +241,11 @@ public:
                                            const GenerationConfig& generation_config,
                                            const StreamerVariant& streamer,
                                            const std::optional<SpeechRequest>& speech_request) override {
-        auto start_time = std::chrono::steady_clock::now();
-        ChatHistoryInternalState::get_or_create(history);
-        const auto run = [&](const GenerationConfig& config,
-                             const StreamerVariant& text_streamer,
-                             const std::shared_ptr<StepRequestPayload>& payload) {
-            std::vector<std::shared_ptr<StepRequestPayload>> step_payloads;
-            if (payload) {
-                step_payloads.push_back(payload);
-            }
-            // ContinuousBatchingPipeline::generate() takes no step payload, so the backend is called directly.
-            return m_impl.m_impl->generate({history},
-                                           {images},
-                                           {videos},
-                                           {videos_metadata},
-                                           {audios},
-                                           {config},
-                                           text_streamer,
-                                           nullptr,
-                                           step_payloads)[0];
-        };
-        if (speech_request) {
-            return decode_with_speech(generation_config, streamer, *speech_request, start_time, run);
+        if (!speech_request) {
+            return generate(history, images, videos, audios, videos_metadata, generation_config, streamer, nullptr);
         }
-        const auto decoded_results = run(generation_config, streamer, nullptr);
-        auto stop_time = std::chrono::steady_clock::now();
-        return finalize_decoded_results(decoded_results, start_time, stop_time);
+        return decode_with_speech(history, images, videos, audios, videos_metadata,
+                                  generation_config, streamer, *speech_request);
     }
 
     VLMDecodedResults generate(const ChatHistory& history,
@@ -378,12 +338,19 @@ private:
 
     /// @brief LFM3-Omni speech on continuous batching: the sampler draws the text slots under the rules the step hook
     /// sets, the hook makes the speech frames, and only the hook may end the turn on the speech tokens.
-    template <typename Generate>
-    VLMDecodedResults decode_with_speech(const GenerationConfig& generation_config,
+    template <typename Prompt>
+    VLMDecodedResults decode_with_speech(const Prompt& prompt,
+                                         const std::vector<ov::Tensor>& images,
+                                         const std::vector<ov::Tensor>& videos,
+                                         const std::vector<ov::Tensor>& audios,
+                                         const std::vector<VideoMetadata>& videos_metadata,
+                                         const GenerationConfig& generation_config,
                                          const StreamerVariant& streamer,
-                                         const SpeechRequest& speech_request,
-                                         std::chrono::steady_clock::time_point start_time,
-                                         const Generate& run) {
+                                         const SpeechRequest& speech_request) {
+        const auto start_time = std::chrono::steady_clock::now();
+        if constexpr (std::is_same_v<Prompt, ChatHistory>) {
+            ChatHistoryInternalState::get_or_create(prompt);
+        }
         check_lfm3_speech_models_loaded(m_speech_hook != nullptr);
         GenerationConfig text_config = generation_config;
         const GenerationConfig defaults = m_impl.get_config();
@@ -411,7 +378,15 @@ private:
         VLMDecodedResults decoded_results;
         text_streamer->start();
         try {
-            decoded_results = run(pipeline_config, std::monostate{}, payload);
+            decoded_results = m_impl.m_impl->generate({prompt},
+                                                      {images},
+                                                      {videos},
+                                                      {videos_metadata},
+                                                      {audios},
+                                                      {pipeline_config},
+                                                      std::monostate{},
+                                                      nullptr,
+                                                      {payload})[0];
         } catch (...) {
             // As in ContinuousBatchingImpl::generate(): the text streamer is ended on failure too, and an end()
             // failure is dropped so the original error reaches the caller.

@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <deque>
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
@@ -250,7 +249,6 @@ private:
     bool m_speech_streamer_stopped = false;
     size_t m_max_new_slots = 0;
     size_t m_generated_slots = 0;
-    std::deque<std::vector<int64_t>> m_audio_history;
     std::vector<std::vector<int64_t>> m_frames;
     std::vector<float> m_samples;
     size_t m_streamed_samples = 0;

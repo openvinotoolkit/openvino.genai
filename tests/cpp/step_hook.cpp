@@ -369,6 +369,29 @@ protected:
     }
 };
 
+TEST_F(LFM3StepHookTest, repetition_history_uses_only_recent_non_eos_frames) {
+    LFM3SpeechModels models(dir.path(), "CPU", ov::AnyMap{});
+    auto model_config = models.config();
+    model_config.audio_repetition_window = 2;
+    speech.max_new_tokens = 5;
+    speech.output_mode = SpeechOutputMode::SPEECH_ONLY;
+    const LFM3SpeechRequest request(speech, config);
+    LFM3SpeechState state(model_config, request, audio);
+    state.start(2);
+    state.accept_frame({0}, models);
+    EXPECT_EQ(state.codebook_history(), (std::vector<std::vector<int64_t>>{{0}}));
+    state.accept_frame({1}, models);
+    state.accept_frame({2}, models);
+    state.accept_frame({model_config.audio_eos_code}, models);
+    EXPECT_EQ(state.codebook_history(), (std::vector<std::vector<int64_t>>{{1, 2}}));
+
+    model_config.audio_repetition_window = 0;
+    LFM3SpeechState disabled(model_config, request, audio);
+    disabled.start(2);
+    disabled.accept_frame({1}, models);
+    EXPECT_EQ(disabled.codebook_history(), (std::vector<std::vector<int64_t>>{{}}));
+}
+
 TEST_F(LFM3StepHookTest, speech_after_failed_text_request_uses_forced_frame_tokens) {
     const auto streamer = std::make_shared<RecordingStreamer>();
     streamer->fail_write = true;
@@ -700,16 +723,16 @@ protected:
     const std::shared_ptr<FakeStepHook> hook = std::make_shared<FakeStepHook>();
 };
 
-TEST(SequenceGroupStepState, take_detaches_once) {
+TEST(SequenceGroupStepState, pop_detaches_once) {
     const auto group = std::make_shared<SequenceGroup>(0, TokenIds{1}, utils::get_greedy_config());
     auto state = std::make_unique<CountedState>(1, std::make_shared<size_t>(0));
     const auto* raw_state = state.get();
     group->set_step_state(std::move(state));
     ASSERT_EQ(group->get_step_state(), raw_state);
 
-    const auto taken = group->take_step_state();
-    EXPECT_EQ(taken.get(), raw_state);
-    EXPECT_FALSE(group->take_step_state());
+    const auto popped = group->pop_step_state();
+    EXPECT_EQ(popped.get(), raw_state);
+    EXPECT_FALSE(group->pop_step_state());
     EXPECT_EQ(group->get_step_state(), nullptr);
 }
 
@@ -1733,6 +1756,29 @@ TEST_F(CBStepHookFailureTest, rejects_error_with_other_fields) {
                                      }),
                                      "must return nothing else");
     }
+}
+
+TEST_F(CBStepHookTest, generate_finishes_only_the_matching_request_in_a_mixed_batch) {
+    struct TaggedPayload : FakeStepHook::Payload {
+        using FakeStepHook::Payload::Payload;
+        void finish_generation(EncodedGenerationResult& result) override {
+            result.m_generation_ids.at(0).push_back(tag);
+        }
+    };
+    PipelineTestInstance pipeline(hook);
+    const auto input = token_tensor({1}, {1, 1});
+    const auto results = pipeline.generate_with_omni_streamer({input, input},
+                                                              {make_config(3), make_config(3)},
+                                                              std::monostate{},
+                                                              nullptr,
+                                                              std::nullopt,
+                                                              std::nullopt,
+                                                              std::nullopt,
+                                                              {nullptr, std::make_shared<TaggedPayload>(42)});
+    ASSERT_EQ(results.size(), 2);
+    EXPECT_EQ(results[0].m_generation_ids.at(0).size(), 3);
+    EXPECT_EQ(results[1].m_generation_ids.at(0).size(), 4);
+    EXPECT_EQ(results[1].m_generation_ids.at(0).back(), 42);
 }
 
 TEST_F(CBStepHookFailureTest, generate_rejects_payload_count_mismatch) {

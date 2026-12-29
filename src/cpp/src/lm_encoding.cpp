@@ -466,7 +466,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
 
     if (step_hook) {
         const auto& group = sequence_groups.front();
-        auto state = group->take_step_state();
+        auto state = group->pop_step_state();
         step_hook->after_remove_request(*state, group, finish_info.streaming_finish_status);
     }
     return finish_info;
@@ -477,7 +477,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     }
     if (step_hook && sequence_groups.size() == 1) {
         const auto& group = sequence_groups.front();
-        if (auto state = group->take_step_state()) {
+        if (auto state = group->pop_step_state()) {
             try {
                 step_hook->after_remove_request(*state, group, GenerationStatus::FAILED);
             } catch (...) {
