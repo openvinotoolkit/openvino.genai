@@ -218,32 +218,53 @@ def test_vlm_text_only_kld_round_trip(model_id, tmp_path):
     gt_file = tmp_path / "gt.csv"
     target_dir = tmp_path / "kld_target"
 
-    run_wwb([
-        "--base-model", model_id,
-        "--num-samples", "1",
-        "--gt-data", str(gt_file),
-        "--device", "CPU",
-        "--model-type", "visual-text-only",
-        "--hf",
-        "--metrics", "kl_divergency",
-        "--kld-ctx", "512",
-        "--kld-chunk", "1",
-        "--omit-chat-template",
-    ])
+    run_wwb(
+        [
+            "--base-model",
+            model_id,
+            "--num-samples",
+            "1",
+            "--gt-data",
+            str(gt_file),
+            "--device",
+            "CPU",
+            "--model-type",
+            "visual-text-only",
+            "--hf",
+            "--metrics",
+            "kl_divergency",
+            "--kld-ctx",
+            "512",
+            "--kld-chunk",
+            "1",
+            "--omit-chat-template",
+        ]
+    )
 
-    run_wwb([
-        "--target-model", model_id,
-        "--num-samples", "1",
-        "--gt-data", str(gt_file),
-        "--device", "CPU",
-        "--model-type", "visual-text-only",
-        "--hf",
-        "--metrics", "kl_divergency",
-        "--kld-ctx", "512",
-        "--kld-chunk", "1",
-        "--omit-chat-template",
-        "--output", str(target_dir),
-    ])
+    run_wwb(
+        [
+            "--target-model",
+            model_id,
+            "--num-samples",
+            "1",
+            "--gt-data",
+            str(gt_file),
+            "--device",
+            "CPU",
+            "--model-type",
+            "visual-text-only",
+            "--hf",
+            "--metrics",
+            "kl_divergency",
+            "--kld-ctx",
+            "512",
+            "--kld-chunk",
+            "1",
+            "--omit-chat-template",
+            "--output",
+            str(target_dir),
+        ]
+    )
 
     reference = pd.read_csv(gt_file, keep_default_na=False)
     target = pd.read_csv(target_dir / "target.csv", keep_default_na=False)
