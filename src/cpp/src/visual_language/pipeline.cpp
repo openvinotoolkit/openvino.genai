@@ -1190,7 +1190,8 @@ VLMPipeline::VLMPipeline(
         auto language_model = utils::singleton_core().read_model(
             models_dir / "openvino_language_model.xml", {}, utils::get_model_properties(properties, "language_model"));
         if (utils::use_npu_paged_kernel(device, language_model, properties)) {
-            auto [device_properties, scheduler_config] = utils::npu_paged_kernel_config(language_model, properties, true);
+            auto [device_properties, scheduler_config] =
+                utils::npu_paged_kernel_config(language_model, properties, attention_backend);
             m_pimpl = std::make_shared<VLMContinuousBatchingAdapter>(language_model,
                                                                      models_dir,
                                                                      scheduler_config,
