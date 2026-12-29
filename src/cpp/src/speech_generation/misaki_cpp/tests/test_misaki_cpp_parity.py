@@ -70,6 +70,9 @@ MULTILINGUAL_PROMPT_CASES = [
     ("नमस्ते यह वाक संश्लेषण परीक्षण है।", "hi"),
     ("Ciao questo e un test di sintesi vocale.", "it"),
     ("Ola isto e um teste de sintese de voz.", "pt-br"),
+    ("Él dijo: '...no sé.'", "es"),
+    ("'Tu viens ?', demanda Ana.", "fr-fr"),
+    ("Hola. – (Dijo 'mundo.') 'Adiós.' (Fin.)", "es"),
 ]
 MULTILINGUAL_CASE_IDS = [f"multilingual-{language}" for _, language in MULTILINGUAL_PROMPT_CASES]
 
@@ -247,6 +250,16 @@ def test_misaki_cpp_vs_python_multilingual(text: str, language: str) -> None:
         f"C++ norm: {cpp_norm}\n"
         f"Python norm: {py_norm}"
     )
+
+
+@pytest.mark.skipif(not HAS_MISAKI_PYTHON, reason="misaki Python module not available")
+def test_misaki_cpp_keeps_text_before_lone_quote() -> None:
+    """A quote mark alone after the last punctuation must not drop the text before it."""
+    engine = _build_cpp_engine("es")
+    phonemes = engine.phonemize('Él dijo: "Hola."')
+
+    assert phonemes
+    assert phonemes == engine.phonemize('Él dijo: "Hola".')
 
 
 @pytest.mark.skipif(not HAS_MISAKI_PYTHON, reason="misaki Python module not available")
