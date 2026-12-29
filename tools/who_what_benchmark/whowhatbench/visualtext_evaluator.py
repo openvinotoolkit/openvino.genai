@@ -52,6 +52,8 @@ class VisualTextEvaluator(TextEvaluator):
         generation_config_extra=None,
         language="en",
         long_prompt=True,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         self.processor = processor
         self.is_image_input = task_type == "visual-text"
@@ -77,6 +79,8 @@ class VisualTextEvaluator(TextEvaluator):
             generation_config_extra=self.generation_config_extra,
             language=language,
             long_prompt=long_prompt,
+            sample_slice=sample_slice,
+            dataset_name=dataset_name,
         )
 
     def score(self, model_or_data, gen_answer_fn=None, **kwargs):
@@ -85,30 +89,24 @@ class VisualTextEvaluator(TextEvaluator):
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, self.generation_config)
         self.predictions = predictions
-
-        # Align gt_data with predictions (handles skipped prompts)
-        self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
         if self.similarity:
-            metric_dict, metric_per_question = self.similarity.evaluate(
-                self.gt_data, predictions
-            )
+            metric_dict, metric_per_question = self.similarity.evaluate(gt_data, predictions)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         if self.divergency:
-            metric_dict, metric_per_question = self.divergency.evaluate(
-                self.gt_data, predictions
-            )
+            metric_dict, metric_per_question = self.divergency.evaluate(gt_data, predictions)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         self.last_cmp = all_metrics_per_prompt
         self.last_cmp["prompts"] = predictions["prompts"].values
-        self.last_cmp["source_model"] = self.gt_data["answers"].values
+        self.last_cmp["source_model"] = gt_data["answers"].values
         self.last_cmp["optimized_model"] = predictions["answers"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
         self.last_cmp.rename(columns={"prompts": "prompt"}, inplace=True)
@@ -214,8 +212,6 @@ class VisualTextEvaluator(TextEvaluator):
                 data_path = files("whowhatbench.prompts").joinpath(prompts_file_path)
                 lang_prompt_data = yaml.safe_load(data_path.read_text(encoding="utf-8"))
                 prompts_list = list(lang_prompt_data[self.language]["prompts"])
-                if self.num_samples is not None:
-                    prompts_list = prompts_list[: self.num_samples]
                 input_data = {
                     "prompts": prompts_list,
                     "images": [None] * len(prompts_list),
@@ -223,16 +219,17 @@ class VisualTextEvaluator(TextEvaluator):
                 }
             elif self.is_image_input:
                 with patched_parquet(parquet_generate_tables):
-                    input_data = list(prepare_default_data_image(self.num_samples))
+                    input_data = list(prepare_default_data_image(self._samples_to_load()))
             else:
-                input_data = prepare_default_data_video(self.num_samples, self.frames_num)
+                input_data = prepare_default_data_video(self._samples_to_load(), self.frames_num)
             data = pd.DataFrame.from_dict(input_data)
 
-        if self.num_samples is not None:
-            data = data.iloc[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
+        data.index = sample_ids
 
         # Skip prompts that cause issues for specific models
         self._skip_prompts_for_model(data, model)
+        sample_ids = list(data.index)
 
         prompt_data = data["prompts"]
         image_data = data["images"]
@@ -268,6 +265,7 @@ class VisualTextEvaluator(TextEvaluator):
 
         res_data = {"prompts": list(prompts), "answers": answers}
         df = pd.DataFrame(res_data)
+        self._tag_samples(df, sample_ids)
 
         return df
 

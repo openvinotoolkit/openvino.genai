@@ -190,6 +190,8 @@ class EmbeddingsEvaluator(BaseEvaluator):
         padding_side=None,
         batch_size=None,
         pipeline_type: Literal["text-embedding", "image-embedding", "video-embedding"] = "text-embedding",
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         assert (
             base_model is not None or gt_data is not None
@@ -199,7 +201,7 @@ class EmbeddingsEvaluator(BaseEvaluator):
         self.test_data = test_data
         self.tokenizer = tokenizer
         self.processor = processor
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.generation_fn = gen_embeds_fn
         self.pooling_type = pooling_type
         self.normalize = normalize or False
@@ -231,17 +233,16 @@ class EmbeddingsEvaluator(BaseEvaluator):
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_folder)
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics_per_prompt = {}
         all_metrics = {}
-        all_metrics, all_metrics_per_prompt = self.similarity.evaluate(
-            self.gt_data[: self.num_samples], predictions[: self.num_samples]
-        )
+        all_metrics, all_metrics_per_prompt = self.similarity.evaluate(gt_data, predictions)
 
         self.last_cmp = all_metrics_per_prompt
-        self.last_cmp["passages"] = predictions["passages"].values[: self.num_samples]
-        self.last_cmp["source_model"] = self.gt_data["embeds_path"].values[: self.num_samples]
-        self.last_cmp["optimized_model"] = predictions["embeds_path"].values[: self.num_samples]
+        self.last_cmp["passages"] = predictions["passages"].values
+        self.last_cmp["source_model"] = gt_data["embeds_path"].values
+        self.last_cmp["optimized_model"] = predictions["embeds_path"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
 
         return pd.DataFrame(all_metrics_per_prompt), pd.DataFrame([all_metrics])
@@ -313,24 +314,26 @@ class EmbeddingsEvaluator(BaseEvaluator):
                     data = {"passages": list(self.test_data)}
                 data = pd.DataFrame.from_dict(data)
         else:
+            samples_to_load = self._samples_to_load()
             if self.pipeline_type == "text-embedding":
-                input_dataset = prepare_default_text_data(self.num_samples)
+                input_dataset = prepare_default_text_data(samples_to_load)
             elif self.pipeline_type == "image-embedding":
-                input_dataset = prepare_default_image_data(self.num_samples)
+                input_dataset = prepare_default_image_data(samples_to_load)
             elif self.pipeline_type == "video-embedding":
-                input_dataset = prepare_default_data_video(self.num_samples)
+                input_dataset = prepare_default_data_video(samples_to_load)
             else:
                 raise RuntimeError("Test data must contain 'passages' or 'images' or 'videos' keys")
             data = pd.DataFrame.from_dict(input_dataset)
 
-        texts = data["passages"].values if self.num_samples is None else data["passages"].values[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
+        texts = data["passages"].values
         images = []
         videos = []
 
         if self.pipeline_type == "image-embedding":
-            images = data["images"].values if self.num_samples is None else data["images"].values[: self.num_samples]
+            images = data["images"].values
         if self.pipeline_type == "video-embedding":
-            videos = data["videos"].values if self.num_samples is None else data["videos"].values[: self.num_samples]
+            videos = data["videos"].values
 
         embeds_paths = []
         passages = []
@@ -340,7 +343,7 @@ class EmbeddingsEvaluator(BaseEvaluator):
             os.makedirs(result_dir)
 
         for i, (texts_input, images_input, videos_input) in tqdm(
-            enumerate(itertools.zip_longest(texts, images, videos)),
+            zip(sample_ids, itertools.zip_longest(texts, images, videos)),
             total=max(len(texts), len(images), len(videos)),
             desc="Evaluate pipeline",
         ):
@@ -383,4 +386,4 @@ class EmbeddingsEvaluator(BaseEvaluator):
         res_data = {"passages": passages, "embeds_path": embeds_paths}
         df = pd.DataFrame(res_data)
 
-        return df
+        return self._tag_samples(df, sample_ids)

@@ -22,13 +22,15 @@ class SpeechRecognitionEvaluator(BaseEvaluator):
         num_samples: int = None,
         gen_answer_fn=None,
         speech_language: str = "",
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         if base_model is None and gt_data is None:
             raise ValueError("Speech recognition pipeline for evaluation or ground truth data must be defined")
 
         self.test_data = test_data
         self.max_new_tokens = max_new_tokens
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.generation_fn = gen_answer_fn
         self.similarity = TranscriptSimilarity(speech_language)
         self.last_cmp = None
@@ -37,8 +39,6 @@ class SpeechRecognitionEvaluator(BaseEvaluator):
             self.gt_data = self._generate_data(base_model, gen_answer_fn)
         else:
             self.gt_data = pd.read_csv(gt_data, keep_default_na=False)
-            if num_samples is not None:
-                self.gt_data = self.gt_data.iloc[:num_samples]
 
     def get_generation_fn(self):
         return self.generation_fn
@@ -47,8 +47,7 @@ class SpeechRecognitionEvaluator(BaseEvaluator):
         if not isinstance(self.test_data, dict):
             raise ValueError("Speech recognition requires audio test data (provide --dataset).")
         data = pd.DataFrame.from_dict(self.test_data)
-        if self.num_samples is not None:
-            data = data.iloc[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
 
         if gen_answer_fn is None:
             answers = [
@@ -60,31 +59,27 @@ class SpeechRecognitionEvaluator(BaseEvaluator):
                 gen_answer_fn(model, audio, self.max_new_tokens)
                 for audio in tqdm(data["audio"].values, desc="Evaluate pipeline")
             ]
-        return pd.DataFrame({"prompts": list(data["prompts"].values), "answers": answers})
+        df = pd.DataFrame({"prompts": list(data["prompts"].values), "answers": answers})
+        return self._tag_samples(df, sample_ids)
 
     def score(self, model_or_data, gen_answer_fn=None, output_dir=None, verbose=False, **kwargs):
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn)
-        if self.num_samples is not None:
-            predictions = predictions.iloc[: self.num_samples]
-        elif len(self.gt_data) != len(predictions):
-            raise ValueError(
-                f"Ground truth ({len(self.gt_data)} rows) and predictions ({len(predictions)} rows) differ in length"
-            )
         self.predictions = predictions
 
         self._validate_columns(self.gt_data, "Ground truth")
         self._validate_columns(predictions, "Prediction")
-        if not (self.gt_data["prompts"].astype(str).values == predictions["prompts"].astype(str).values).all():
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
+        if not (gt_data["prompts"].astype(str).values == predictions["prompts"].astype(str).values).all():
             raise ValueError("Ground truth and prediction audio ids ('prompts') do not match")
 
-        metric, per_prompt_metric = self.similarity.evaluate(self.gt_data, predictions)
+        metric, per_prompt_metric = self.similarity.evaluate(gt_data, predictions)
         self.last_cmp = pd.DataFrame(
             {
-                "prompt": self.gt_data["prompts"].values,
-                "source_model": self.gt_data["answers"].values,
+                "prompt": gt_data["prompts"].values,
+                "source_model": gt_data["answers"].values,
                 "optimized_model": predictions["answers"].values,
                 "similarity": per_prompt_metric["similarity"],
             }

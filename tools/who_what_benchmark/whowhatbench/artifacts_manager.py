@@ -97,7 +97,7 @@ class ArtifactsManager:
             return
         data = []
         for gen_token_np_path in paths_to_data:
-            data.append(np.load(gen_token_np_path))
+            data.append(np.load(gen_token_np_path) if gen_token_np_path is not None else None)
         return data
 
     def store(self, value, sample_idx, storage_kind, name):

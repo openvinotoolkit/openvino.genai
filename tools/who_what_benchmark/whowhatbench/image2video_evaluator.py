@@ -54,6 +54,8 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         image_dir=None,
         decode_timestep=Text2VideoEvaluator.DEF_DECODE_TIMESTEP,
         decode_noise_scale=Text2VideoEvaluator.DEF_DECODE_NOISE_SCALE,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         # Read by _generate_data(), which the base constructor calls.
         self.image_dir = image_dir
@@ -72,6 +74,8 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
             empty_adapters=empty_adapters,
             decode_timestep=decode_timestep,
             decode_noise_scale=decode_noise_scale,
+            sample_slice=sample_slice,
+            dataset_name=dataset_name,
         )
 
     def collect_default_data(self):
@@ -81,7 +85,8 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         with open(data_path, encoding="utf-8") as input_file:
             prompts = json.load(input_file)
 
-        num = self.num_samples if self.num_samples is not None else len(prompts)
+        samples_to_load = self._samples_to_load()
+        num = samples_to_load if samples_to_load is not None else len(prompts)
         with patched_parquet(parquet_generate_tables):
             samples = prepare_default_data(num_samples=min(num, len(prompts)))
 
@@ -186,8 +191,7 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         else:
             data = pd.DataFrame.from_dict(self.collect_default_data())
 
-        if self.num_samples is not None:
-            data = data.iloc[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
 
         res_keys = ["prompt", "negative_prompt", "width", "height", "guidance_scale"]
         res_data = {key: data[key].tolist() for key in res_keys if key in data.columns}
@@ -200,7 +204,7 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         if not os.path.exists(videos_dir):
             os.makedirs(videos_dir)
 
-        for i, (_, row) in tqdm(enumerate(data.iterrows()), total=len(data), desc="Evaluate pipeline"):
+        for i, (_, row) in tqdm(zip(sample_ids, data.iterrows()), total=len(data), desc="Evaluate pipeline"):
             set_seed(self.seed)
             rng = rng.manual_seed(self.seed)
             decode_timestep = self._get_optional_data_value(row, "decode_timestep", self.decode_timestep)
@@ -239,4 +243,4 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         res_data["videos"] = videos
         df = pd.DataFrame(res_data)
 
-        return df
+        return self._tag_samples(df, sample_ids)

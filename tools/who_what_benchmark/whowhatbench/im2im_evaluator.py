@@ -57,6 +57,8 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
         is_genai=False,
         image_dir=None,
         resolution=None,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         assert (
             base_model is not None or gt_data is not None
@@ -65,7 +67,7 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
         self.test_data = test_data
         self.metrics = metrics
         self.crop_prompt = crop_prompts
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.num_inference_steps = num_inference_steps or self.DEFAULT_NUM_INFERENCE_STEPS
         self.seed = seed
         self.similarity = None
@@ -119,15 +121,14 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
             with patched_parquet(parquet_generate_tables):
                 data = pd.DataFrame.from_dict(self._prepare_default_data())
 
-        if self.num_samples is not None:
-            data = data.iloc[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
         output_images = []
         rng = torch.Generator(device="cpu")
 
         if not os.path.exists(image_dir):
             os.makedirs(image_dir)
 
-        for i, row in tqdm(enumerate(data.to_dict("records")), total=len(data), desc="Evaluate pipeline"):
+        for i, row in tqdm(zip(sample_ids, data.to_dict("records")), total=len(data), desc="Evaluate pipeline"):
             set_seed(self.seed)
             rng = rng.manual_seed(self.seed)
             generation_kwargs = {
@@ -158,10 +159,10 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
         res_data = {"prompts": list(data["prompts"]), "images": output_images}
         df = pd.DataFrame(res_data)
 
-        return df
+        return self._tag_samples(df, sample_ids)
 
     def _prepare_default_data(self):
-        return prepare_default_data(self.num_samples)
+        return prepare_default_data(self._samples_to_load())
 
     def _resolve_conditioning_images(self, image):
         if isinstance(image, str):

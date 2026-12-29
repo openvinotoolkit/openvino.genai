@@ -10,6 +10,7 @@ from typing import Any, Union
 from importlib.resources import files
 
 from .registry import register_evaluator, BaseEvaluator
+from .sample_selection import get_sample_ids
 from .utils import SDMetricsCollector
 from .whowhat_metrics import TextDivergency, TextSimilarity, KLDivergency
 from .text_generation_strategies import GenerationStrategy, TextGenerationFn, TextGenerationContext
@@ -49,6 +50,8 @@ class TextEvaluator(BaseEvaluator):
         is_genai=False,
         is_llamacpp=False,
         output_dir=None,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         assert (
             base_model is not None or gt_data is not None
@@ -59,7 +62,7 @@ class TextEvaluator(BaseEvaluator):
         self.max_new_tokens = max_new_tokens
         self.tokenizer = tokenizer
         self._crop_question = crop_question
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.generation_config = generation_config
         self.seqs_per_request = seqs_per_request
         if gen_answer_fn is not None:
@@ -138,10 +141,10 @@ class TextEvaluator(BaseEvaluator):
         else:
             reference_token_ids_path = None
             if isinstance(self.gt_data, pd.DataFrame) and "prompt_input_ids_path" in self.gt_data.columns:
-                reference_token_ids_path = []
-                for _, row in self.gt_data.iterrows():
-                    if isinstance(row.get("prompt_input_ids_path"), str):
-                        reference_token_ids_path.append(row["prompt_input_ids_path"])
+                reference_token_ids_path = {}
+                for sample_id, path in zip(get_sample_ids(self.gt_data), self.gt_data["prompt_input_ids_path"]):
+                    if isinstance(path, str):
+                        reference_token_ids_path[sample_id] = path
 
             predictions = self._generate_data(
                 model_or_data,
@@ -151,33 +154,31 @@ class TextEvaluator(BaseEvaluator):
                 output_dir=output_dir,
             )
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
         if self.similarity:
-            metric_dict, metric_per_question = self.similarity.evaluate(self.gt_data, predictions)
+            metric_dict, metric_per_question = self.similarity.evaluate(gt_data, predictions)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         if self.divergency:
-            metric_dict, metric_per_question = self.divergency.evaluate(self.gt_data, predictions)
+            metric_dict, metric_per_question = self.divergency.evaluate(gt_data, predictions)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         if Metrics.KL_DIVERGENCY.value in self.metrics_list:
-            kl_metric_dict, kl_metric_per_question = self.kl_divergency.evaluate(self.gt_data, predictions)
+            kl_metric_dict, kl_metric_per_question = self.kl_divergency.evaluate(gt_data, predictions)
             all_metrics.update(kl_metric_dict)
             all_metrics_per_prompt.update(kl_metric_per_question)
 
-        compared_rows = min(len(self.gt_data), len(predictions))
         self.last_cmp = all_metrics_per_prompt
-        self.last_cmp["prompts"] = predictions["prompts"].values[:compared_rows]
-        self.last_cmp["source_model"] = (
-            self.gt_data["answers"].values[:compared_rows] if "answers" in self.gt_data else [""] * compared_rows
-        )
+        self.last_cmp["prompts"] = predictions["prompts"].values
+        self.last_cmp["source_model"] = gt_data["answers"].values if "answers" in gt_data else [""] * len(gt_data)
         self.last_cmp["optimized_model"] = (
-            predictions["answers"].values[:compared_rows] if "answers" in self.predictions else [""] * compared_rows
+            predictions["answers"].values if "answers" in predictions else [""] * len(predictions)
         )
         self.last_cmp = pd.DataFrame(self.last_cmp)
         self.last_cmp.rename(columns={"prompts": "prompt"}, inplace=True)
@@ -222,12 +223,15 @@ class TextEvaluator(BaseEvaluator):
             prompt_data = yaml.safe_load(data_path.read_text(encoding='utf-8'))
             data = pd.DataFrame.from_dict(prompt_data[self.language])
 
-        prompt_data = data["prompts"]
-        prompts = prompt_data.values if self.num_samples is None else prompt_data.values[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
+        prompts = data["prompts"].values
 
         sd_metrics = SDMetricsCollector()
         artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
-        generated_token_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
+        reference_paths = (
+            [reference_token_ids_path.get(sample_id) for sample_id in sample_ids] if reference_token_ids_path else None
+        )
+        generated_token_ids = artifacts_collector.collect_metadata_for_generation(reference_paths)
 
         if generation_config is None:
             for sample_idx, p in enumerate(tqdm(prompts, desc="Evaluate pipeline")):
@@ -282,5 +286,6 @@ class TextEvaluator(BaseEvaluator):
                         batch.clear()
 
         df = artifacts_collector.build_csv(self.language, self.long_prompt, self.metrics_list)
+        self._tag_samples(df, sample_ids)
         sd_metrics.add_columns(df)
         return df

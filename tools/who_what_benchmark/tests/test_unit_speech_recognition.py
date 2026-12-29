@@ -76,7 +76,6 @@ def test_score_uses_character_similarity_for_chinese(tmp_path):
     "columns, error",
     [
         ({"prompts": ["a", "b"]}, "missing required column"),
-        ({"prompts": ["a"], "answers": ["x"]}, "differ in length"),
         ({"prompts": ["a", "c"], "answers": ["x", "y"]}, "do not match"),
     ],
 )
@@ -87,6 +86,15 @@ def test_score_rejects_invalid_predictions(tmp_path, columns, error):
 
     with pytest.raises(ValueError, match=error):
         evaluator.score(str(target))
+
+
+def test_score_compares_common_samples_when_lengths_differ(tmp_path, caplog):
+    evaluator = SpeechRecognitionEvaluator(gt_data=_csv(tmp_path, "gt.csv", ["a", "b"], ["x", "y"]))
+    target = _csv(tmp_path, "target.csv", ["a"], ["x"])
+
+    per_prompt, _ = evaluator.score(target)
+    assert len(per_prompt) == 1
+    assert "common samples" in caplog.text
 
 
 class _FakeTranscriber:

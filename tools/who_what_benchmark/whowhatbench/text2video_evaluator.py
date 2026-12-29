@@ -47,6 +47,8 @@ class Text2VideoEvaluator(BaseEvaluator):
         empty_adapters=False,
         decode_timestep=DEF_DECODE_TIMESTEP,
         decode_noise_scale=DEF_DECODE_NOISE_SCALE,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         assert base_model is not None or gt_data is not None, (
             "Video generation pipeline for evaluation or ground truth data must be defined"
@@ -55,7 +57,7 @@ class Text2VideoEvaluator(BaseEvaluator):
         self.test_data = test_data
         self.metrics = metrics
         self.crop_prompt = crop_prompts
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.num_inference_steps = num_inference_steps or self.DEF_NUM_INF_STEPS
         self.seed = seed
         self.similarity = VideoSimilarity()
@@ -88,20 +90,20 @@ class Text2VideoEvaluator(BaseEvaluator):
         else:
             predictions = self._generate_data(model_or_data, gen_video_fn, video_folder)
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
         if self.similarity:
-            metric_dict, metric_per_frame = self.similarity.evaluate(self.gt_data, predictions)
+            metric_dict, metric_per_frame = self.similarity.evaluate(gt_data, predictions)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_frame)
 
-        n = min(len(self.gt_data), len(predictions))
         self.last_cmp = all_metrics_per_prompt
-        self.last_cmp["prompts"] = predictions["prompt"].values[:n]
-        self.last_cmp["source_model"] = self.gt_data["videos"].values[:n]
-        self.last_cmp["optimized_model"] = predictions["videos"].values[:n]
+        self.last_cmp["prompts"] = predictions["prompt"].values
+        self.last_cmp["source_model"] = gt_data["videos"].values
+        self.last_cmp["optimized_model"] = predictions["videos"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
 
         return pd.DataFrame(all_metrics_per_prompt), pd.DataFrame([all_metrics])
@@ -189,8 +191,7 @@ class Text2VideoEvaluator(BaseEvaluator):
             if key not in data:
                 data[key] = default_value
 
-        if self.num_samples is not None:
-            data = data.iloc[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
 
         res_data = {key: data[key].tolist() for key in data_keys}
         decode_timesteps = []
@@ -202,7 +203,7 @@ class Text2VideoEvaluator(BaseEvaluator):
         if not os.path.exists(videos_dir):
             os.makedirs(videos_dir)
 
-        for i, (_, row) in tqdm(enumerate(data.iterrows()), total=len(data), desc="Evaluate pipeline"):
+        for i, (_, row) in tqdm(zip(sample_ids, data.iterrows()), total=len(data), desc="Evaluate pipeline"):
             set_seed(self.seed)
             rng = rng.manual_seed(self.seed)
             decode_timestep = self._get_optional_data_value(row, "decode_timestep", self.decode_timestep)
@@ -240,4 +241,4 @@ class Text2VideoEvaluator(BaseEvaluator):
         res_data["videos"] = videos
         df = pd.DataFrame(res_data)
 
-        return df
+        return self._tag_samples(df, sample_ids)

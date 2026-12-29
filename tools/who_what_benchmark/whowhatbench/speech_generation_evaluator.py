@@ -886,12 +886,14 @@ class SpeechGenerationEvaluator(BaseEvaluator):
         speech_ref_audio: str = "",
         speech_ref_text: str = "",
         max_new_tokens: int = None,
+        sample_slice=None,
+        dataset_name=None,
     ) -> None:
         if base_model is None and gt_data is None:
             raise ValueError("Speech generation pipeline for evaluation or ground truth data must be defined")
 
         self.test_data = test_data
-        self.num_samples = num_samples
+        self._init_sampling(num_samples, sample_slice, dataset_name)
         self.generation_fn = gen_speech_fn
         self.whisper_model = whisper_model
         self.vocoder_path = vocoder_path
@@ -938,9 +940,10 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
         self._validate_required_columns(predictions, ["audio", "prompts"], "prediction data")
         self.predictions = predictions
+        gt_data, predictions = self._align_samples(self.gt_data, predictions)
 
-        has_text = TEXT_COL in self.gt_data.columns and TEXT_COL in predictions.columns
-        max_samples = min(len(self.gt_data), len(predictions))
+        has_text = TEXT_COL in gt_data.columns and TEXT_COL in predictions.columns
+        max_samples = len(gt_data)
 
         # Per-metric list of per-prompt values, in the column order used in the returned DataFrame.
         per_prompt: dict[str, list] = {
@@ -957,7 +960,7 @@ class SpeechGenerationEvaluator(BaseEvaluator):
         }
 
         for idx in tqdm(range(max_samples), desc="TTS similarity evaluation"):
-            gt_row = self.gt_data.iloc[idx]
+            gt_row = gt_data.iloc[idx]
             prediction_row = predictions.iloc[idx]
 
             scores = self._evaluator.evaluate(
@@ -987,18 +990,14 @@ class SpeechGenerationEvaluator(BaseEvaluator):
 
         aggregated = {col: _safe_metric_mean(values) for col, values in per_prompt.items()}
 
-        gt_texts = (
-            self.gt_data[TEXT_COL].values[:max_samples] if TEXT_COL in self.gt_data.columns else [""] * max_samples
-        )
-        pred_texts = (
-            predictions[TEXT_COL].values[:max_samples] if TEXT_COL in predictions.columns else [""] * max_samples
-        )
+        gt_texts = gt_data[TEXT_COL].values if TEXT_COL in gt_data.columns else [""] * max_samples
+        pred_texts = predictions[TEXT_COL].values if TEXT_COL in predictions.columns else [""] * max_samples
         self.last_cmp = pd.DataFrame(
             {
                 **per_prompt,
-                "prompt": predictions["prompts"].values[:max_samples],
-                "source_model": self.gt_data["audio"].values[:max_samples],
-                "optimized_model": predictions["audio"].values[:max_samples],
+                "prompt": predictions["prompts"].values,
+                "source_model": gt_data["audio"].values,
+                "optimized_model": predictions["audio"].values,
                 "reference_text": gt_texts,
                 "target_text": pred_texts,
             }
@@ -1142,8 +1141,8 @@ class SpeechGenerationEvaluator(BaseEvaluator):
             data = pd.DataFrame.from_dict(prompt_data["en"])
 
         self._validate_required_columns(data, ["prompts"], "input prompt data")
-        if self.num_samples is not None:
-            data = data.iloc[: self.num_samples]
+        data, sample_ids = self._select_samples(data)
+        data = data.reset_index(drop=True)
 
         if not os.path.exists(audio_dir):
             os.makedirs(audio_dir)
@@ -1203,15 +1202,16 @@ class SpeechGenerationEvaluator(BaseEvaluator):
                 generated_audio, generated_sr = result
                 generated_text = ""
 
-            audio_path = os.path.join(audio_dir, f"{idx}.wav")
+            audio_path = os.path.join(audio_dir, f"{sample_ids[idx]}.wav")
             sf.write(audio_path, generated_audio, samplerate=generated_sr)
             audios.append(audio_path)
             texts.append(generated_text or "")
 
-        return pd.DataFrame(
+        df = pd.DataFrame(
             {
                 "prompts": list(prompt_values),
                 "audio": audios,
                 TEXT_COL: texts,
             }
         )
+        return self._tag_samples(df, sample_ids)
