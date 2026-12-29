@@ -90,7 +90,10 @@ public:
 
     // Always a value: the plugin's estimate over every device the cache is split across.
     std::optional<size_t> get_available_memory() const override {
-        return m_cache.get_available_memory();
+        // reallocate() builds the whole new cache while the current one is still held.
+        const size_t held = m_cache.get_num_allocated_blocks(kv_group) * m_group.block_size_in_bytes;
+        const size_t available = m_cache.get_available_memory();
+        return available > held ? available - held : 0;
     }
 
     size_t get_block_size_in_bytes() const override {

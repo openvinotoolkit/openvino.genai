@@ -1599,8 +1599,10 @@ public:
     /**
      * Ensures the block pool has capacity for sequence-aware token targets.
      * @param sequence_token_targets Pairs of tokens per sequence and number of sequences with that target.
+     * @param max_total_blocks The pool grows to at most this many blocks.
      */
-    void ensure_sequence_token_capacity(const std::vector<std::pair<size_t, size_t>>& sequence_token_targets) {
+    void ensure_sequence_token_capacity(const std::vector<std::pair<size_t, size_t>>& sequence_token_targets,
+                                        size_t max_total_blocks = std::numeric_limits<size_t>::max()) {
         size_t required_blocks = 0;
         for (const auto& [tokens_per_sequence, num_sequences] : sequence_token_targets) {
             if (tokens_per_sequence == 0 || num_sequences == 0) {
@@ -1614,7 +1616,7 @@ public:
             required_blocks += blocks_per_sequence * num_sequences;
         }
         if (required_blocks > get_total_block_count()) {
-            increase_block_count_up_to(required_blocks);
+            increase_block_count_up_to(std::min(required_blocks, max_total_blocks));
         }
     }
 

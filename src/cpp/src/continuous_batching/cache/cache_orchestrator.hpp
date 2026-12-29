@@ -729,10 +729,16 @@ public:
      * Fixed-size-per-sequence managers are skipped.
      * @param sequence_token_targets Pairs of tokens per sequence and number of sequences with that target.
      */
-    void ensure_sequence_token_capacity(const std::vector<std::pair<size_t, size_t>>& sequence_token_targets) {
+    void ensure_sequence_token_capacity(const std::vector<std::pair<size_t, size_t>>& sequence_token_targets,
+                                        std::optional<size_t> memory_budget = std::nullopt) {
+        const size_t max_tokens = memory_budget ? max_additional_tokens_for_memory(*memory_budget) : 0;
         for (auto& [type, block_mgr] : m_block_managers) {
             if (!block_mgr->is_fixed_size_per_sequence()) {
-                block_mgr->ensure_sequence_token_capacity(sequence_token_targets);
+                const size_t block_size = block_mgr->get_block_size();
+                const size_t max_blocks =
+                    memory_budget ? block_mgr->get_total_block_count() + (max_tokens + block_size - 1) / block_size
+                                  : std::numeric_limits<size_t>::max();
+                block_mgr->ensure_sequence_token_capacity(sequence_token_targets, max_blocks);
             }
         }
     }
@@ -815,6 +821,20 @@ public:
             }
         }
         return std::nullopt;
+    }
+
+    /// @return Memory the blocks grown since the last allocate_cache_if_needed() will take once allocated.
+    size_t get_pending_allocation_bytes() const {
+        size_t total = 0;
+        for (const auto& [type, block_mgr] : m_block_managers) {
+            const auto& cache_mgr = m_cache_managers.at(type);
+            const size_t blocks = block_mgr->get_total_block_count();
+            const size_t allocated = cache_mgr->get_num_allocated_blocks();
+            if (blocks > allocated) {
+                total += (blocks - allocated) * cache_mgr->get_block_size_in_bytes();
+            }
+        }
+        return total;
     }
 
     size_t get_num_cache_tensors() const {
