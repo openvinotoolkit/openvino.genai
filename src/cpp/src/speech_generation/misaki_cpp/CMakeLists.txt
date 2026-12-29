@@ -30,6 +30,9 @@ add_library(misaki_cpp STATIC
   src/factory_stub.cpp
 )
 set_target_properties(misaki_cpp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+  target_compile_options(misaki_cpp PRIVATE /utf-8)
+endif()
 target_include_directories(misaki_cpp
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
