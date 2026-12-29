@@ -5,6 +5,9 @@ import pytest
 import logging
 import sys
 
+import numpy as np
+import pandas as pd
+
 from transformers import __version__ as transformers_version
 from packaging.version import Version
 
@@ -205,6 +208,64 @@ def test_vlm_chat(model_id, model_type, tmp_path):
 )
 def test_vlm_text_only(model_id, model_type, tmp_path):
     run_test(model_id, model_type, None, None, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    ["optimum-intel-internal-testing/tiny-random-llava"],
+)
+def test_vlm_text_only_kld_round_trip(model_id, tmp_path):
+    gt_file = tmp_path / "gt.csv"
+    target_dir = tmp_path / "kld_target"
+
+    run_wwb([
+        "--base-model", model_id,
+        "--num-samples", "1",
+        "--gt-data", str(gt_file),
+        "--device", "CPU",
+        "--model-type", "visual-text-only",
+        "--hf",
+        "--metrics", "kl_divergency",
+        "--kld-ctx", "512",
+        "--kld-chunk", "1",
+        "--omit-chat-template",
+    ])
+
+    run_wwb([
+        "--target-model", model_id,
+        "--num-samples", "1",
+        "--gt-data", str(gt_file),
+        "--device", "CPU",
+        "--model-type", "visual-text-only",
+        "--hf",
+        "--metrics", "kl_divergency",
+        "--kld-ctx", "512",
+        "--kld-chunk", "1",
+        "--omit-chat-template",
+        "--output", str(target_dir),
+    ])
+
+    reference = pd.read_csv(gt_file, keep_default_na=False)
+    target = pd.read_csv(target_dir / "target.csv", keep_default_na=False)
+    metrics = pd.read_csv(target_dir / "metrics.csv", keep_default_na=False)
+
+    assert len(reference) == len(target) == 1
+    assert len(reference["prompt_input_ids_path"]) == 1
+    assert len(reference["logits_path"]) == 1
+    assert reference["prompt_input_ids_path"].str.endswith("prompt_input_ids.npy").all()
+    assert reference["logits_path"].str.endswith("logits.npy").all()
+    assert target["prompt_input_ids_path"].str.endswith("prompt_input_ids.npy").all()
+    assert target["logits_path"].str.endswith("logits.npy").all()
+
+    reference_token_ids = np.load(reference["prompt_input_ids_path"].iloc[0])
+    target_token_ids = np.load(target["prompt_input_ids_path"].iloc[0])
+    reference_logits = np.load(reference["logits_path"].iloc[0])
+    target_logits = np.load(target["logits_path"].iloc[0])
+
+    np.testing.assert_array_equal(reference_token_ids, target_token_ids)
+    assert reference_logits.shape == target_logits.shape
+    np.testing.assert_allclose(reference_logits, target_logits, rtol=0.0, atol=0.0)
+    assert metrics["kl_divergency"].iloc[0] == pytest.approx(0.0, abs=1e-7)
 
 
 @pytest.mark.transformers_higher_v5_1
