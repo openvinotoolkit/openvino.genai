@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import re
 
 import pandas as pd
 import yaml
@@ -26,6 +27,8 @@ from .inputs_preprocessors import MODEL_TYPE_TO_CLS_MAPPING
 
 DEF_VIDEO_FRAMES_AMOUNT = 10
 DEF_VIDEO_FRAMES_AMOUNT_GEMMA4 = 32
+# Path produced by ArtifactsManager.store() for prompts stored as MetricStorageKind.TEXT_FILE
+PROMPT_FILE_PATH_PATTERN = re.compile(r"(?:^|[/\\])sample_(\d{5,})[/\\]prompts_\d+\.txt\Z")
 
 
 @register_evaluator("visual-text", "visual-video-text", "visual-text-only")
@@ -84,15 +87,29 @@ class VisualTextEvaluator(TextEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, self.generation_config)
-        self.predictions = predictions
 
         def has_file_prompts(prompts):
-            return len(prompts) > 0 and isinstance(prompts.iloc[0], str) and os.path.isfile(prompts.iloc[0])
+            if len(prompts) == 0 or not isinstance(prompts.iloc[0], str):
+                return False
+            prompt = prompts.iloc[0]
+            return PROMPT_FILE_PATH_PATTERN.search(prompt) is not None
 
-        # prompts may be stored as file paths or as a text string
-        # let's avoid to compare this when prompts are saved as file paths
-        if not (has_file_prompts(self.gt_data["prompts"]) or has_file_prompts(predictions["prompts"])):
+        # Align gt_data with predictions (handles skipped prompts)
+        gt_is_file = has_file_prompts(self.gt_data["prompts"])
+        pred_is_file = has_file_prompts(predictions["prompts"])
+        if gt_is_file and pred_is_file:
+            gt_ids = self.gt_data["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False)
+            pred_ids = predictions["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False)
+            self.gt_data = self.gt_data[gt_ids.isin(pred_ids)]
+            predictions = predictions[pred_ids.isin(gt_ids)]
+        elif gt_is_file or pred_is_file:
+            # Text and path prompts can't be matched, so compare by position
+            num_rows = min(len(self.gt_data), len(predictions))
+            self.gt_data = self.gt_data.iloc[:num_rows]
+            predictions = predictions.iloc[:num_rows]
+        else:
             self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+        self.predictions = predictions
 
         all_metrics_per_prompt = {}
         all_metrics = {}
