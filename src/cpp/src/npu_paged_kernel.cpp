@@ -14,19 +14,20 @@ namespace {
 // Increase it when what continuous batching binds or reads changes.
 constexpr int NPU_PAGED_KERNEL_VERSION = 1;
 
-bool is_filled_by_continuous_batching(const std::string& name) {
-    static const std::set<std::string> filled{"input_ids",
-                                              "position_ids",
+// The text inputs depend on how the pipeline feeds the tokens: as ids, or as the embeddings of a VLM.
+bool is_filled_by_continuous_batching(const std::string& name, bool takes_embeddings) {
+    static const std::set<std::string> filled{"position_ids",
                                               "past_lens",
                                               "subsequence_begins",
                                               "block_indices",
                                               "block_indices_begins",
                                               "max_context_len",
                                               "sampled_tokens_indices"};
-    return filled.count(name) != 0 || name.rfind("key_cache.", 0) == 0 || name.rfind("value_cache.", 0) == 0;
+    const bool text = takes_embeddings ? name == "inputs_embeds" || name == "per_layer_inputs" : name == "input_ids";
+    return text || filled.count(name) != 0 || name.rfind("key_cache.", 0) == 0 || name.rfind("value_cache.", 0) == 0;
 }
 
-void check_interface(const std::shared_ptr<ov::Model>& model) {
+void check_interface(const std::shared_ptr<ov::Model>& model, bool takes_embeddings) {
     const int version = model->has_rt_info("npu_paged_kernel", "version")
                             ? model->get_rt_info<int>({"npu_paged_kernel", "version"})
                             : 0;
@@ -39,7 +40,11 @@ void check_interface(const std::shared_ptr<ov::Model>& model) {
     // an input that is not filled would be read as garbage
     for (const auto& input : model->inputs()) {
         const auto& names = input.get_names();
-        OPENVINO_ASSERT(std::any_of(names.begin(), names.end(), is_filled_by_continuous_batching),
+        OPENVINO_ASSERT(std::any_of(names.begin(),
+                                    names.end(),
+                                    [takes_embeddings](const std::string& name) {
+                                        return is_filled_by_continuous_batching(name, takes_embeddings);
+                                    }),
                         "Continuous batching does not fill the input ",
                         input.get_any_name(),
                         " of the NPU paged-kernel model");
@@ -64,12 +69,15 @@ void check_interface(const std::shared_ptr<ov::Model>& model) {
         key_cache);
     // Bound on every step: the first dimension has to hold one full step of one sequence
     const int64_t tokens = position_ids[0].get_length();
-    const std::vector<std::pair<std::string, int64_t>> bound{{"input_ids", tokens},
-                                                             {"past_lens", 1},
-                                                             {"subsequence_begins", 2},
-                                                             {"block_indices", key_cache[0].get_length()},
-                                                             {"block_indices_begins", 2},
-                                                             {"max_context_len", 1}};
+    std::vector<std::pair<std::string, int64_t>> bound{{takes_embeddings ? "inputs_embeds" : "input_ids", tokens},
+                                                       {"past_lens", 1},
+                                                       {"subsequence_begins", 2},
+                                                       {"block_indices", key_cache[0].get_length()},
+                                                       {"block_indices_begins", 2},
+                                                       {"max_context_len", 1}};
+    if (ov::genai::utils::has_input(model, "per_layer_inputs")) {
+        bound.emplace_back("per_layer_inputs", tokens);
+    }
     for (const auto& [name, size] : bound) {
         const ov::PartialShape shape = model->input(name).get_partial_shape();  // throws if it is missing
         OPENVINO_ASSERT(shape.is_static() && (shape.size() == 0 ? 1 : shape[0].get_length()) >= size,
@@ -100,8 +108,9 @@ bool is_npu_paged_kernel(const std::shared_ptr<ov::Model>& model) {
 }
 
 void assert_not_npu_paged_kernel(const std::shared_ptr<ov::Model>& model) {
-    OPENVINO_ASSERT(!is_npu_paged_kernel(model),
-                    "A model with paged attention in its own NPU kernel is supported by LLMPipeline only");
+    OPENVINO_ASSERT(
+        !is_npu_paged_kernel(model),
+        "A model with paged attention in its own NPU kernel is supported by LLMPipeline and VLMPipeline only");
 }
 
 bool use_npu_paged_kernel(const std::string& device,
@@ -117,8 +126,9 @@ bool use_npu_paged_kernel(const std::string& device,
 }
 
 std::pair<ov::AnyMap, SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
-                                                               const ov::AnyMap& properties) {
-    check_interface(model);
+                                                               const ov::AnyMap& properties,
+                                                               bool takes_embeddings) {
+    check_interface(model, takes_embeddings);
     const auto lookup = properties.find(ov::genai::prompt_lookup.name());
     OPENVINO_ASSERT(
         properties.count(DRAFT_MODEL_ARG_NAME) == 0 && (lookup == properties.end() || !lookup->second.as<bool>()),

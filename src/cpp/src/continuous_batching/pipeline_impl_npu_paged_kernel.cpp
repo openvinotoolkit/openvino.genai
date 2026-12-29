@@ -3,6 +3,8 @@
 
 #include "continuous_batching/pipeline_impl.hpp"
 #include "npu_paged_kernel.hpp"
+#include "utils.hpp"
+#include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
 
@@ -24,6 +26,13 @@ public:
                             sampling_params.num_return_sequences == 1 && !sampling_params.is_tree_search(),
                         "This model returns the logits of one token per step: echo, beam search, tree search and "
                         "several return sequences are not supported");
+        OPENVINO_ASSERT(!lm_extra_inputs || lm_extra_inputs->count("token_type_ids") == 0,
+                        "The NPU paged-kernel model does not take the token_type_ids of its embedding models");
+        // M-RoPE embedders give [3 or 4, 1, tokens]
+        OPENVINO_ASSERT(
+            !m_inputs_embedder ||
+                m_inputs_embedder->get_position_ids(input_ids.get_shape().at(1), 0).first.get_shape().size() < 3,
+            "The NPU paged-kernel model takes one position per token, its embedding models give multimodal positions");
         return ContinuousBatchingImpl::add_request(request_id,
                                                    input_ids,
                                                    sampling_params,
@@ -51,25 +60,43 @@ protected:
 
 std::shared_ptr<ContinuousBatchingPipeline::ContinuousBatchingImpl>
 ContinuousBatchingPipeline::ContinuousBatchingImpl::create(const std::shared_ptr<ov::Model>& model,
+                                                           std::shared_ptr<InputsEmbedder> inputs_embedder,
                                                            const Tokenizer& tokenizer,
                                                            const SchedulerConfig& scheduler_config,
                                                            const std::string& device,
                                                            const ov::AnyMap& properties,
                                                            const GenerationConfig& generation_config) {
     if (utils::is_npu_paged_kernel(model)) {
-        return std::make_shared<NpuPagedKernel>(model,
-                                                tokenizer,
-                                                scheduler_config,
-                                                device,
-                                                properties,
-                                                generation_config);
+        OPENVINO_ASSERT(!inputs_embedder || !utils::has_input(model, "per_layer_inputs") ||
+                            inputs_embedder->get_per_layer_embeddings_callback(),
+                        "The model takes per_layer_inputs, which the embedding models of this VLM do not produce");
+        return inputs_embedder ? std::make_shared<NpuPagedKernel>(model,
+                                                                  inputs_embedder,
+                                                                  tokenizer,
+                                                                  scheduler_config,
+                                                                  device,
+                                                                  properties,
+                                                                  generation_config)
+                               : std::make_shared<NpuPagedKernel>(model,
+                                                                  tokenizer,
+                                                                  scheduler_config,
+                                                                  device,
+                                                                  properties,
+                                                                  generation_config);
     }
-    return std::make_shared<ContinuousBatchingImpl>(model,
-                                                    tokenizer,
-                                                    scheduler_config,
-                                                    device,
-                                                    properties,
-                                                    generation_config);
+    return inputs_embedder ? std::make_shared<ContinuousBatchingImpl>(model,
+                                                                      inputs_embedder,
+                                                                      tokenizer,
+                                                                      scheduler_config,
+                                                                      device,
+                                                                      properties,
+                                                                      generation_config)
+                           : std::make_shared<ContinuousBatchingImpl>(model,
+                                                                      tokenizer,
+                                                                      scheduler_config,
+                                                                      device,
+                                                                      properties,
+                                                                      generation_config);
 }
 
 }  // namespace ov::genai
