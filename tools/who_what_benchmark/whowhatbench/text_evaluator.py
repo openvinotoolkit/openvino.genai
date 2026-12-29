@@ -57,7 +57,7 @@ def split_into_token_blocks_with_ids(tokenizer, texts, block_size, num_samples=N
     samples = []
     context_count = min(len(contexts), target_contexts) if target_contexts is not None else len(contexts)
     for start in range(0, context_count, kld_chunk):
-        grouped = contexts[start:start + kld_chunk]
+        grouped = contexts[start : start + kld_chunk]
         if not grouped:
             break
         sample_ids = np.concatenate(grouped).reshape(1, -1)
@@ -70,9 +70,12 @@ def split_into_token_blocks_with_ids(tokenizer, texts, block_size, num_samples=N
 
 
 def split_into_token_blocks(tokenizer, texts, block_size, num_samples=None, kld_chunk=1):
-    return [prompt for prompt, _ in split_into_token_blocks_with_ids(
-        tokenizer, texts, block_size, num_samples=num_samples, kld_chunk=kld_chunk
-    )]
+    return [
+        prompt
+        for prompt, _ in split_into_token_blocks_with_ids(
+            tokenizer, texts, block_size, num_samples=num_samples, kld_chunk=kld_chunk
+        )
+    ]
 
 
 @register_evaluator("text")

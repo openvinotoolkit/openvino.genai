@@ -49,15 +49,16 @@ def test_kld_rejects_invalid_artifacts(tmp_path, case):
 
 @pytest.mark.parametrize("limit,expected_count", [(1, 1), (None, 5), (10, 5)])
 def test_visual_kld_reference_respects_sample_limit(tmp_path, monkeypatch, limit, expected_count):
-    reference = pd.concat([
-        _kld_data(tmp_path, f"reference_{index}", [[2.0, 0.0]], [[1, 2]])
-        for index in range(5)
-    ], ignore_index=True)
+    reference = pd.concat(
+        [_kld_data(tmp_path, f"reference_{index}", [[2.0, 0.0]], [[1, 2]]) for index in range(5)], ignore_index=True
+    )
     reference["prompts"] = [f"prompt {index}" for index in range(5)]
     reference_path = tmp_path / "reference.csv"
     reference.to_csv(reference_path, index=False)
     evaluator = VisualTextEvaluator(
-        gt_data=str(reference_path), num_samples=limit, task_type="visual-text-only",
+        gt_data=str(reference_path),
+        num_samples=limit,
+        task_type="visual-text-only",
         metrics_list=[Metrics.KL_DIVERGENCY.value],
     )
 
@@ -72,10 +73,9 @@ def test_visual_kld_reference_respects_sample_limit(tmp_path, monkeypatch, limit
 
 
 def test_visual_kld_worst_examples_are_ordered_descending(tmp_path):
-    reference = pd.concat([
-        _kld_data(tmp_path, f"reference_{index}", [[2.0, 0.0]], [[1, 2]])
-        for index in range(3)
-    ], ignore_index=True)
+    reference = pd.concat(
+        [_kld_data(tmp_path, f"reference_{index}", [[2.0, 0.0]], [[1, 2]]) for index in range(3)], ignore_index=True
+    )
     reference["prompts"] = ["prompt 1", "prompt 2", "prompt 3"]
     reference_path = tmp_path / "reference.csv"
     reference.to_csv(reference_path, index=False)
@@ -85,9 +85,15 @@ def test_visual_kld_worst_examples_are_ordered_descending(tmp_path):
         task_type="visual-text-only",
         metrics_list=[Metrics.KL_DIVERGENCY.value],
     )
-    evaluator.last_cmp = pd.DataFrame({
-        "prompt": ["a", "b", "c"],
-        "kl_divergency": [0.1, 0.9, 0.5],
-    })
+    evaluator.last_cmp = pd.DataFrame(
+        {
+            "prompt": ["a", "b", "c"],
+            "kl_divergency": [0.1, 0.9, 0.5],
+        }
+    )
 
-    assert [row["kl_divergency"] for row in evaluator.worst_examples(top_k=3, metric="kl_divergency")] == [0.9, 0.5, 0.1]
+    assert [row["kl_divergency"] for row in evaluator.worst_examples(top_k=3, metric="kl_divergency")] == [
+        0.9,
+        0.5,
+        0.1,
+    ]

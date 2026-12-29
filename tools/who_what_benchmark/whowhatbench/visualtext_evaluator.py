@@ -142,8 +142,9 @@ class VisualTextEvaluator(TextEvaluator):
 
         return res
 
-    def _generate_data(self, model, gen_answer_fn=None, generation_config=None,
-                       reference_token_ids_path=None, output_dir=None):
+    def _generate_data(
+        self, model, gen_answer_fn=None, generation_config=None, reference_token_ids_path=None, output_dir=None
+    ):
         if Metrics.KL_DIVERGENCY.value in self.metrics_list:
             return super()._generate_data(model, gen_answer_fn, generation_config, reference_token_ids_path, output_dir)
 
