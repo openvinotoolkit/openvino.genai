@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <vector>
 
 #include "automatic_speech_recognition/audios_view.hpp"
 #include "openvino/genai/automatic_speech_recognition/pipeline.hpp"
+#include "streaming_session_impl_base.hpp"
 #include "utils.hpp"
 
 namespace ov::genai {
@@ -43,7 +45,25 @@ public:
         m_generation_config = std::move(config);
     }
 
+    virtual std::unique_ptr<ASRStreamingSessionImpl> create_streaming_session_impl(
+        const ASRStreamingConfig& streaming_config,
+        const ASRGenerationConfig& generation_config) {
+        OPENVINO_THROW("Streaming is not supported for this ASR model type");
+    }
+
+    /// Number of streaming sessions the implementation serves concurrently. Implementations that run a pass on a
+    /// shared infer request without batching support one session.
+    virtual size_t max_streaming_sessions() const {
+        return 1;
+    }
+
+    /// Reserve a streaming session. Throws if max_streaming_sessions() sessions are alive.
+    ASRStreamingSessionSlot acquire_streaming_session_slot();
+
     virtual ~ASRPipelineImplBase() = default;
+
+private:
+    std::atomic<size_t> m_live_streaming_sessions{0};
 
 protected:
     static const std::vector<float>& validate_single_audio_and_get(const AudiosView& audios) {

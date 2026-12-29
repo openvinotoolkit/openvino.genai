@@ -16,9 +16,16 @@ public:
                            const ov::PartialShape& lhs_shape,
                            const bool decompose_cross_attention_spda_ops);
 
-    void start_async(const Tensor& encoder_hidden_state, const Tensor& input_ids, const Tensor& beam_idx) override;
+    void start_async(const Tensor& encoder_hidden_state,
+                     const Tensor& input_ids,
+                     const Tensor& beam_idx,
+                     std::optional<size_t> extra_logits_position) override;
 
     Tensor wait() override;
+
+    bool supports_extra_logits_position() const override {
+        return m_has_sampled_tokens_indices;
+    }
 
     void reset_state() override;
 
@@ -31,6 +38,9 @@ private:
     ov::InferRequest m_request;
     bool m_has_cache_position = true;
     void _set_cache_position_tensor(const size_t seq_len);
+
+    bool m_has_sampled_tokens_indices = false;
+    void set_sampled_tokens_indices(const size_t seq_len, std::optional<size_t> extra_logits_position);
 
     bool m_decompose_cross_attention_spda_ops = false;
 };

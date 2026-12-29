@@ -298,16 +298,6 @@ describe("LLMPipeline in chat mode", () => {
     // We need to keep previous messages between tests to avoid error for SDPA backend (macOS in CI)
     chatHistory.push({ role: "assistant", content: chunks.join("") });
   });
-
-  it("startChat(systemMessage) then generate() then finishChat()", async () => {
-    await pipeline.startChat("You are a helpful assistant.");
-    const config = { max_new_tokens: 10 };
-    const result = await pipeline.generate("Reply with one word: hello", config);
-    const result2 = await pipeline.generate("Reply with one word: bye", config);
-    await pipeline.finishChat();
-    assert.ok(result.texts[0].length > 0);
-    assert.ok(result2.texts[0].length > 0);
-  });
 });
 
 describe("LLMPipeline perf metrics", () => {

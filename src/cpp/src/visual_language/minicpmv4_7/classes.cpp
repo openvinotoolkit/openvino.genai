@@ -746,8 +746,8 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderMiniCPMv4_7::get_gen
     return {position_ids, rope_delta};
 }
 
-void InputsEmbedderMiniCPMv4_7::start_chat(const std::string& system_message) {
-    IInputsEmbedder::start_chat(system_message);
+void InputsEmbedderMiniCPMv4_7::start_chat() {
+    IInputsEmbedder::start_chat();
     m_position_ids = ov::Tensor();
     m_rope_delta = 0;
 }

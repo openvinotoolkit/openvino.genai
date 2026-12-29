@@ -366,9 +366,3 @@ def should_skip_npuw_tests():
         condition=sys.platform == "darwin" or platform.machine() in {"aarch64", "arm64", "ARM64"},
         reason="NPU plugin is only available on Linux and Windows x86_64",
     )
-
-
-class GenerationChatInputsType(Enum):
-    STRING = 1,
-    ENCODED_INPUTS = 2,
-    CHAT_HISTORY = 3

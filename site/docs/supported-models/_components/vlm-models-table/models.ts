@@ -314,6 +314,18 @@ export const VLM_MODELS: VLMModelType[] = [
     ],
   },
   {
+    architecture: 'Qwen4',
+    models: [
+      {
+        name: 'Qwen4-35B-A3B',
+        links: [
+          'https://huggingface.co/Qwen/Qwen4-35B-A3B',
+        ],
+        notesLink: '#qwen4-notes',
+      },
+    ],
+  },
+  {
     architecture: 'DeepseekOCR2ForCausalLM',
     models: [
       {

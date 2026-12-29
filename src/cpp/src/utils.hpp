@@ -50,13 +50,6 @@ constexpr bool is_container<T,
     std::void_t<decltype(std::declval<T>().begin()),
                 decltype(std::declval<T>().end())>> = true;
 
-enum class GenerationChatInputsType {
-    UNDEF = 0, // Default value, type of inputs is not defined
-    STRING = 1, // Type of inputs is StringInputs
-    ENCODED_INPUTS = 2, // Type of inputs is EncodedInputs
-    CHAT_HISTORY = 3, // Type of inputs is ChatHistory
-};
-
 struct GenerationFinishInfo
 {
     EncodedResults results;
@@ -76,6 +69,24 @@ inline void assert_request_was_scheduled(GenerationStatus status, uint64_t reque
                     "available cache budget (out of memory). Increase cache_size / num_kv_blocks, reduce the "
                     "prompt or generation length, or for hybrid (linear-attention) models raise "
                     "cache_interval_multiplier to lower per-token cache usage.");
+}
+
+inline bool requests_token_logprobs(const GenerationConfig& config) {
+    return config.top_logprobs > 0 || !config.logprob_token_ids.empty();
+}
+
+// For generate() calls that return text: text results have no token ids to match the log-probabilities with.
+inline void assert_no_token_logprobs_for_text(const GenerationConfig& config) {
+    OPENVINO_ASSERT(!requests_token_logprobs(config),
+                    "'top_logprobs' and 'logprob_token_ids' results are not returned with text. Pass token ids to "
+                    "generate() or use ContinuousBatchingPipeline::add_request() to get them.");
+}
+
+inline void assert_logprob_token_ids_in_vocab(const GenerationConfig& config, size_t vocab_size) {
+    for (const int64_t token_id : config.logprob_token_ids) {
+        OPENVINO_ASSERT(token_id >= 0 && static_cast<size_t>(token_id) < vocab_size,
+                        "'logprob_token_ids' must be within [0, ", vocab_size, "), but it contains a value ", token_id);
+    }
 }
 
 Tensor init_attention_mask(const Tensor& position_ids);

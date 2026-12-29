@@ -145,8 +145,9 @@ public:
 
 - `VLMDirectoryModelSource` loads `openvino_<name>_model.xml` from the model directory. `compile_model()` compiles from the file path so `CACHE_DIR` can skip model reading.
 - `VLMModelsMapSource` loads from a `ModelsMap` keyed by `<name>` (LLaVA-NeXT-Video's `vision_resampler` uses the `resampler` key) and reads config files from a separate config directory.
+- `VLMModelPtrMapSource` owns models in an `OVModelPtrMap` and a temporary config directory. For GGUF, the loader writes generated config files into that directory. `read_model()` returns a clone.
 
-Submodels are addressed by logical name (for example `"vision_embeddings"`, `"text_embeddings"`, `"resampler"`). Use `has_model()` for optional submodels, `compile_model()` when the model is compiled as is, and `read_model()` when the graph must be modified before compilation. Read JSON configs from `get_config_dir()`.
+Submodels are addressed by logical name (for example `"vision_embeddings"`, `"text_embeddings"`, `"resampler"`). Use `has_model()` for optional submodels, `compile_model()` when the model is compiled as is, and `read_model()` when the graph must be modified before compilation. Use `get_config_dir()` to locate the config files; VLM and processor configs are loaded from that directory by their consumers.
 
 ### EncodedImage (vision_encoder.hpp)
 

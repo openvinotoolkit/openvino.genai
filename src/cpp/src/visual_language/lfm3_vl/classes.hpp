@@ -9,12 +9,20 @@ namespace ov::genai {
 
 class VisionEncoderLFM3VL : public VisionEncoder {
 public:
-    using VisionEncoder::VisionEncoder;
+    VisionEncoderLFM3VL(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
     EncodedVideo encode_frames(const std::vector<ov::Tensor>& frames) override;
 
 private:
+    /// Normalize / patchify run inside the vision model on u8 frames (default).
+    /// VISION_PREPROCESS=CPP keeps the CPU loop that fills the f32 pixel_values input.
+    bool m_use_ov_vision_preprocess = true;
+
+    void compile_vision_encoder(const std::shared_ptr<ov::Model>& model,
+                                const std::string& device,
+                                const ov::AnyMap& properties);
+
     EncodedVideo encode_frames_with_config(const std::vector<ov::Tensor>& frames,
                                           const ProcessorConfig& config,
                                           bool is_video);

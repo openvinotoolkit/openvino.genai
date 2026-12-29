@@ -838,8 +838,8 @@ void InputsEmbedderPhi4MM::update_chat_history(
     }
 }
 
-void InputsEmbedderPhi4MM::start_chat(const std::string& system_message) {
-    IInputsEmbedder::start_chat(system_message);
+void InputsEmbedderPhi4MM::start_chat() {
+    IInputsEmbedder::start_chat();
     m_tokens_per_images.clear();
 }
 

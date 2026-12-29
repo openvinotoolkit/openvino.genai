@@ -12,6 +12,17 @@
 namespace ov {
 namespace genai {
 
+namespace {
+
+// State variables of the prefix KV cache, one per block and per key/value.
+constexpr const char* PREFIX_CACHE_STATE_PREFIX = "past_key_values.";
+
+bool is_prefix_cache_state(const std::string& name) {
+    return name.rfind(PREFIX_CACHE_STATE_PREFIX, 0) == 0;
+}
+
+}  // namespace
+
 QwenImage21Transformer2DModel::Config::Config(const std::filesystem::path& config_path) {
     std::ifstream file(config_path);
     OPENVINO_ASSERT(file.is_open(), "Failed to open ", config_path);
@@ -32,6 +43,9 @@ QwenImage21Transformer2DModel::Config::Config(const std::filesystem::path& confi
 QwenImage21Transformer2DModel::QwenImage21Transformer2DModel(const std::filesystem::path& root_dir)
     : m_config(root_dir / "config.json") {
     m_model = utils::singleton_core().read_model(root_dir / "openvino_model.xml");
+    for (const auto& variable : m_model->get_variables()) {
+        m_has_prefix_cache |= is_prefix_cache_state(variable->get_info().variable_id);
+    }
 }
 
 QwenImage21Transformer2DModel::QwenImage21Transformer2DModel(const std::filesystem::path& root_dir,
@@ -100,6 +114,19 @@ ov::Tensor QwenImage21Transformer2DModel::infer(const ov::Tensor latent, const o
     m_request.infer();
 
     return m_request.get_output_tensor();
+}
+
+bool QwenImage21Transformer2DModel::has_prefix_cache() const {
+    return m_has_prefix_cache;
+}
+
+void QwenImage21Transformer2DModel::reset_prefix_cache() {
+    OPENVINO_ASSERT(m_request, "Transformer model must be compiled first");
+    for (ov::VariableState& state : m_request.query_state()) {
+        if (is_prefix_cache_state(state.get_name())) {
+            state.reset();
+        }
+    }
 }
 
 }  // namespace genai

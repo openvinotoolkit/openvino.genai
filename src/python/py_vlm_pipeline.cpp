@@ -654,6 +654,8 @@ void init_vlm_pipeline(py::module_& m) {
         .def("get_total_image_slice_count", &ov::genai::VLMPerfMetrics::get_total_image_slice_count,
              R"(Returns the total number of image slices processed for the request.
 An input image without explicit slicing metadata counts as one slice.)")
+        .def("__add__", &ov::genai::VLMPerfMetrics::operator+, py::arg("metrics"))
+        .def("__iadd__", &ov::genai::VLMPerfMetrics::operator+=, py::arg("right"))
         .def_readonly("vlm_raw_metrics", &ov::genai::VLMPerfMetrics::vlm_raw_metrics);
 
     // Registered before VLMDecodedResults so its speech_result renders as a Python type.
@@ -868,20 +870,6 @@ An input image without explicit slicing metadata counts as one slice.)")
             kwargs: Device properties
         )")
 
-        .def("start_chat", [](ov::genai::VLMPipeline& pipe, const std::string& system_message) {
-            PyErr_WarnEx(PyExc_DeprecationWarning,
-                         "start_chat() / finish_chat() API is deprecated and will be removed in the next major release. "
-                         "Please use generate() with ChatHistory argument.",
-                         1);
-            pipe.start_chat(system_message);
-        }, py::arg("system_message") = "")
-        .def("finish_chat", [](ov::genai::VLMPipeline& pipe) {
-            PyErr_WarnEx(PyExc_DeprecationWarning,
-                         "start_chat() / finish_chat() API is deprecated and will be removed in the next major release. "
-                         "Please use generate() with ChatHistory argument.",
-                         1);
-            pipe.finish_chat();
-        })
         .def("set_chat_template", &ov::genai::VLMPipeline::set_chat_template, py::arg("chat_template"))
         .def("get_tokenizer", &ov::genai::VLMPipeline::get_tokenizer)
         .def("get_generation_config", &ov::genai::VLMPipeline::get_generation_config, py::return_value_policy::copy)

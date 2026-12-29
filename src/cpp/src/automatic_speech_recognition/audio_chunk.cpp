@@ -102,12 +102,12 @@ std::vector<ov::genai::AudioChunk> split_audio_into_chunks(const std::vector<flo
     OPENVINO_ASSERT(max_chunk_sec > 0, "max_chunk_sec must be greater than 0.");
 
     constexpr float MIN_WINDOW_MS = 100.0f;
-    constexpr float MIN_ASR_INPUT_SECONDS = 0.5f;
 
     const size_t max_len = max_chunk_sec * sr;
     const size_t expand = boundary_search_sec * sr;
     // std::round returns float; outer static_cast<size_t> truncates to sample count.
-    const size_t min_chunk_len = static_cast<size_t>(std::round(MIN_ASR_INPUT_SECONDS * static_cast<float>(sr)));
+    const size_t min_chunk_len =
+        static_cast<size_t>(std::round(ov::genai::MIN_ASR_INPUT_SECONDS * static_cast<float>(sr)));
     const size_t win =
         std::max<size_t>(4, static_cast<size_t>(std::round((MIN_WINDOW_MS / 1000.0f) * static_cast<float>(sr))));
 

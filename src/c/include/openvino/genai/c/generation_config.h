@@ -102,12 +102,11 @@ OPENVINO_GENAI_C_EXPORTS ov_status_e ov_genai_generation_config_set_echo(ov_gena
                                                                          const bool value);
 
 /**
- * @brief Set the number of top logprobs computed for each position,
+ * @brief Set whether the log-probability of each generated token is computed,
           if set to 0, logprobs are not computed and value 0.0 is returned.
-          Currently only single top logprob can be returned, so any logprobs > 1 is treated as logprobs
- == 1.(default: 0).
+          Any logprobs > 1 is treated as logprobs == 1. (default: 0).
  * @param handle A pointer to the ov_genai_generation_config instance.
- * @param value The number of top logprobs computed for each position.
+ * @param value Greater than 0 to compute the log-probability of each generated token.
  * @return ov_status_e A status code, return OK(0) if successful.
  */
 OPENVINO_GENAI_C_EXPORTS ov_status_e ov_genai_generation_config_set_logprobs(ov_genai_generation_config* config,

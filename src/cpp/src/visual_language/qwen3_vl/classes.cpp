@@ -798,8 +798,8 @@ ov::Tensor InputsEmbedderQwen3VL::get_inputs_embeds(
                                                                  video_pad_token_id);
 }
 
-void InputsEmbedderQwen3VL::start_chat(const std::string& system_message) {
-    InputsEmbedderQwen2VL::start_chat(system_message);
+void InputsEmbedderQwen3VL::start_chat() {
+    InputsEmbedderQwen2VL::start_chat();
     if (has_lm_extra_input("deepstack_visual_embeds")) {
         m_lm_extra_inputs["deepstack_visual_embeds"] = ov::Tensor();
     }

@@ -134,6 +134,30 @@ def test_qwen3_asr_word_timestamps_requires_forced_aligner(attention_backend):
         pipe.generate(audio, word_timestamps=True, max_new_tokens=4)
 
 
+@pytest.mark.parametrize("attention_backend", QWEN3_ASR_SPLIT_EXPORT_ATTENTION_BACKENDS)
+def test_qwen3_asr_streaming_rejects_word_timestamps(attention_backend):
+    # A streaming session never aligns words, so it must not accept the option silently, whether it is set on the
+    # session's generation config or inherited from the pipeline's.
+    pipe = ov_genai.ASRPipeline(
+        qwen3_asr_split_model_path(),
+        "CPU",
+        forced_aligner=shared_forced_aligner(),
+        ATTENTION_BACKEND=attention_backend,
+    )
+    streaming_config = ov_genai.ASRStreamingConfig()
+
+    explicit = pipe.get_generation_config()
+    explicit.word_timestamps = True
+    with pytest.raises(RuntimeError, match="word_timestamps is not supported for streaming"):
+        ov_genai.ASRStreamingSession(pipe, streaming_config, explicit)
+
+    inherited = pipe.get_generation_config()
+    inherited.word_timestamps = True
+    pipe.set_generation_config(inherited)
+    with pytest.raises(RuntimeError, match="word_timestamps is not supported for streaming"):
+        ov_genai.ASRStreamingSession(pipe, streaming_config)
+
+
 def test_forced_aligner_rejected_for_non_qwen(tmp_path):
     # The dispatcher rejects the property before constructing a non-Qwen backend.
     model_dir = tmp_path / "whisper"

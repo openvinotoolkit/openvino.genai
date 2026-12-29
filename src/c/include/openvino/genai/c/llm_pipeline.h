@@ -168,20 +168,6 @@ OPENVINO_GENAI_C_EXPORTS ov_status_e ov_genai_llm_pipeline_generate_with_history
                                                                                   ov_genai_decoded_results** results);
 
 /**
- * @brief Start chat with keeping history in kv cache.
- * @param pipe A pointer to the ov_genai_llm_pipeline instance.
- * @return Status code of the operation: OK(0) for success.
- */
-OPENVINO_GENAI_C_EXPORTS ov_status_e ov_genai_llm_pipeline_start_chat(ov_genai_llm_pipeline* pipe);
-
-/**
- * @brief Finish chat and clear kv cache.
- * @param pipe A pointer to the ov_genai_llm_pipeline instance.
- * @return Status code of the operation: OK(0) for success.
- */
-OPENVINO_GENAI_C_EXPORTS ov_status_e ov_genai_llm_pipeline_finish_chat(ov_genai_llm_pipeline* pipe);
-
-/**
  * @brief Get the GenerationConfig from ov_genai_llm_pipeline.
  * @param pipe A pointer to the ov_genai_llm_pipeline instance.
  * @param ov_genai_generation_config A pointer to the newly created ov_genai_generation_config.

@@ -96,16 +96,19 @@ class RerankingEvaluator(BaseEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_folder)
+        if self.num_samples is not None:
+            predictions = predictions.iloc[: self.num_samples]
+        compared_rows = min(len(self.gt_data), len(predictions))
+        gt_data = self.gt_data.iloc[:compared_rows]
+        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
 
-        all_metrics, all_metrics_per_query = self.similarity.evaluate(
-            self.gt_data, predictions
-        )
+        all_metrics, all_metrics_per_query = self.similarity.evaluate(gt_data, predictions)
 
         self.last_cmp = all_metrics_per_query
         self.last_cmp["query"] = predictions["query"].values
         self.last_cmp["passages"] = predictions["passages"].values
-        self.last_cmp["source_model"] = self.gt_data["top_n_scores_path"].values
+        self.last_cmp["source_model"] = gt_data["top_n_scores_path"].values
         self.last_cmp["optimized_model"] = predictions["top_n_scores_path"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
 
@@ -166,8 +169,12 @@ class RerankingEvaluator(BaseEvaluator):
 
         gen_answer_fn = gen_answer_fn or default_gen_answer
 
-        # TODO: add possibility to use custom dataset/csv
-        df = pd.DataFrame.from_dict(prepare_default_data(self.num_samples))
+        if self.test_data:
+            if not isinstance(self.test_data, dict) or not {"query", "passages"} <= self.test_data.keys():
+                raise RuntimeError("Test data for text-reranking must contain 'query' and 'passages' keys")
+            df = pd.DataFrame({"query": self.test_data["query"], "passages": self.test_data["passages"]})
+        else:
+            df = pd.DataFrame.from_dict(prepare_default_data(self.num_samples))
 
         scores_path = []
         passages = []

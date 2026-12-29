@@ -71,3 +71,4 @@
 
 # Tests
 /tests/python_tests/test_classification_pipeline.py @as-suvorov
+/tests/python_tests/test_asr_streaming.py @RyanMetcalfeInt8

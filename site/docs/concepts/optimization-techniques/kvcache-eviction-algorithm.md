@@ -17,7 +17,7 @@ No eviction is done during prefill stage, therefore no speedups would be achieve
 ## Conceptual Model
 The KV cache for each sequence is divided into three logical areas:
 
-![KV cache layout with cache eviction](./../../../static/img/kv-cache-areas-diagram.svg)
+![KV cache layout with cache eviction](/img/kv-cache-areas-diagram.svg)
 
 * Start Area: Initial tokens that are never evicted
 * Evictable Area: Tokens that can be evicted based on importance scores
