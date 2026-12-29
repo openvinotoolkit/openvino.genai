@@ -99,6 +99,18 @@ void* operator new[](std::size_t size) {
     return ::operator new(size);
 }
 
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    return ::operator new(size, std::nothrow);
+}
+
 void* operator new(std::size_t size, std::align_val_t alignment) {
     return allocate_aligned(size, alignment);
 }
@@ -159,6 +171,14 @@ void operator delete[](void* allocation, std::size_t) noexcept {
     ::operator delete(allocation);
 }
 
+void operator delete(void* allocation, const std::nothrow_t&) noexcept {
+    ::operator delete(allocation);
+}
+
+void operator delete[](void* allocation, const std::nothrow_t&) noexcept {
+    ::operator delete[](allocation);
+}
+
 TEST(AllocationFailureOperators, AlignedAllocationsHonorAlignmentAndFailureBudget) {
     constexpr std::align_val_t alignment{64};
     void* allocation = ::operator new(64, alignment);
@@ -179,6 +199,62 @@ TEST(AllocationFailureOperators, AlignedAllocationsHonorAlignmentAndFailureBudge
         }
     }
     EXPECT_TRUE(allocation_failed);
+}
+
+TEST(AllocationFailureOperators, NothrowAndEdgeCaseAllocationsHonorFailureBudget) {
+    constexpr std::align_val_t alignment{64};
+
+    void* allocation = ::operator new(64, std::nothrow);
+    ASSERT_NE(allocation, nullptr);
+    ::operator delete(allocation, std::nothrow);
+
+    void* array_allocation = ::operator new[](128, std::nothrow);
+    ASSERT_NE(array_allocation, nullptr);
+    ::operator delete[](array_allocation, std::nothrow);
+
+    void* aligned_allocation = ::operator new(64, alignment, std::nothrow);
+    ASSERT_NE(aligned_allocation, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(aligned_allocation) % 64, 0u);
+    ::operator delete(aligned_allocation, alignment, std::nothrow);
+
+    void* aligned_array_allocation = ::operator new[](128, alignment, std::nothrow);
+    ASSERT_NE(aligned_array_allocation, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(aligned_array_allocation) % 64, 0u);
+    ::operator delete[](aligned_array_allocation, alignment, std::nothrow);
+
+    void* zero_allocation = ::operator new(0);
+    ASSERT_NE(zero_allocation, nullptr);
+    ::operator delete(zero_allocation);
+
+    void* zero_nothrow_allocation = ::operator new(0, std::nothrow);
+    ASSERT_NE(zero_nothrow_allocation, nullptr);
+    ::operator delete(zero_nothrow_allocation, std::nothrow);
+
+    void* zero_aligned_allocation = ::operator new(0, alignment);
+    ASSERT_NE(zero_aligned_allocation, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(zero_aligned_allocation) % 64, 0u);
+    ::operator delete(zero_aligned_allocation, alignment);
+
+    ::operator delete(nullptr, alignment);
+    ::operator delete[](nullptr, alignment);
+    ::operator delete(nullptr, std::nothrow);
+    ::operator delete[](nullptr, std::nothrow);
+
+    void* failed_single = nullptr;
+    void* failed_array = nullptr;
+    void* failed_aligned_single = nullptr;
+    void* failed_aligned_array = nullptr;
+    {
+        FailAllocation fail_allocation(0);
+        failed_single = ::operator new(64, std::nothrow);
+        failed_array = ::operator new[](128, std::nothrow);
+        failed_aligned_single = ::operator new(64, alignment, std::nothrow);
+        failed_aligned_array = ::operator new[](128, alignment, std::nothrow);
+    }
+    EXPECT_EQ(failed_single, nullptr);
+    EXPECT_EQ(failed_array, nullptr);
+    EXPECT_EQ(failed_aligned_single, nullptr);
+    EXPECT_EQ(failed_aligned_array, nullptr);
 }
 
 namespace {
