@@ -271,6 +271,8 @@ class TextEvaluator(BaseEvaluator):
 
         sd_metrics = SDMetricsCollector()
         artifacts_collector = ArtifactsManager(self.requisted_artifacts, output_dir)
+        if reference_token_ids_path is not None and self.num_samples is not None:
+            reference_token_ids_path = reference_token_ids_path[: self.num_samples]
         generated_token_ids = artifacts_collector.collect_metadata_for_generation(reference_token_ids_path)
 
         prompt_token_ids = None

@@ -3,6 +3,11 @@
 
 from types import SimpleNamespace
 
+import numpy as np
+import pandas as pd
+import torch
+
+from whowhatbench.artifacts_manager import ArtifactsSchema, GenerationResults, Metrics
 from whowhatbench.text_evaluator import TextEvaluator, split_into_token_blocks, split_into_token_blocks_with_ids
 
 
@@ -36,6 +41,57 @@ def test_split_into_token_blocks_honors_chunk_and_sample_limits():
         kld_chunk=2,
     )
     assert blocks == ["abcdefgh", "ijklmnop"]
+
+
+def test_text_evaluator_replay_respects_num_samples(tmp_path):
+    reference_token_paths = []
+    for index in range(10):
+        path = tmp_path / f"reference_{index}.npy"
+        np.save(path, np.array([[index, index + 1]], dtype=np.int64))
+        reference_token_paths.append(str(path))
+
+    evaluator = TextEvaluator.__new__(TextEvaluator)
+    evaluator.test_data = [f"dataset prompt {index}" for index in range(10)]
+    evaluator.gt_data = pd.DataFrame({
+        "prompts": [f"reference prompt {index}" for index in range(10)],
+        "prompt_input_ids_path": reference_token_paths,
+    })
+    evaluator.metrics_list = [Metrics.TOKEN_SIMILARITY.value]
+    evaluator.requisted_artifacts = ArtifactsSchema(evaluator.metrics_list, long_prompts=False)
+    evaluator.num_samples = 1
+    evaluator.tokenizer = None
+    evaluator.max_new_tokens = 8
+    evaluator._crop_question = True
+    evaluator.use_chat_template = False
+    evaluator.empty_adapters = False
+    evaluator.num_assistant_tokens = 0
+    evaluator.assistant_confidence_threshold = 0.0
+    evaluator.generation_config_extra = {}
+    evaluator.generation_config = None
+    evaluator.long_prompt = False
+    evaluator.language = "en"
+
+    generated = []
+
+    def generate(*args, context=None, **kwargs):
+        generated.append((args[2], context.reference_tokens.copy()))
+        return GenerationResults(
+            answer_text="",
+            prompt_input_ids=torch.from_numpy(context.reference_tokens.copy()),
+            generated_token_ids=torch.tensor([[42]], dtype=torch.long),
+        )
+
+    predictions = evaluator._generate_data(
+        object(),
+        gen_answer_fn=generate,
+        reference_token_ids_path=reference_token_paths,
+        output_dir=tmp_path / "target",
+    )
+
+    assert len(generated) == 1
+    assert generated[0][0] == "reference prompt 0"
+    np.testing.assert_array_equal(generated[0][1], np.array([[0, 1]], dtype=np.int64))
+    assert len(predictions) == 1
 
 
 def test_text_evaluator_batch_generation_path(monkeypatch):
