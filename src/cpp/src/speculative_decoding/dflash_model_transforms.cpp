@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -25,6 +26,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/util/topk_base.hpp"
+#include "openvino/opsets/opset13.hpp"
 #include "openvino/runtime/properties.hpp"
 
 #include "eagle3_model_transforms.hpp"
@@ -922,6 +924,120 @@ void scale_draft_inputs_embeds(const std::shared_ptr<ov::Model>& draft_model,
         consumer.replace_source_output(scaled_embeddings);
     }
     draft_model->validate_nodes_and_infer_types();
+}
+
+namespace {
+
+bool depends_on_values_of(const ov::Node* node, const ov::Node* source, std::unordered_set<const ov::Node*>& visited) {
+    if (node == source) {
+        return true;
+    }
+    if (!visited.insert(node).second || node->get_type_info() == ov::op::v3::ShapeOf::get_type_info_static()) {
+        return false;
+    }
+    for (const auto& input : node->input_values()) {
+        if (depends_on_values_of(input.get_node(), source, visited)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool depends_on_values_of(const ov::Output<ov::Node>& output, const std::shared_ptr<ov::Node>& source) {
+    std::unordered_set<const ov::Node*> visited;
+    return depends_on_values_of(output.get_node(), source.get(), visited);
+}
+
+std::shared_ptr<ov::op::v0::Constant> i64_constant(const ov::Shape& shape, const std::vector<int64_t>& values) {
+    return ov::op::v0::Constant::create(ov::element::i64, shape, values);
+}
+
+}  // namespace
+
+void make_draft_block_static(const std::shared_ptr<ov::Model>& draft_model, size_t block_size) {
+    OPENVINO_ASSERT(draft_model, "DFlash draft model cannot be null.");
+    const auto token_type_ids = draft_model->input("token_type_ids").get_node_shared_ptr();
+    const auto hidden_states = draft_model->input("hidden_states").get_node_shared_ptr();
+
+    std::shared_ptr<ov::Node> nonzero;
+    for (const auto& node : draft_model->get_ordered_ops()) {
+        if (node->get_type_info() == ov::op::v3::NonZero::get_type_info_static()) {
+            OPENVINO_ASSERT(!nonzero, "DFlash draft is expected to have one NonZero node.");
+            nonzero = node;
+        }
+    }
+    OPENVINO_ASSERT(nonzero && depends_on_values_of(nonzero->input_value(0), token_type_ids),
+                    "DFlash draft is expected to select its block rows with NonZero on token_type_ids.");
+
+    // The first block row is the number of rows before it; a window without a block is clamped to its last rows.
+    const auto axis = i64_constant({}, {1});
+    auto is_block = std::make_shared<ov::op::v1::Equal>(token_type_ids, i64_constant({}, {1}));
+    auto block_count =
+        std::make_shared<ov::op::v0::CumSum>(std::make_shared<ov::op::v0::Convert>(is_block, ov::element::i64), axis);
+    auto before_block =
+        std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v1::Equal>(block_count, i64_constant({}, {0})),
+                                              ov::element::i64);
+    auto first_block_row = std::make_shared<ov::op::v1::ReduceSum>(before_block, i64_constant({1}, {1}));
+    auto length =
+        std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(token_type_ids, ov::element::i64),
+                                             i64_constant({1}, {1}),
+                                             i64_constant({}, {0}));
+    auto last_start =
+        std::make_shared<ov::op::v1::Subtract>(length, i64_constant({1}, {static_cast<int64_t>(block_size)}));
+    auto start = std::make_shared<ov::op::v1::Minimum>(first_block_row, last_start);
+    std::vector<int64_t> offsets(block_size);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    auto block_rows = std::make_shared<ov::op::v0::Unsqueeze>(
+        std::make_shared<ov::op::v1::Add>(i64_constant({block_size}, offsets), start),
+        i64_constant({}, {0}));
+    nonzero->output(0).replace(block_rows->output(0));
+
+    // Only the updates of the projected target states matter here; the other ones write into zeros.
+    auto condition = std::make_shared<ov::op::v1::Reshape>(is_block, i64_constant({2}, {-1, 1}), false);
+    size_t num_updates = 0;
+    for (const auto& node : draft_model->get_ordered_ops()) {
+        if (node->get_type_info() != ov::op::v3::ScatterNDUpdate::get_type_info_static() ||
+            !depends_on_values_of(node->input_value(0), hidden_states)) {
+            continue;
+        }
+        const auto consumers = node->output(0).get_target_inputs();
+        auto select = std::make_shared<ov::op::v1::Select>(condition, node, node->input_value(0));
+        for (auto consumer : consumers) {
+            consumer.replace_source_output(select->output(0));
+        }
+        ++num_updates;
+    }
+    OPENVINO_ASSERT(num_updates > 0, "DFlash draft has no block update of the target states.");
+
+    const auto hidden = draft_model->output(LAST_HIDDEN_STATE_OUTPUT_NAME).get_node()->input_value(0);
+    auto one = ov::op::v0::Constant::create(hidden.get_element_type(), ov::Shape{}, {1.0f});
+    auto logits = std::make_shared<ov::op::v1::Multiply>(hidden, one);
+    logits->output(0).set_names({"logits"});
+    auto result = std::make_shared<ov::op::v0::Result>(logits);
+    result->set_friendly_name("logits");
+    draft_model->add_results({result});
+    draft_model->validate_nodes_and_infer_types();
+}
+
+std::shared_ptr<ov::Model> make_target_lm_head_model(const std::shared_ptr<ov::Model>& main_model, size_t rows) {
+    const auto lm_head =
+        ov::as_type_ptr<ov::op::v0::MatMul>(std::get<0>(ov::genai::utils::find_llm_matmul(main_model)));
+    OPENVINO_ASSERT(lm_head, "DFlash: could not locate the target lm_head MatMul.");
+    const auto width = lm_head->get_input_partial_shape(0)[2];
+    auto hidden =
+        std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{static_cast<int64_t>(rows), width});
+    hidden->output(0).set_names({"hidden"});
+    auto data = std::make_shared<ov::op::v0::Convert>(hidden, lm_head->get_input_element_type(0));
+    auto result = std::make_shared<ov::op::v0::Result>(data);
+    result->output(0).set_names({LAST_HIDDEN_STATE_OUTPUT_NAME});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{hidden}, "dflash_lm_head");
+    attach_target_lm_head_to_draft(main_model, model);
+
+    const auto logits = model->output("logits").get_node_shared_ptr();
+    auto converted = std::make_shared<ov::op::v0::Convert>(logits->input_value(0), ov::element::f32);
+    logits->input(0).replace_source_output(converted->output(0));
+    model->validate_nodes_and_infer_types();
+    return model;
 }
 
 }  // namespace dflash

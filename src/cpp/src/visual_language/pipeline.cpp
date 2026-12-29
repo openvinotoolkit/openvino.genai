@@ -18,7 +18,7 @@
 #include "sampling/sampler.hpp"
 #include "utils.hpp"
 #include "speculative_decoding/dflash_model_transforms.hpp"
-#include "speculative_decoding/stateful/dflash_npu.hpp"
+#include "speculative_decoding/stateful/dflash_strategy.hpp"
 #include "model_desc.hpp"
 #include "visual_language/continuous_batching_adapter.hpp"
 #include "visual_language/embedding_model.hpp"
@@ -155,7 +155,7 @@ class VLMPipeline::VLMPipelineImpl : public VLMBackend{
     bool m_is_npu = false;
     bool m_has_position_ids = true;
     // DFlash speculative decoding on NPU; it owns the target's compiled model then.
-    std::unique_ptr<DFlashNPU> m_dflash;
+    std::unique_ptr<StatefulDFlash> m_dflash;
 
     // if True, full history will be used as prompt on each chat generation
     bool m_use_full_chat_history = false;
@@ -273,12 +273,11 @@ private:
         if (dflash_draft.model) {
             OPENVINO_ASSERT(!m_generation_config.adapters, "LoRA adapters are not supported with DFlash on NPU");
             update_npu_properties(models_dir, lm_properties);
-            m_dflash = std::make_unique<DFlashNPU>(language_model,
-                                                   lm_properties,
-                                                   models_dir,
-                                                   kv_pos,
-                                                   std::move(dflash_draft),
-                                                   m_inputs_embedder->get_embedding_model());
+            m_dflash = std::make_unique<StatefulDFlash>(language_model,
+                                                        lm_properties,
+                                                        kv_pos,
+                                                        std::move(dflash_draft),
+                                                        m_inputs_embedder->get_embedding_model());
             compiled_language_model = m_dflash->compiled_target();
             m_max_prompt_len = m_dflash->max_prompt_len();
         } else if (m_is_npu) {
@@ -1114,7 +1113,7 @@ private:
             "Currently streaming is possible only with batch size=1 and only for greedy or multinomial decoding");
 
         if (m_dflash) {
-            return m_dflash->generate(inputs_embeds, generation_config, streamer_ptr);
+            return m_dflash->generate(inputs_embeds, requests.front(), m_sampler, streamer_ptr);
         }
 
         ov::Tensor new_atten_mask = ov::Tensor{ov::element::i64, { 1, history_size + inputs_embeds_size }};
