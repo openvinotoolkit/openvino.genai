@@ -27,7 +27,7 @@ Download only the pinned `config.json` first. This runs no model code, and it ke
 hf download <HF_ID> config.json --revision <REV> --local-dir <SRC_DIR>
 ```
 
-A failed download stops the run: `<SRC_DIR>` may still hold an older `config.json`, and classifying that file routes the wrong model. The one exception is a repo with `model_index.json` and no `config.json`; that is a diffusion pipeline, which is not omni, so skip this file.
+A failed download stops the run: `<SRC_DIR>` may still hold an older `config.json`, and classifying that file routes the wrong model. The one exception is a repo with `model_index.json` and no `config.json`; that is a diffusion pipeline, which is not omni.
 
 If the input is an existing OpenVINO IR directory, skip this download and run the classifier on that directory. It becomes `<OV_DIR>`. Steps 1 and 2 still need the HF reference weights, so ask the caller for `<HF_ID>` and `<REV>`, then follow [Export](#export) for the pinned snapshot download and the remote-code inspection, and skip only its `optimum-cli export` command.
 
@@ -37,7 +37,7 @@ Then classify from the raw `config.json`. Do not use `AutoConfig` here; parse th
 python3 .github/skills/model-checker/scripts/classify_omni.py <SRC_DIR>
 ```
 
-**Omni predicate:** `omni=True` when `config.json` has `talker_config`, `tts_config`, `enable_audio_output: true`, `init_tts: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`, and has no `tts_model_type` (standalone TTS checkpoints such as Qwen3-TTS also have `talker_config`). The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply. A local directory without `config.json`, such as a diffusion IR with only `model_index.json`, is not omni either: the script prints `omni=False`.
+**Omni predicate:** `omni=True` when `config.json` has `talker_config`, `tts_config`, `enable_audio_output: true`, `init_tts: true`, an audio-output token key (`audio_out_token_id`), or a `model_type` containing `omni`, and has no `tts_model_type` (standalone TTS checkpoints such as Qwen3-TTS also have `talker_config`). The model-enabler agent uses this predicate in Steps 1 and 3. If `omni=False` and the task is not `any-to-any`, this file does not apply. A local directory without `config.json`, such as an exported diffusion pipeline directory with only `model_index.json`, is not omni either: the script prints `omni=False`.
 
 | Speech path | Signature | Worked example |
 |---|---|---|
@@ -146,7 +146,7 @@ Record `Output size` (samples and seconds) from the `[Average]` line with every 
 
 ### Checkpoint
 
-Six return codes recorded, latency lines for visual-text and ASR, RTF and `Output size` per backend for TTS.
+Six `benchmark.py` command return codes recorded, latency lines for visual-text and ASR, RTF and `Output size` per backend for TTS.
 
 ## Verdict
 

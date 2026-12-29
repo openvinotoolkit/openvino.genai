@@ -26,7 +26,7 @@ You are the OpenVINO GenAI Architect. Your job is to fully enable a new HuggingF
 Expect the user to provide:
 
 - **model_id**: HuggingFace model identifier (e.g. `google/gemma-3-4b-it`), or path to local directory with exported OpenVINO IR model (tiny-random or real weights).
-- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`). For diffusion models: `image-generation` to enable every supported mode, or `text-to-image` / `image-to-image` to enable only that mode. For omni models: `any-to-any`, the Hub `pipeline_tag` from the model card metadata (not a `config.json` field), exported as `image-text-to-text`.
+- **task**: optimum export task (e.g. `image-text-to-text`, `text-generation-with-past`). For diffusion models: `image-generation` to enable every supported mode, or `text-to-image` / `image-to-image` to enable only that mode. For omni models: `any-to-any`, the Hub `pipeline_tag` from the model card metadata, exported as `image-text-to-text`.
 
 If either is missing, ask for them before proceeding.
 
