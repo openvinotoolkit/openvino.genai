@@ -286,6 +286,10 @@ def run_text_generation(
         generated_token_size = calc_generated_token_size_optimum(
             result, bs_idx, model, input_tokens, input_token_size, args["model_name"]
         )
+        if bs_idx == 0:
+            # output_repr describes the first batch element's newly generated tokens
+            # (generated_text may include the prompt: decoder-only models echo it)
+            first_gen_size = generated_token_size
         num_tokens += generated_token_size
         if generated_token_size > max_gen_tokens:
             log.error("Output token size is over max output token size!")
@@ -315,15 +319,10 @@ def run_text_generation(
         [log.debug("[{}]{:.4f}".format(idx, tm)) for idx, tm in enumerate(tm_infer_list)]
         if args["num_beams"] == 1 and generated_token_size != len(tm_infer_list):
             log.warning(f"Output token size({generated_token_size}) is not equal to infer count({len(tm_infer_list)})")
-    # generated_text may include the prompt (decoder-only models echo it), so
-    # describe only the newly generated tokens of the first batch element.
-    first_gen_size = calc_generated_token_size_optimum(
-        result, 0, model, input_tokens, input_token_size, args["model_name"]
-    )
     # special tokens (EOS, ...) out: they are no words of the output (count_words),
     # and an output of them only is "empty" (text_output_repr)
     output_text = (
-        tokenizer.decode(result[0][len(result[0]) - first_gen_size :], skip_special_tokens=True)
+        tokenizer.decode(result[0][-first_gen_size:], skip_special_tokens=True)
         if first_gen_size > 0
         else ""
     )

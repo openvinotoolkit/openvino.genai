@@ -85,10 +85,7 @@ def gen_iterate_data(
     iter_data = {}
     iter_data["iteration"] = iter_idx
     iter_data["input_size"] = in_size
-    # input_text_tokens: tokenized length of a single prompt as the model
-    # received it (chat template, special and media tokens included), reused
-    # from the pipeline's own tokenization. Not a report column: BenchPrompt
-    # renders it into prompt_repr as "text:<N>w/<M>t".
+    # input_text_tokens: tokenized length of a prompt without multiplication on batch_size
     iter_data["input_text_tokens"] = in_text_tokens if in_text_tokens is not None else ""
     iter_data["infer_count"] = infer_count
     iter_data["output_size"] = out_size
