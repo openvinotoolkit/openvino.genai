@@ -296,6 +296,24 @@ class OptimumHFGeneration(BaseGenerationStrategy):
         )
 
 
+def _resolve_torch_model_device(model):
+    device = getattr(model, "device", None)
+    if isinstance(device, torch.device):
+        return device
+    if isinstance(device, str):
+        return torch.device(device)
+
+    for member_name in ("parameters", "buffers"):
+        member = getattr(model, member_name, None)
+        if callable(member):
+            try:
+                return next(iter(member())).device
+            except (StopIteration, AttributeError, TypeError):
+                pass
+
+    return torch.device("cpu")
+
+
 class KLDivergencyGeneration(BaseGenerationStrategy):
     def __init__(self, metrics_list: list = None, kld_ctx: int = None, kld_chunk: int = None, **kwargs):
         super().__init__(metrics_list)
@@ -466,8 +484,9 @@ class LlamaCPPKLDivergencyGeneration(KLDivergencyGeneration):
         context: TextGenerationContext | None = None,
     ):
         prompt_input_ids = None
+        model_device = _resolve_torch_model_device(model)
         if context is not None and context.reference_tokens is not None:
-            prompt_input_ids = torch.from_numpy(context.reference_tokens).to(dtype=torch.long)
+            prompt_input_ids = torch.from_numpy(context.reference_tokens).to(dtype=torch.long, device=model_device)
         else:
             if use_chat_template:
                 prompt = tokenizer.apply_chat_template(
@@ -476,7 +495,7 @@ class LlamaCPPKLDivergencyGeneration(KLDivergencyGeneration):
                     add_generation_prompt=True,
                 )
             prompt_ids = model.tokenize(prompt.encode("utf-8"), add_bos=True, special=False)
-            prompt_input_ids = torch.tensor([prompt_ids], dtype=torch.long)
+            prompt_input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=model_device)
 
         logits_tensor = self._score_kl_prompt_tokens_chunked(model, prompt_input_ids)
 

@@ -3,9 +3,13 @@
 
 import sys
 import logging
+from types import SimpleNamespace
+
 import pytest
 
+import numpy as np
 import pandas as pd
+import torch
 
 from pathlib import Path
 from whowhatbench import GenerationResults, TextEvaluator, TextGenerationContext, TextGenerationFn
@@ -81,6 +85,35 @@ def test_llamacpp_generation_preserves_special_tokens(use_chat_template):
         model.tokenize.assert_called_once_with(prompt.encode("utf-8"), add_bos=True, special=True)
         model.assert_called_once_with(prompt_tokens, max_tokens=8, echo=False, temperature=0.0)
         model.create_chat_completion.assert_not_called()
+
+
+def test_kld_reference_tokens_follow_model_device():
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(model_type="test")
+
+        def forward(self, input_ids, return_dict=True, attention_mask=None, **kwargs):
+            logits = torch.zeros((1, input_ids.shape[1], 8), device=input_ids.device)
+            return SimpleNamespace(logits=logits)
+
+    model = DummyModel()
+    strategy = KLDivergencyGeneration([KL_DIVERGENCY], kld_ctx=4, kld_chunk=1)
+    reference_tokens = np.array([[1, 2, 3, 4]], dtype=np.int64)
+
+    result = strategy.run_generation(
+        model,
+        None,
+        "",
+        8,
+        True,
+        context=TextGenerationContext(reference_tokens=reference_tokens),
+    )
+
+    assert result.prompt_input_ids.device == model.weight.device
+    assert result.prompt_input_ids.dtype == torch.long
+    assert result.prompt_input_ids.shape == (1, 4)
 
 
 @pytest.mark.parametrize(
