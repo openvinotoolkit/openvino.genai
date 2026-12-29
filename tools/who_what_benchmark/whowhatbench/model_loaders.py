@@ -897,7 +897,7 @@ def load_embedding_genai_pipeline(model_dir, device="CPU", ov_config=None, **kwa
     if kwargs.get("embeds_padding_side"):
         if Qwen3VLEmbeddingWrapper.is_qwen3_vl_model(model_dir):
             # The multimodal pipeline always pads on the right, so "left" would make it pool a padding token
-            logger.warning("embeds_padding_side is ignored for Qwen3-VL with OpenVINO GenAI")
+            logger.warning("embeds_padding_side is applicable for text-embedding only and will be ignored.")
         else:
             config.padding_side = kwargs["embeds_padding_side"]
 
