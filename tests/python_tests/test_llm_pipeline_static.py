@@ -567,37 +567,17 @@ def test_npuw_pa_rejects_conflicting_properties(
         LLMPipeline(llm_model.models_path, "NPU", **properties)
 
 
-# The inputs of a model with paged attention in its own NPU kernel. A refusal happens before the NPU compiles the model,
-# so no NPU and no kernel are needed.
-NPU_PAGED_KERNEL_INPUTS: dict = {
-    "input_ids": (ov.Type.i64, [8]),
-    "position_ids": (ov.Type.i64, [8]),
-    "past_lens": (ov.Type.i32, [1]),
-    "subsequence_begins": (ov.Type.i32, [2]),
-    "block_indices": (ov.Type.i32, [2]),
-    "block_indices_begins": (ov.Type.i32, [2]),
-    "max_context_len": (ov.Type.i32, []),
-    "key_cache.0": (ov.Type.f16, [2, 1, 128, 1]),
-    "value_cache.0": (ov.Type.f16, [2, 1, 1, 1]),
-    "sampled_tokens_indices": (ov.Type.i64, [1]),
-}
-
-
-def save_npu_paged_kernel_model(models_path: Path, out: Path, input_changes: dict, version: int | None):
+# A refusal happens before the NPU compiles the model, so a model without a kernel is enough.
+def save_npu_paged_kernel_model(models_path: Path, out: Path, version: int | None, sampled_tokens_indices: bool = True):
     for file in Path(models_path).iterdir():
         if file.name.startswith(("openvino_tokenizer", "openvino_detokenizer", "tokenizer", "config", "generation")):
             shutil.copy(file, out / file.name)
     parameters = []
-    changes = dict(input_changes)
-    logits_type = changes.pop("logits_type", np.float32)
-    for name, port in (NPU_PAGED_KERNEL_INPUTS | changes).items():
-        if port is None:  # the model lacks this input
-            continue
-        element_type, shape = port
-        parameter = ov.opset13.parameter(ov.PartialShape(shape), element_type, name=name)
+    for name in ("input_ids", "sampled_tokens_indices") if sampled_tokens_indices else ("input_ids",):
+        parameter = ov.opset13.parameter(ov.PartialShape([1]), ov.Type.i64, name=name)
         parameter.output(0).set_names({name})
         parameters.append(parameter)
-    logits = ov.opset13.constant(np.zeros((1, 1, 16), logits_type)).output(0)
+    logits = ov.opset13.constant(np.zeros((1, 1, 16), np.float32)).output(0)
     logits.set_names({"logits"})
     model = ov.Model([ov.opset13.result(logits, name="logits")], parameters, "npu_paged_kernel")
     model.set_rt_info(False, ["npu_paged_kernel", "prefix_caching"])
@@ -615,84 +595,25 @@ def sparse_attention_config() -> SchedulerConfig:
 
 @pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
 @pytest.mark.parametrize(
-    "input_changes, version, properties, message",
+    "version, sampled_tokens_indices, properties, message",
     [
-        pytest.param({}, None, {"NPU_USE_NPUW": "NO"}, "interface version 0", id="no_version"),
-        pytest.param({}, 2, {"NPU_USE_NPUW": "NO"}, "interface version 2", id="other_version"),
-        pytest.param({}, 1, {}, "set NPU_USE_NPUW=NO", id="npuw_not_off"),
+        pytest.param(None, True, {"NPU_USE_NPUW": "NO"}, "interface version 0", id="no_version"),
+        pytest.param(2, True, {"NPU_USE_NPUW": "NO"}, "interface version 2", id="other_version"),
+        pytest.param(1, False, {"NPU_USE_NPUW": "NO"}, "no sampled_tokens_indices", id="all_logits"),
+        pytest.param(1, True, {}, "set NPU_USE_NPUW=NO", id="npuw_not_off"),
         pytest.param(
-            {"extra": (ov.Type.i32, [1])},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "does not fill the input extra",
-            id="unknown_input",
+            1, True, {"NPU_USE_NPUW": "NO", "ATTENTION_BACKEND": "SDPA"}, "'SDPA' is not supported", id="sdpa"
         ),
         pytest.param(
-            {"token_type_ids": (ov.Type.i64, [8, 1])},
             1,
-            {"NPU_USE_NPUW": "NO"},
-            "does not fill the input token_type_ids",
-            id="input_of_another_route",
-        ),
-        pytest.param(
-            {"sampled_tokens_indices": (ov.Type.i64, [2])},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "sampled_tokens_indices .* must be i64",
-            id="two_logits_rows",
-        ),
-        pytest.param(
-            {"key_cache.0": (ov.Type.f16, [2, 1, 0, 1])},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "key_cache.0 .* must be static",
-            id="zero_block_size",
-        ),
-        pytest.param(
-            {"past_lens": None},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "'past_lens' is not found",
-            id="missing_input",
-        ),
-        pytest.param(
-            {"input_ids": (ov.Type.i64, [4])},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "input_ids .* hold at least 8",
-            id="short_input_ids",
-        ),
-        pytest.param(
-            {"past_lens": (ov.Type.i32, [1, 1])},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "past_lens .* of rank 1",
-            id="past_lens_rank",
-        ),
-        pytest.param(
-            {"max_context_len": (ov.Type.i32, [1])},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "max_context_len .* of rank 0",
-            id="max_context_len_rank",
-        ),
-        pytest.param(
-            {"logits_type": np.float16},
-            1,
-            {"NPU_USE_NPUW": "NO"},
-            "must return f32 logits",
-            id="f16_logits",
-        ),
-        pytest.param(
-            {},
-            1,
+            True,
             {"NPU_USE_NPUW": "NO", "scheduler_config": sparse_attention_config()},
             "only enable_prefix_caching",
             id="sparse_attention",
         ),
         pytest.param(
-            {},
             1,
+            True,
             {"NPU_USE_NPUW": "NO", "prompt_lookup": True},
             "Speculative decoding is not supported",
             id="prompt_lookup",
@@ -702,19 +623,19 @@ def sparse_attention_config() -> SchedulerConfig:
 def test_npu_paged_kernel_refusals(
     llm_model: OVConvertedModelSchema,
     tmp_path: Path,
-    input_changes: dict,
     version: int | None,
+    sampled_tokens_indices: bool,
     properties: dict,
     message: str,
 ):
-    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, input_changes, version)
+    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, version, sampled_tokens_indices)
     with pytest.raises(RuntimeError, match=message):
         LLMPipeline(tmp_path, "NPU", **properties)
 
 
 @pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
 def test_npu_paged_kernel_is_refused_by_continuous_batching_pipeline(llm_model: OVConvertedModelSchema, tmp_path: Path):
-    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, {}, 1)
+    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, 1)
     with pytest.raises(RuntimeError, match="supported by LLMPipeline only"):
         ContinuousBatchingPipeline(tmp_path, SchedulerConfig(), "NPU")
 

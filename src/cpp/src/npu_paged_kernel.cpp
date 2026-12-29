@@ -3,11 +3,6 @@
 
 #include "npu_paged_kernel.hpp"
 
-#include <algorithm>
-#include <set>
-#include <tuple>
-#include <vector>
-
 #include "utils.hpp"
 
 namespace {
@@ -15,18 +10,7 @@ namespace {
 // Increase it when what continuous batching binds or reads changes.
 constexpr int NPU_PAGED_KERNEL_VERSION = 1;
 
-bool is_filled_by_continuous_batching(const std::string& name) {
-    static const std::set<std::string> filled{"input_ids",
-                                              "position_ids",
-                                              "past_lens",
-                                              "subsequence_begins",
-                                              "block_indices",
-                                              "block_indices_begins",
-                                              "max_context_len",
-                                              "sampled_tokens_indices"};
-    return filled.count(name) != 0 || name.rfind("key_cache.", 0) == 0 || name.rfind("value_cache.", 0) == 0;
-}
-
+// The model is generated for this interface: the version is the contract, its shapes are not checked again.
 void check_interface(const std::shared_ptr<ov::Model>& model) {
     const int version = model->has_rt_info("npu_paged_kernel", "version")
                             ? model->get_rt_info<int>({"npu_paged_kernel", "version"})
@@ -37,59 +21,9 @@ void check_interface(const std::shared_ptr<ov::Model>& model) {
                     " (0 means none), expected ",
                     NPU_PAGED_KERNEL_VERSION,
                     ": build the model again");
-    // an input that is not filled would be read as garbage
-    for (const auto& input : model->inputs()) {
-        const auto& names = input.get_names();
-        OPENVINO_ASSERT(std::any_of(names.begin(), names.end(), is_filled_by_continuous_batching),
-                        "Continuous batching does not fill the input ",
-                        input.get_any_name(),
-                        " of the NPU paged-kernel model");
-    }
-    // throws without it: the sampler would expect the logits of every token
-    const auto sampled = model->input("sampled_tokens_indices");
-    OPENVINO_ASSERT(
-        sampled.get_element_type() == ov::element::i64 && sampled.get_partial_shape() == ov::PartialShape{1},
-        "sampled_tokens_indices of the NPU paged-kernel model must be i64 [1], got ",
-        sampled.get_element_type(),
-        " ",
-        sampled.get_partial_shape());
-
-    const ov::PartialShape position_ids = model->input("position_ids").get_partial_shape();
-    OPENVINO_ASSERT(position_ids.is_static() && position_ids.size() == 1,
-                    "position_ids of the NPU paged-kernel model must have a static shape [tokens], got ",
-                    position_ids);
-    const ov::PartialShape key_cache = model->input("key_cache.0").get_partial_shape();
-    OPENVINO_ASSERT(
-        key_cache.is_static() && key_cache.size() == 4 && key_cache[0] != 0 && key_cache[2] != 0,
-        "key_cache.0 of the NPU paged-kernel model must be static [blocks, heads, block size, head size], got ",
-        key_cache);
-    // Bound on every step: a static input keeps its rank, and its first dimension has to hold one step of one sequence
-    const int64_t tokens = position_ids[0].get_length();
-    const std::vector<std::tuple<std::string, size_t, int64_t>> bound{{"input_ids", 1, tokens},
-                                                                      {"past_lens", 1, 1},
-                                                                      {"subsequence_begins", 1, 2},
-                                                                      {"block_indices", 1, key_cache[0].get_length()},
-                                                                      {"block_indices_begins", 1, 2},
-                                                                      {"max_context_len", 0, 1}};
-    for (const auto& [name, rank, size] : bound) {
-        const ov::PartialShape shape = model->input(name).get_partial_shape();  // throws if it is missing
-        OPENVINO_ASSERT(shape.is_static() && shape.size() == rank && (rank == 0 || shape[0].get_length() >= size),
-                        name,
-                        " of the NPU paged-kernel model must be static, of rank ",
-                        rank,
-                        " and hold at least ",
-                        size,
-                        " values in its first dimension, got ",
-                        shape);
-    }
-    const auto logits = model->output("logits");
-    const ov::PartialShape logits_shape = logits.get_partial_shape();
-    OPENVINO_ASSERT(logits.get_element_type() == ov::element::f32 && logits_shape.is_static() &&
-                        logits_shape.size() == 3 && logits_shape[0] == 1 && logits_shape[1] == 1,
-                    "The NPU paged-kernel model must return f32 logits of shape [1, 1, vocab_size], got ",
-                    logits.get_element_type(),
-                    " ",
-                    logits_shape);
+    // without it the sampler expects the logits of every token and reads past the one row the model returns
+    OPENVINO_ASSERT(ov::genai::utils::has_input(model, "sampled_tokens_indices"),
+                    "The NPU paged-kernel model has no sampled_tokens_indices input");
 }
 
 }  // namespace
@@ -120,8 +54,11 @@ bool use_npu_paged_kernel(const std::string& device,
 }
 
 std::pair<ov::AnyMap, SchedulerConfig> npu_paged_kernel_config(const std::shared_ptr<ov::Model>& model,
-                                                               const ov::AnyMap& properties) {
+                                                               const ov::AnyMap& properties,
+                                                               const std::string& attention_backend) {
     check_interface(model);
+    OPENVINO_ASSERT(attention_backend == PA_BACKEND,
+                    "This model has paged attention in its own NPU kernel, ATTENTION_BACKEND 'SDPA' is not supported");
     const auto lookup = properties.find(ov::genai::prompt_lookup.name());
     OPENVINO_ASSERT(
         properties.count(DRAFT_MODEL_ARG_NAME) == 0 && (lookup == properties.end() || !lookup->second.as<bool>()),

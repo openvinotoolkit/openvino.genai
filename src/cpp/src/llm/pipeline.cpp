@@ -72,9 +72,11 @@ std::unique_ptr<ov::genai::ContinuousBatchingAdapter> make_npu_paged_kernel_pipe
     const ov::genai::Tokenizer& tokenizer,
     const std::string& device,
     const ov::AnyMap& properties,
+    const std::string& attention_backend,
     const ov::genai::GenerationConfig& generation_config,
     const std::filesystem::path& models_path = {}) {
-    auto [device_properties, scheduler_config] = ov::genai::utils::npu_paged_kernel_config(model, properties);
+    auto [device_properties, scheduler_config] =
+        ov::genai::utils::npu_paged_kernel_config(model, properties, attention_backend);
     return std::make_unique<ov::genai::ContinuousBatchingAdapter>(model,
                                                                   tokenizer,
                                                                   scheduler_config,
@@ -318,7 +320,13 @@ ov::genai::LLMPipeline::LLMPipeline(
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
     if (utils::use_npu_paged_kernel(device, model, properties)) {
-        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config, models_path);
+        m_pimpl = make_npu_paged_kernel_pipeline(model,
+                                                 tokenizer,
+                                                 device,
+                                                 properties,
+                                                 attention_backend,
+                                                 generation_config,
+                                                 models_path);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
@@ -395,7 +403,13 @@ ov::genai::LLMPipeline::LLMPipeline(
 
     const auto generation_config = utils::from_config_json_if_exists(models_path);
     if (utils::use_npu_paged_kernel(device, model, properties)) {
-        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config, models_path);
+        m_pimpl = make_npu_paged_kernel_pipeline(model,
+                                                 tokenizer,
+                                                 device,
+                                                 properties,
+                                                 attention_backend,
+                                                 generation_config,
+                                                 models_path);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
@@ -458,7 +472,8 @@ ov::genai::LLMPipeline::LLMPipeline(
     std::shared_ptr<ov::Model> model = utils::singleton_core().read_model(model_str, weights_tensor);
 
     if (utils::use_npu_paged_kernel(device, model, properties)) {
-        m_pimpl = make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, generation_config);
+        m_pimpl =
+            make_npu_paged_kernel_pipeline(model, tokenizer, device, properties, attention_backend, generation_config);
     } else if (use_npuw_pa(device, user_properties, properties, attention_backend)) {
         // NPUW_PA=YES is an explicit continuous batching request, so errors propagate with no fallback
         auto [device_properties, scheduler_config] =
