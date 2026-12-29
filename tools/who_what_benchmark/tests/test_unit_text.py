@@ -94,6 +94,49 @@ def test_text_evaluator_replay_respects_num_samples(tmp_path):
     assert len(predictions) == 1
 
 
+def test_text_evaluator_rejects_mixed_metrics_for_file_backed_kld_prompts(tmp_path):
+    prompt_file = tmp_path / "reference_prompt.txt"
+    prompt_file.write_text("Stored reference prompt", encoding="utf-8")
+    reference = tmp_path / "reference.csv"
+    pd.DataFrame({"prompts": [str(prompt_file)]}).to_csv(reference, index=False)
+
+    try:
+        TextEvaluator(
+            gt_data=str(reference),
+            metrics_list=[Metrics.KL_DIVERGENCY.value, Metrics.TOKEN_SIMILARITY.value],
+        )
+    except ValueError as error:
+        assert "must be used by itself" in str(error)
+    else:
+        raise AssertionError("Mixed KLD metrics must reject file-backed prompts")
+
+
+def test_text_evaluator_allows_kld_only_for_file_backed_prompts(tmp_path):
+    prompt_file = tmp_path / "reference_prompt.txt"
+    prompt_file.write_text("Stored reference prompt", encoding="utf-8")
+    reference = tmp_path / "reference.csv"
+    pd.DataFrame({"prompts": [str(prompt_file)]}).to_csv(reference, index=False)
+
+    evaluator = TextEvaluator(
+        gt_data=str(reference),
+        metrics_list=[Metrics.KL_DIVERGENCY.value],
+    )
+
+    assert evaluator.gt_data["prompts"].tolist() == [str(prompt_file)]
+
+
+def test_text_evaluator_allows_mixed_metrics_for_inline_kld_prompts(tmp_path):
+    reference = tmp_path / "reference.csv"
+    pd.DataFrame({"prompts": ["Inline reference prompt"]}).to_csv(reference, index=False)
+
+    evaluator = TextEvaluator(
+        gt_data=str(reference),
+        metrics_list=[Metrics.KL_DIVERGENCY.value, Metrics.TOKEN_SIMILARITY.value],
+    )
+
+    assert len(evaluator.gt_data) == 1
+
+
 def test_text_evaluator_batch_generation_path(monkeypatch):
     monkeypatch.setattr("whowhatbench.text_evaluator.TextSimilarity", lambda _: None)
 

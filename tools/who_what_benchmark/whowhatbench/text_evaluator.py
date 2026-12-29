@@ -168,6 +168,22 @@ class TextEvaluator(BaseEvaluator):
         else:
             self.gt_data = pd.read_csv(gt_data, keep_default_na=False)
             if Metrics.KL_DIVERGENCY.value in self.metrics_list:
+                if any(metric != Metrics.KL_DIVERGENCY.value for metric in self.metrics_list):
+                    gt_directory = os.path.dirname(os.path.abspath(gt_data))
+                    prompt_files = self.gt_data.get("prompts", pd.Series(dtype=str))
+                    has_file_prompts = any(
+                        isinstance(prompt, str)
+                        and (
+                            os.path.isfile(prompt)
+                            or (not os.path.isabs(prompt) and os.path.isfile(os.path.join(gt_directory, prompt)))
+                        )
+                        for prompt in prompt_files
+                    )
+                    if has_file_prompts:
+                        raise ValueError(
+                            "KLD with file-backed prompts in --gt-data must be used by itself; "
+                            "other metrics would evaluate prompt artifact filenames instead of prompt text."
+                        )
                 # KLD compares the reference and the target sample by sample.
                 self.gt_data = self.gt_data.iloc[: self.num_samples]
 
