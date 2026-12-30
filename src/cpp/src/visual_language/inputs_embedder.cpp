@@ -413,6 +413,14 @@ std::optional<ov::Tensor> InputsEmbedder::get_text_prompt_ids(const std::string&
     return m_impl->get_text_prompt_ids(prompt, metrics);
 }
 
+size_t InputsEmbedder::get_token_embedding_size() const {
+    return m_impl->get_embedding_model()->get_hidden_size();
+}
+
+bool InputsEmbedder::is_text_prompt(const ov::Tensor& prompt_ids) const {
+    return m_impl->is_text_prompt(prompt_ids);
+}
+
 ov::Tensor InputsEmbedder::embed_tokens(const int64_t* token_ids, size_t count) const {
     const auto embedding = m_impl->get_embedding_model();
     CircularBufferQueueElementGuard<EmbeddingsRequest> guard(embedding->get_request_queue().get());

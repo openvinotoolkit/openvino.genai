@@ -179,7 +179,13 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
     // Draft gets the shifted prompt only; VLM extras belong to the main model.
     const bool is_deferred = input_ids.get_element_type() == ov::element::i64 && prompt_ids.has_value();
     const ov::Tensor draft_input = is_deferred ? create_draft_input_ids(input_ids) : create_draft_input_embeds(input_ids);
-    const std::optional<ov::Tensor> draft_prompt_ids = is_deferred ? std::make_optional(draft_input) : std::nullopt;
+    // The draft sampler sees the same prompt tokens however the prompt was given.
+    std::optional<ov::Tensor> draft_prompt_ids;
+    if (is_deferred) {
+        draft_prompt_ids = draft_input;
+    } else if (prompt_ids.has_value() && prompt_ids->get_size() == input_ids.get_shape()[1]) {
+        draft_prompt_ids = create_draft_input_ids(*prompt_ids);
+    }
     OPENVINO_ASSERT(!m_main_pipeline->is_prefix_caching_enabled() ||
                         (prompt_ids.has_value() && prompt_ids->get_element_type() == ov::element::i64 &&
                          prompt_ids->get_size() == input_ids.get_shape()[1]),
@@ -202,6 +208,11 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
             m_inputs_embedder->set_position_ids(main_position_ids);
         }
         auto main_handle = m_main_pipeline->add_request(request_id, input_ids, sampling_params, prompt_ids, lm_extra_inputs);
+        if (is_deferred) {
+            // Row t of the draft is row t+1 of the main request.
+            m_draft_pipeline->find_awaiting_request(request_id)->share_input_embeds(
+                m_main_pipeline->find_awaiting_request(request_id), 1);
+        }
         align_request_pair_processed_prefix(request_id);
         return main_handle;
     } catch (...) {

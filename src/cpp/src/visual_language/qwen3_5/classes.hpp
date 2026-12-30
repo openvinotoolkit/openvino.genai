@@ -29,6 +29,8 @@ public:
 
     std::optional<ov::Tensor> get_text_prompt_ids(const std::string& prompt, ov::genai::VLMPerfMetrics& metrics) override;
 
+    bool is_text_prompt(const ov::Tensor& prompt_ids) const override;
+
     std::pair<ov::Tensor, std::optional<int64_t>> get_generation_phase_position_ids(
         const size_t inputs_embeds_size,
         const size_t history_size,

@@ -35,6 +35,10 @@ public:
         return std::nullopt;
     }
 
+    bool is_text_prompt(const ov::Tensor&) const override {
+        return false;
+    }
+
     ov::Tensor get_inputs_embeds(
         const std::string& prompt,
         const std::vector<EncodedImage>& images,

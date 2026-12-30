@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <vector>
 #include <cassert>
 #include <chrono>
@@ -544,8 +545,12 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     ov::genai::GenerationConfig m_sampling_params;
     TokenIds m_prompt_ids;
     std::vector<std::vector<float>> m_input_embeds;
+    // Set for a request whose prompt is another request's without its first tokens: the rows are read from that request.
+    std::shared_ptr<SequenceGroup> m_input_embeds_owner;
+    size_t m_input_embeds_offset = 0;
     size_t m_hidden_size = 0;
     bool m_has_deferred_embeds = false;
+    bool m_is_identified_by_prompt_ids = false;
     std::optional<std::vector<int64_t>> m_token_type_ids;
 
     ov::Tensor m_deepstack_visual_embeds;
@@ -659,6 +664,7 @@ public:
             std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
             if (deferred_hidden_size > 0) {
                 m_has_deferred_embeds = true;
+                m_is_identified_by_prompt_ids = true;
                 m_input_embeds.resize(prompt_len);
                 m_sequence_group_type = SequenceGroupType::EMBEDDINGS;
             } else {
@@ -1079,9 +1085,36 @@ public:
         return m_hidden_size;
     }
 
-    // True if the prompt was given as token IDs, which then identify it in the prefix cache.
+    // True if the prompt was given as token IDs.
     bool has_deferred_embeds() const {
         return m_has_deferred_embeds;
+    }
+
+    // True if the prompt embeddings are the embeddings of the prompt token IDs and nothing else, so the IDs alone
+    // identify the prompt in the prefix cache.
+    bool is_identified_by_prompt_ids() const {
+        return m_is_identified_by_prompt_ids;
+    }
+
+    void set_identified_by_prompt_ids() {
+        OPENVINO_ASSERT(m_prompt_ids.size() == get_prompt_len(), "One token ID per prompt embedding is expected");
+        m_is_identified_by_prompt_ids = true;
+    }
+
+    // Row i of this request is row i + offset of the owner, so a token both of them run is embedded once.
+    void share_input_embeds(const std::shared_ptr<SequenceGroup>& owner, size_t offset) {
+        OPENVINO_ASSERT(owner && owner.get() != this && !owner->m_input_embeds_owner, "Unexpected owner of prompt embeddings");
+        OPENVINO_ASSERT(m_has_deferred_embeds && owner->m_has_deferred_embeds && m_hidden_size == owner->m_hidden_size &&
+                            m_prompt_ids.size() + offset == owner->m_prompt_ids.size() &&
+                            std::equal(m_prompt_ids.begin(), m_prompt_ids.end(), owner->m_prompt_ids.begin() + offset),
+                        "Prompt embeddings can be shared only between requests with the same tokens");
+        m_input_embeds_owner = owner;
+        m_input_embeds_offset = offset;
+    }
+
+    const std::vector<float>& get_input_embeds_row(size_t position) const {
+        return m_input_embeds_owner ? m_input_embeds_owner->m_input_embeds.at(position + m_input_embeds_offset)
+                                    : m_input_embeds.at(position);
     }
 
     // Prompt rows [first, second) that the scheduled tokens need and that have no embeddings yet.
@@ -1092,7 +1125,7 @@ public:
         const size_t end = std::min(get_num_processed_tokens() + get_num_scheduled_tokens(), m_input_embeds.size());
         size_t begin = std::min(get_num_processed_tokens(), end);
         // rows stay filled when a preempted request starts again
-        while (begin < end && !m_input_embeds[begin].empty()) {
+        while (begin < end && !get_input_embeds_row(begin).empty()) {
             ++begin;
         }
         return {begin, end};
@@ -1103,9 +1136,10 @@ public:
         OPENVINO_ASSERT(m_has_deferred_embeds && shape.size() == 3 && shape[0] == 1 && shape[2] == m_hidden_size &&
                             begin + shape[1] <= m_input_embeds.size(),
                         "Unexpected prompt embeddings of shape ", shape, " for row ", begin);
+        auto& rows = m_input_embeds_owner ? m_input_embeds_owner->m_input_embeds : m_input_embeds;
         const float* data = embeds.data<const float>();
         for (size_t i = 0; i < shape[1]; ++i, data += m_hidden_size) {
-            m_input_embeds[begin + i].assign(data, data + m_hidden_size);
+            rows[m_input_embeds_offset + begin + i].assign(data, data + m_hidden_size);
         }
     }
 

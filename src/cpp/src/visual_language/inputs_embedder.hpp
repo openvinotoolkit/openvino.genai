@@ -194,6 +194,12 @@ public:
     // Embeddings of the given tokens, [1, count, hidden_size].
     ov::Tensor embed_tokens(const int64_t* token_ids, size_t count) const;
 
+    // Size of one row of embed_tokens().
+    size_t get_token_embedding_size() const;
+
+    // True if get_inputs_embeds() gave these tokens the same embeddings as embed_tokens() does.
+    bool is_text_prompt(const ov::Tensor& prompt_ids) const;
+
 private:
     class IInputsEmbedder {
     protected:
@@ -252,6 +258,11 @@ private:
         virtual std::optional<ov::Tensor> get_text_prompt_ids(const std::string& prompt,
                                                               ov::genai::VLMPerfMetrics& metrics) {
             return std::nullopt;
+        }
+
+        /// @brief True if the embeddings of a prompt with these token IDs are the token embeddings and nothing else.
+        virtual bool is_text_prompt(const ov::Tensor& prompt_ids) const {
+            return false;
         }
 
         virtual const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const;

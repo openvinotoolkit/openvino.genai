@@ -936,7 +936,7 @@ public:
                         }
                     } else if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                         const auto& generated_embeds = sequence->get_generated_ids_embeds();
-                        const auto& row = position_id < prompt_len ? sequence_group->get_input_embeds()[position_id]
+                        const auto& row = position_id < prompt_len ? sequence_group->get_input_embeds_row(position_id)
                                                                    : generated_embeds[position_id - prompt_len];
                         OPENVINO_ASSERT(row.size() == hidden_size, "No embedding for token ", position_id);
                         const float* src = row.data();

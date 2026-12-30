@@ -12,6 +12,8 @@
 #include "circular_buffer_queue.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/runtime/core.hpp"
+#include <mutex>
+
 #include "openvino/runtime/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -50,10 +52,14 @@ public:
     // Tensor produced by infer is stored in the request and used further in the pipeline, so we can't free it right after infer call
     std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>>& get_request_queue();
     ov::Tensor infer(EmbeddingsRequest& req, const ov::Tensor& input_idx, bool return_remote_tensor=false);
+    // Size of one embedding. Read from the model; one token is embedded once if the model doesn't tell it.
+    size_t get_hidden_size();
 private:
     void merge_postprocess(std::shared_ptr<ov::Model> model, float scale_emb) const;
 
     std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>> m_embeddings_requests_queue;
+    std::once_flag m_hidden_size_once;
+    size_t m_hidden_size = 0;
 };
 
 } // namespace genai

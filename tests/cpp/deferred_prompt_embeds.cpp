@@ -128,3 +128,54 @@ TEST(TestDeferredPromptEmbeds, given_embeddings_are_not_deferred) {
     const auto range = group.get_missing_input_embeds_range();
     EXPECT_EQ(range.first, range.second);
 }
+
+TEST(TestDeferredPromptEmbeds, shared_rows_are_embedded_once) {
+    const auto main = make_deferred_group(0, {10, 11, 12, 13, 14, 15});
+    const auto draft = make_deferred_group(0, {11, 12, 13, 14, 15});
+    draft->share_input_embeds(main, 1);
+
+    main->schedule_tokens(4);
+    main->set_input_embeds(0, embed(main->get_prompt_ids(), 0, 4));
+    draft->schedule_tokens(5);
+    // Tokens 11, 12 and 13 already have rows, and token 10 isn't a token of the draft.
+    EXPECT_EQ(draft->get_missing_input_embeds_range(), std::make_pair(size_t{3}, size_t{5}));
+    EXPECT_EQ(draft->get_input_embeds_row(0), std::vector<float>(HIDDEN_SIZE, 11.f));
+
+    draft->set_input_embeds(3, embed(draft->get_prompt_ids(), 3, 5));
+    main->finish_iteration();
+    main->schedule_tokens(2);
+    const auto range = main->get_missing_input_embeds_range();
+    EXPECT_EQ(range.first, range.second);
+    EXPECT_EQ(main->get_input_embeds_row(5), std::vector<float>(HIDDEN_SIZE, 15.f));
+}
+
+TEST(TestDeferredPromptEmbeds, rejects_sharing_rows_of_other_tokens) {
+    const auto main = make_deferred_group(0, {10, 11, 12});
+    EXPECT_THROW(make_deferred_group(0, {11, 13})->share_input_embeds(main, 1), ov::Exception);
+    EXPECT_THROW(make_deferred_group(0, {11})->share_input_embeds(main, 1), ov::Exception);
+}
+
+TEST(TestDeferredPromptEmbeds, text_prompt_has_one_cache_key) {
+    std::vector<int64_t> tokens = {0, 1, 2, 3, 4, 5, 6, 7};
+    const ov::Tensor ids(ov::element::i64, {1, tokens.size()}, tokens.data());
+    const auto deferred = make_deferred_group(0, tokens);
+    const auto make_eager = [&](bool is_text) {
+        const auto group = std::make_shared<SequenceGroup>(1, embed(deferred->get_prompt_ids(), 0, tokens.size()),
+                                                           utils::get_greedy_config(), std::nullopt, std::nullopt,
+                                                           std::nullopt, ids);
+        if (is_text) {
+            group->set_identified_by_prompt_ids();
+        }
+        return group;
+    };
+    const auto text = make_eager(true);
+    const auto media = make_eager(false);
+    const auto hash = [&](const SequenceGroup::Ptr& group) {
+        const auto sequence = group->get_sequences().front();
+        sequence->set_prefix_cache_policy(tokens.size());
+        return sequence->get_hash(tokens.size(), TEST_BLOCK_SIZE);
+    };
+    const auto expected = hash(deferred);
+    EXPECT_EQ(hash(text), expected);
+    EXPECT_NE(hash(media), expected);
+}

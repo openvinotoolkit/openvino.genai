@@ -422,7 +422,7 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
         // and its positions would be those of an earlier prompt.
         const size_t deferred_hidden_size =
             input_ids.get_element_type() == ov::element::i64 && prompt_ids.has_value()
-                ? m_inputs_embedder->embed_tokens(input_ids.data<const int64_t>(), 1).get_shape().at(2)
+                ? m_inputs_embedder->get_token_embedding_size()
                 : 0;
         sequence_group = std::make_shared<SequenceGroup>(request_id,
                                                          input_ids,
@@ -432,6 +432,11 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
                                                          rope_delta,
                                                          prompt_ids,
                                                          deferred_hidden_size);
+        // The same text gets the same key in the prefix cache, whether it came as embeddings or as token IDs.
+        if (input_ids.get_element_type() == ov::element::f32 && prompt_ids.has_value() &&
+            prompt_ids->get_size() == sequence_group->get_prompt_len() && m_inputs_embedder->is_text_prompt(*prompt_ids)) {
+            sequence_group->set_identified_by_prompt_ids();
+        }
     }
     else {
         sequence_group = std::make_shared<SequenceGroup>(request_id,
