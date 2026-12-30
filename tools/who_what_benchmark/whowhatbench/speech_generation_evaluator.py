@@ -375,14 +375,12 @@ class KokoroModelWrapper:
             # Recreate pipeline with new language using the same underlying KModel.
             self._pipeline = KPipeline(lang_code=self._lang_code, model=self._kmodel)
 
-        generator = self._pipeline(prompt, voice=selected_voice)
-        result = next(iter(generator), None)
-        if result is None:
+        chunks = []
+        for result in self._pipeline(prompt, voice=selected_voice):
+            chunks.append(result.audio)
+        if not chunks:
             raise ValueError("Kokoro pipeline returned no audio output.")
-
-        audio = result.audio
-
-        return _SpeechResult(audio, KOKORO_SAMPLE_RATE)
+        return _SpeechResult(np.concatenate(chunks), KOKORO_SAMPLE_RATE)
 
 
 def _seed_deterministic_generation():
