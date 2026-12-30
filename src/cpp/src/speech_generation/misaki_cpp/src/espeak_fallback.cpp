@@ -348,12 +348,7 @@ std::optional<std::string> raw_espeak_phonemize(EspeakApi &api,
     raw += chunk;
   }
 
-  raw = trim(raw);
-  if (raw.empty()) {
-    return std::nullopt;
-  }
-
-  return raw;
+  return trim(raw);
 }
 
 std::string normalize_espeak_generic_to_misaki(std::string ps, const std::string &version) {
@@ -549,11 +544,10 @@ std::optional<std::string> phonemize_generic_with_espeak_api(EspeakApi &api,
     }
 
     const auto normalized = normalize_espeak_generic_to_misaki(*raw, version);
-    if (normalized.empty()) {
-      return false;
+    // A piece with nothing to speak (e.g. a lone quote) is not an error. Like Python misaki, drop the space before it.
+    if (!normalized.empty()) {
+      out.append(leading_spaces, ' ');
     }
-
-    out.append(leading_spaces, ' ');
     out += normalized;
     out.append(trailing_spaces, ' ');
 

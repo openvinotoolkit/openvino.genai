@@ -13,13 +13,19 @@ from openvino_genai import (
     ContinuousBatchingPipeline,
     GenerationConfig,
     LLMPipeline,
+    SchedulerConfig,
     VLMPipeline,
     WhisperGenerationConfig,
 )
 
 from test_vlm_pipeline import _get_ov_model
 from utils.hugging_face import OVConvertedModelSchema, download_and_convert_model
-from utils.ov_genai_pipelines import PipelineType, create_ov_cb_pipeline, create_ov_pipeline
+from utils.ov_genai_pipelines import (
+    PipelineType,
+    create_ov_cb_pipeline,
+    create_ov_pipeline,
+    dict_to_scheduler_config,
+)
 
 PROMPT = "The Sun is"
 VLM_MODEL_ID = "optimum-intel-internal-testing/tiny-random-qwen2vl"
@@ -66,9 +72,27 @@ def speculative_pipe(model: OVConvertedModelSchema) -> ContinuousBatchingPipelin
     return create_ov_cb_pipeline(model.models_path, PipelineType.SPECULATIVE_DECODING)
 
 
+@pytest.fixture(scope="module")
+def chunking_pipe(model: OVConvertedModelSchema) -> ContinuousBatchingPipeline:
+    # A step processes two prompt tokens.
+    scheduler_config = dict_to_scheduler_config({"dynamic_split_fuse": True, "max_num_batched_tokens": 2})
+    return create_ov_cb_pipeline(model.models_path, PipelineType.CONTINUOUS_BATCHING, scheduler_config=scheduler_config)
+
+
+@pytest.fixture(scope="module")
+def prefix_caching_pipe(model: OVConvertedModelSchema) -> ContinuousBatchingPipeline:
+    scheduler_config = dict_to_scheduler_config({"enable_prefix_caching": True})
+    return create_ov_cb_pipeline(model.models_path, PipelineType.CONTINUOUS_BATCHING, scheduler_config=scheduler_config)
+
+
 @pytest.fixture(scope="module", params=["SDPA", "PA"])
 def vlm_pipe(request: pytest.FixtureRequest) -> VLMPipeline:
     return VLMPipeline(_get_ov_model(VLM_MODEL_ID), "CPU", ATTENTION_BACKEND=request.param)
+
+
+@pytest.fixture(scope="module")
+def vlm_cb_pipe() -> ContinuousBatchingPipeline:
+    return ContinuousBatchingPipeline(_get_ov_model(VLM_MODEL_ID), SchedulerConfig(), "CPU")
 
 
 def generate_with_llm_pipeline(pipe: LLMPipeline, input_ids: ov.Tensor, config: GenerationConfig) -> list[tuple]:
@@ -129,6 +153,16 @@ def assert_logprobs_match_reference(
         np.testing.assert_allclose(
             token_id_rows[position], reference[position][logprob_token_ids].numpy(), atol=TOLERANCE
         )
+
+
+def assert_echo_logprobs_match_reference(model: OVConvertedModelSchema, prompt_ids: list[int], sequence: tuple) -> None:
+    tokens, top_rows, token_id_rows = sequence
+    assert list(tokens[: len(prompt_ids)]) == prompt_ids
+    # No token precedes the first prompt token.
+    assert top_rows[0].token_ids.size == 0
+    assert top_rows[0].logprobs.size == 0
+    assert token_id_rows[0] == []
+    assert_logprobs_match_reference(model, prompt_ids[:1], (tokens[1:], top_rows[1:], token_id_rows[1:]))
 
 
 @pytest.mark.parametrize(
@@ -200,6 +234,134 @@ def test_whole_vocabulary(
     assert below_vocabulary.token_ids[0] == whole_vocabulary.logprobs.argmax()
 
 
+# The stateful pipeline doesn't support echo.
+@pytest.mark.parametrize("generate", ["paged_attention", "cb_generate", "cb_handle"], indirect=True)
+@pytest.mark.parametrize(
+    "generation",
+    [
+        {"max_new_tokens": 0},
+        {"max_new_tokens": 2},
+        {"max_new_tokens": 2, "do_sample": True, "rng_seed": 0, "num_return_sequences": 2},
+    ],
+    ids=["prompt_only", "greedy", "two_sequences"],
+)
+def test_echo(model: OVConvertedModelSchema, prompt_ids: list[int], input_ids: ov.Tensor, generate, generation: dict):
+    config = GenerationConfig(echo=True, top_logprobs=TOP_LOGPROBS, logprob_token_ids=LOGPROB_TOKEN_IDS, **generation)
+    sequences = generate(input_ids, config)
+    assert len(sequences) == generation.get("num_return_sequences", 1)
+    for sequence in sequences:
+        assert len(sequence[0]) == len(prompt_ids) + generation["max_new_tokens"]
+        assert_echo_logprobs_match_reference(model, prompt_ids, sequence)
+
+
+@pytest.mark.parametrize("max_new_tokens", [0, 2])
+@pytest.mark.parametrize(
+    "requested,not_requested",
+    [({"top_logprobs": 1}, "token_id_logprobs"), ({"logprob_token_ids": LOGPROB_TOKEN_IDS}, "top_logprobs")],
+    ids=["top_logprobs", "logprob_token_ids"],
+)
+def test_echo_returns_requested_only(
+    prompt_ids: list[int],
+    input_ids: ov.Tensor,
+    cb_pipe: ContinuousBatchingPipeline,
+    max_new_tokens: int,
+    requested: dict,
+    not_requested: str,
+):
+    handle = cb_pipe.add_request(0, input_ids, GenerationConfig(max_new_tokens=max_new_tokens, echo=True, **requested))
+    while cb_pipe.has_non_finished_requests():
+        cb_pipe.step()
+    output = handle.read_all()[0]
+    assert len(output.generated_ids) == len(prompt_ids) + max_new_tokens
+    assert len(output.top_logprobs) + len(output.token_id_logprobs) == len(output.generated_ids)
+    assert getattr(output, not_requested) == []
+
+
+@pytest.mark.parametrize("max_new_tokens", [0, 2])
+def test_echo_of_prompt_processed_in_chunks(
+    model: OVConvertedModelSchema,
+    prompt_ids: list[int],
+    input_ids: ov.Tensor,
+    chunking_pipe: ContinuousBatchingPipeline,
+    max_new_tokens: int,
+):
+    config = GenerationConfig(
+        max_new_tokens=max_new_tokens, echo=True, top_logprobs=TOP_LOGPROBS, logprob_token_ids=LOGPROB_TOKEN_IDS
+    )
+    handle = chunking_pipe.add_request(0, input_ids, config)
+    num_steps = 0
+    streamed_tokens, streamed_top, streamed_token_ids = [], [], []
+    while chunking_pipe.has_non_finished_requests() or handle.can_read():
+        if chunking_pipe.has_non_finished_requests():
+            chunking_pipe.step()
+            num_steps += 1
+        if handle.can_read():
+            for output in handle.read().values():
+                streamed_tokens += output.generated_ids
+                streamed_top += output.top_logprobs
+                streamed_token_ids += output.token_id_logprobs
+    assert len(prompt_ids) == 4
+    # The step of the last prompt tokens generates the first token.
+    assert num_steps == 2 + max(max_new_tokens - 1, 0)
+    assert len(streamed_tokens) == len(prompt_ids) + max_new_tokens
+    assert_echo_logprobs_match_reference(model, prompt_ids, (streamed_tokens, streamed_top, streamed_token_ids))
+
+
+@pytest.mark.parametrize("num_steps_before_echo", [0, 1], ids=["prompt", "decoding"])
+def test_echo_after_another_request(
+    model: OVConvertedModelSchema,
+    prompt_ids: list[int],
+    input_ids: ov.Tensor,
+    cb_pipe: ContinuousBatchingPipeline,
+    num_steps_before_echo: int,
+):
+    other_ids = ov.Tensor(np.array([model.hf_tokenizer("Why is the sky blue?")["input_ids"]], dtype=np.int64))
+    other_handle = cb_pipe.add_request(0, other_ids, GenerationConfig(max_new_tokens=4))
+    for _ in range(num_steps_before_echo):
+        cb_pipe.step()
+    config = GenerationConfig(
+        max_new_tokens=2, echo=True, top_logprobs=TOP_LOGPROBS, logprob_token_ids=LOGPROB_TOKEN_IDS
+    )
+    handle = cb_pipe.add_request(1, input_ids, config)
+    while cb_pipe.has_non_finished_requests():
+        cb_pipe.step()
+    assert len(other_handle.read_all()[0].generated_ids) == 4
+    output = handle.read_all()[0]
+    assert_echo_logprobs_match_reference(
+        model, prompt_ids, (output.generated_ids, output.top_logprobs, output.token_id_logprobs)
+    )
+
+
+def test_echo_whole_vocabulary(
+    model: OVConvertedModelSchema, prompt_ids: list[int], input_ids: ov.Tensor, cb_pipe: ContinuousBatchingPipeline
+):
+    config = GenerationConfig(max_new_tokens=1, echo=True)
+    config.top_logprobs = MAX_SIZE_T
+    rows = cb_pipe.generate([input_ids], [config])[0].top_logprobs[0]
+    assert all(row.token_ids.size == 0 for row in rows)
+    assert rows[0].logprobs.size == 0
+    logits = model.opt_model(input_ids=torch.tensor([prompt_ids])).logits[0].float()
+    # The row after the first one of each input token is the model output after that token.
+    # The difference from the reference model grows with the magnitude of the unlikely tokens' values.
+    np.testing.assert_allclose(
+        np.stack([row.logprobs for row in rows[1:]]),
+        torch.log_softmax(logits, dim=-1).numpy(),
+        atol=TOLERANCE,
+        rtol=1e-4,
+    )
+
+
+@pytest.mark.parametrize("requested", REQUESTS, ids=["top_logprobs", "logprob_token_ids"])
+def test_echo_with_prefix_caching_is_rejected(
+    input_ids: ov.Tensor, prefix_caching_pipe: ContinuousBatchingPipeline, requested: dict
+):
+    with pytest.raises(RuntimeError, match="SchedulerConfig::enable_prefix_caching is true"):
+        prefix_caching_pipe.add_request(0, input_ids, GenerationConfig(max_new_tokens=1, echo=True, **requested))
+    assert not prefix_caching_pipe.has_non_finished_requests()
+    result = prefix_caching_pipe.generate([input_ids], [GenerationConfig(max_new_tokens=1, **requested)])[0]
+    assert len(result.top_logprobs[0]) + len(result.token_id_logprobs[0]) == 1
+
+
 @pytest.mark.parametrize("logprobs", [0, 1])
 def test_generated_log_probs_do_not_depend_on_other_logprobs(
     input_ids: ov.Tensor, cb_pipe: ContinuousBatchingPipeline, logprobs: int
@@ -267,8 +429,8 @@ def test_config_loading(tmp_path):
 @pytest.mark.parametrize("requested", REQUESTS, ids=["top_logprobs", "logprob_token_ids"])
 @pytest.mark.parametrize(
     "unsupported",
-    [{"num_beams": 2}, {"num_assistant_tokens": 5}, {"echo": True}],
-    ids=["beam_search", "assisting_generation", "echo"],
+    [{"num_beams": 2}, {"num_assistant_tokens": 5}],
+    ids=["beam_search", "assisting_generation"],
 )
 def test_unsupported_config_is_rejected(requested: dict, unsupported: dict):
     with pytest.raises(RuntimeError, match="'top_logprobs' and 'logprob_token_ids' are"):
@@ -304,6 +466,25 @@ def test_vlm_text_results_are_rejected(vlm_pipe: VLMPipeline, is_chat_history: b
     with pytest.raises(RuntimeError, match="are not returned with text"):
         vlm_pipe.generate(inputs, generation_config=GenerationConfig(max_new_tokens=1, **requested))
     assert len(vlm_pipe.generate(inputs, generation_config=GenerationConfig(max_new_tokens=1)).texts) == 1
+
+
+@pytest.mark.vlm
+@pytest.mark.parametrize("max_new_tokens", [0, 2])
+def test_vlm_echo(vlm_cb_pipe: ContinuousBatchingPipeline, max_new_tokens: int):
+    image = ov.Tensor(np.full((1, 64, 64, 3), 127, dtype=np.uint8))
+    config = GenerationConfig(max_new_tokens=max_new_tokens, echo=True, logprobs=1)
+    config.top_logprobs = MAX_SIZE_T
+    handle = vlm_cb_pipe.add_request(0, PROMPT, [image], config)
+    while vlm_cb_pipe.has_non_finished_requests():
+        vlm_cb_pipe.step()
+    output = handle.read_all()[0]
+    assert len(output.generated_ids) > max_new_tokens
+    assert len(output.top_logprobs) == len(output.generated_ids)
+    assert output.top_logprobs[0].logprobs.size == 0
+    # logprobs returns the log-probability of each token after the first one.
+    assert [
+        row.logprobs[token] for token, row in zip(output.generated_ids[1:], output.top_logprobs[1:])
+    ] == pytest.approx(output.generated_log_probs[1:], abs=1e-5)
 
 
 def test_token_id_out_of_vocabulary_is_rejected(
