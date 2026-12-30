@@ -1,10 +1,13 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import os
+import re
 import yaml
 import pandas as pd
 
+from pathlib import Path
 from tqdm import tqdm
 from typing import Any, Union
 from importlib.resources import files
@@ -16,8 +19,34 @@ from .text_generation_strategies import GenerationStrategy, TextGenerationFn, Te
 from .artifacts_manager import GenerationResults, Metrics, ArtifactsSchema, ArtifactsManager
 
 
+logger = logging.getLogger(__name__)
+
 PROMPTS_FILE = 'text_prompts.yaml'
 LONG_PROMPTS_FILE = 'text_long_prompts.yaml'
+# Path produced by ArtifactsManager.store() for prompts stored as MetricStorageKind.TEXT_FILE
+PROMPT_FILE_PATH_PATTERN = re.compile(r"(?:^|[/\\])sample_(\d{5,})[/\\]prompts_\d+\.txt\Z")
+
+
+def _get_prompt_texts(data):
+    if "prompts" not in data.columns:
+        return []
+
+    prompt_texts = []
+
+    for p in data["prompts"]:
+        prompt = str(p)
+
+        if not PROMPT_FILE_PATH_PATTERN.search(prompt):
+            prompt_texts.append(prompt)
+            continue
+
+        try:
+            prompt_texts.append(Path(prompt).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+            # The file is missing or can't be read, so this prompt can't be compared
+            prompt_texts.append(None)
+
+    return prompt_texts
 
 
 @register_evaluator("text")
@@ -133,6 +162,8 @@ class TextEvaluator(BaseEvaluator):
         return getattr(self, "generation_fn", None)
 
     def score(self, model_or_data, gen_answer_fn=None, output_dir="wwb_target", **kwargs):
+        # Read before generation, which may overwrite the reference prompt files
+        gt_prompt_texts = _get_prompt_texts(self.gt_data)
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
         else:
@@ -151,6 +182,23 @@ class TextEvaluator(BaseEvaluator):
                 output_dir=output_dir,
             )
         self.predictions = predictions
+
+        target_prompt_texts = _get_prompt_texts(predictions)
+        mismatch_count = 0
+        for gt_prompt, target_prompt in zip(gt_prompt_texts, target_prompt_texts):
+            if gt_prompt is None or target_prompt is None:
+                continue
+            # split() ignores line ending differences between prompts stored in CSV and in text files
+            if gt_prompt.split() != target_prompt.split():
+                mismatch_count += 1
+
+        if mismatch_count > 0:
+            logger.warning(
+                "%d prompts differ between the reference and target data, "
+                "so the scores may not be meaningful. Check that both runs use the same prompts "
+                "and that the reference prompt files were not overwritten.",
+                mismatch_count,
+            )
 
         all_metrics_per_prompt = {}
         all_metrics = {}
