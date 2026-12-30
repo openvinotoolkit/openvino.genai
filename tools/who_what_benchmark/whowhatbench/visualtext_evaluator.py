@@ -110,7 +110,15 @@ class VisualTextEvaluator(TextEvaluator):
             self.gt_data = self.gt_data.iloc[:num_rows]
             predictions = predictions.iloc[:num_rows]
         else:
-            self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+            gt_keys = pd.MultiIndex.from_arrays(
+                [self.gt_data["prompts"], self.gt_data.groupby("prompts", sort=False).cumcount()]
+            )
+            pred_keys = pd.MultiIndex.from_arrays(
+                [predictions["prompts"], predictions.groupby("prompts", sort=False).cumcount()]
+            )
+            self.gt_data = self.gt_data[gt_keys.isin(pred_keys)]
+            predictions = predictions[pred_keys.isin(gt_keys)]
+
         self.predictions = predictions
 
         all_metrics_per_prompt = {}
