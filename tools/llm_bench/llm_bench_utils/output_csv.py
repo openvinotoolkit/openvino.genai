@@ -12,7 +12,7 @@ from llm_bench_utils.memory_monitor import MemThreadHandler, MemoryUnit
 
 def output_comments(result, use_case, writer):
     for key in result.keys():
-        result[key] = ''
+        result[key] = ""
     writer.writerow(result)
 
     comment_list = []
@@ -79,7 +79,7 @@ def output_comments(result, use_case, writer):
     )
 
     for comments in comment_list:
-        result['iteration'] = comments
+        result["iteration"] = comments
         writer.writerow(result)
 
 
@@ -118,10 +118,15 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False):
         if include_tts_metrics:
             key_word.extend(["tts_output_duration_s", "tts_sample_rate", "tts_rtf"])
         if len(same_prompt_datas) > 0:
-            iters_idx = ['avg', 'mini', 'median']
+            iters_idx = ["avg", "mini", "median"]
             result[input_key] = [copy.deepcopy(same_prompt_datas[0]) for i in range(3)]
             for i in range(len(iters_idx)):
                 result[input_key][i]["iteration"] = iters_idx[i]
+            # output_repr describes one generated output: kept in the summary rows
+            # only when every iteration produced the same one
+            if len({data.get("output_repr", "") for data in same_prompt_datas}) > 1:
+                for data in result[input_key]:
+                    data["output_repr"] = ""
             for key in key_word:
                 values = []
                 for prompt in same_prompt_datas:
@@ -179,6 +184,7 @@ def gen_data_to_csv(
     result["infer_count"] = iter_data["infer_count"]
     result["generation_time(s)"] = round(generation_time, 5) if generation_time != "" else generation_time
     result["output_size"] = iter_data["output_size"]
+    result["output_repr"] = iter_data.get("output_repr", "")  # symmetric with prompt_repr
     result["latency(ms)"] = round(latency, 5) if latency != "" else latency
     result["result_md5"] = iter_data["result_md5"]
     if first_latency < 0:
@@ -186,9 +192,9 @@ def gen_data_to_csv(
     else:
         result[f"1st_latency({first_latency_unit})"] = round(first_latency, 5) if first_latency != "" else first_latency
     if other_latency < 0:
-        result['2nd_avg_latency(ms)'] = 'NA'
+        result["2nd_avg_latency(ms)"] = "NA"
     else:
-        result['2nd_avg_latency(ms)'] = round(other_latency, 5) if other_latency != '' else other_latency
+        result["2nd_avg_latency(ms)"] = round(other_latency, 5) if other_latency != "" else other_latency
     if first_token_infer_latency < 0:
         result[f"1st_infer_latency({first_latency_unit})"] = "NA"
     else:
@@ -196,16 +202,23 @@ def gen_data_to_csv(
             round(first_token_infer_latency, 5) if first_token_infer_latency != "" else first_token_infer_latency
         )
     if other_token_infer_latency < 0:
-        result['2nd_infer_avg_latency(ms)'] = 'NA'
+        result["2nd_infer_avg_latency(ms)"] = "NA"
     else:
-        result['2nd_infer_avg_latency(ms)'] = round(other_token_infer_latency, 5) if other_token_infer_latency != '' else other_token_infer_latency
-    result[f'max_rss_mem({mem_unit.value})'] = round(rss_mem, 5) if rss_mem != '' else rss_mem
-    result[f'max_sys_mem({mem_unit.value})'] = round(sys_mem, 5) if sys_mem != '' else sys_mem
-    result[f'max_increase_rss_mem({mem_unit.value})'] = round(rss_mem_increase, 5) if rss_mem_increase != '' else rss_mem_increase
-    result[f'max_increase_sys_mem({mem_unit.value})'] = round(sys_mem_increase, 5) if sys_mem_increase != '' else sys_mem_increase
-    result['prompt_idx'] = iter_data['prompt_idx']
+        result["2nd_infer_avg_latency(ms)"] = (
+            round(other_token_infer_latency, 5) if other_token_infer_latency != "" else other_token_infer_latency
+        )
+    result[f"max_rss_mem({mem_unit.value})"] = round(rss_mem, 5) if rss_mem != "" else rss_mem
+    result[f"max_sys_mem({mem_unit.value})"] = round(sys_mem, 5) if sys_mem != "" else sys_mem
+    result[f"max_increase_rss_mem({mem_unit.value})"] = (
+        round(rss_mem_increase, 5) if rss_mem_increase != "" else rss_mem_increase
+    )
+    result[f"max_increase_sys_mem({mem_unit.value})"] = (
+        round(sys_mem_increase, 5) if sys_mem_increase != "" else sys_mem_increase
+    )
+    result["prompt_idx"] = iter_data["prompt_idx"]
     chat_idx = iter_data.get("chat_idx", "")
     result["chat_idx"] = chat_idx
+    result["prompt_repr"] = iter_data.get("prompt_repr", "")
     result["tokenization_time"] = round(token_time, 5) if token_time != "" else token_time
     result["detokenization_time"] = round(detoken_time, 5) if detoken_time != "" else detoken_time
     if include_tts_metrics:
@@ -293,10 +306,12 @@ def write_result(
         )
     if include_e2e_throughput:
         header.extend(["throughput_token_count", "end_to_end_token_throughput(tokens/s)"])
+    # appended last, so the positions of all the columns before them are unchanged
+    header.extend(["prompt_repr", "output_repr"])
     out_file = Path(report_file)
 
     if len(iter_data_list) > 0:
-        with open(out_file, 'w+', newline='') as f:
+        with open(out_file, "w+", newline="") as f:
             writer = csv.DictWriter(f, header)
             writer.writeheader()
             result = {}
