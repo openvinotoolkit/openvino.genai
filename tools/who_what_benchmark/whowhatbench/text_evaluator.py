@@ -42,7 +42,7 @@ def _get_prompt_texts(data):
 
         try:
             prompt_texts.append(Path(prompt).read_text(encoding="utf-8"))
-        except (OSError, UnicodeError):
+        except (OSError, ValueError):
             # The file is missing or can't be read, so this prompt can't be compared
             prompt_texts.append(None)
 
@@ -196,7 +196,7 @@ class TextEvaluator(BaseEvaluator):
             logger.warning(
                 "%d prompts differ between the reference and target data, "
                 "so the scores may not be meaningful. Check that both runs use the same prompts "
-                "and that the reference prompt files were not overwritten.",
+                "and that the saved prompt files were not overwritten.",
                 mismatch_count,
             )
 
