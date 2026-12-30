@@ -112,55 +112,71 @@ protected:
         bool needs_kv_cache_reset;
     };
 
+    // This one is not encoded, and the embedder throws an exception for it.
+    static constexpr int INVALID_MEDIA = 0;
+
     // Processes the history like one generate() call. Each number stands for one image, video or audio.
-    Result process(const std::vector<int>& media) {
+    Result process(const std::vector<int>& media, bool cancel = false) {
         std::vector<ov::Tensor> tensors;
+        std::vector<ov::genai::EmbeddingID> ids;
         for (int number : media) {
-            tensors.push_back(register_encoded(number));
+            ov::Tensor tensor(ov::element::f32, {4});
+            std::fill_n(tensor.data<float>(), tensor.get_size(), static_cast<float>(number));
+            tensors.push_back(tensor);
+            if (number != INVALID_MEDIA) {
+                ids.push_back(register_encoded(tensor));
+            }
         }
+        const std::vector<ov::Tensor> no_media;
         ov::genai::VLMChatContext context(m_history, m_registry, *m_embedder);
+        const auto data = context.process(GetParam() == ModalityType::IMAGE ? tensors : no_media,
+                                          GetParam() == ModalityType::VIDEO ? tensors : no_media,
+                                          {},
+                                          GetParam() == ModalityType::AUDIO ? tensors : no_media);
+        if (cancel) {
+            context.rollback();
+        }
+        // Between the calls only the history keeps the media.
+        for (const auto& id : ids) {
+            m_registry->release_ref(id);
+        }
         switch (GetParam()) {
-        case ModalityType::IMAGE: {
-            const auto data = context.process(tensors);
+        case ModalityType::IMAGE:
             return {get_numbers(data.encoded_images), get_numbers(data.new_encoded_images), data.needs_kv_cache_reset};
-        }
-        case ModalityType::VIDEO: {
-            const auto data = context.process({}, tensors);
+        case ModalityType::VIDEO:
             return {get_numbers(data.encoded_videos), get_numbers(data.new_encoded_videos), data.needs_kv_cache_reset};
-        }
-        default: {
-            const auto data = context.process({}, {}, {}, tensors);
+        default:
             return {get_numbers(data.encoded_audios), get_numbers(data.new_encoded_audios), data.needs_kv_cache_reset};
-        }
         }
     }
 
     ov::genai::ChatHistory m_history = ov::genai::ChatHistory({{{"role", "user"}, {"content", "What is it?"}}});
 
 private:
-    ov::Tensor register_encoded(int number) {
-        ov::Tensor tensor(ov::element::f32, {4});
-        std::fill_n(tensor.data<float>(), tensor.get_size(), static_cast<float>(number));
+    ov::genai::EmbeddingID register_encoded(const ov::Tensor& tensor) {
         switch (GetParam()) {
         case ModalityType::IMAGE: {
             EncodedImage encoded{};
             encoded.resized_source = tensor;
-            m_registry->set_encoded_image(m_registry->register_image(tensor), encoded);
-            break;
+            const auto id = m_registry->register_image(tensor);
+            m_registry->set_encoded_image(id, encoded);
+            return id;
         }
         case ModalityType::VIDEO: {
             EncodedVideo encoded{};
             encoded.video_features = tensor;
-            m_registry->set_encoded_video(m_registry->register_video(tensor), encoded);
-            break;
+            const auto id = m_registry->register_video(tensor);
+            m_registry->set_encoded_video(id, encoded);
+            return id;
         }
         default: {
             EncodedAudio encoded{};
             encoded.audio_features = tensor;
-            m_registry->set_encoded_audio(m_registry->register_audio(tensor), encoded);
+            const auto id = m_registry->register_audio(tensor);
+            m_registry->set_encoded_audio(id, encoded);
+            return id;
         }
         }
-        return tensor;
     }
 
     static const ov::Tensor& get_features(const EncodedImage& image) {
@@ -221,6 +237,36 @@ TEST_P(VLMChatContextMedia, AssistantMessageContinuesKVCacheWithoutOldMedia) {
     const auto result = process({});
     EXPECT_EQ(result.all_media, std::vector<int>{1});
     EXPECT_TRUE(result.new_media.empty());
+    EXPECT_FALSE(result.needs_kv_cache_reset);
+}
+
+TEST_P(VLMChatContextMedia, CancelledCallDoesNotReplaceMediaOfTheSameMessage) {
+    process({1});
+    m_history.push_back({{"role", "assistant"}, {"content", "A cat."}});
+    process({});
+    process({2, 3}, true);
+    const auto result = process({});
+    EXPECT_EQ(result.all_media, std::vector<int>{1});
+    EXPECT_TRUE(result.new_media.empty());
+    EXPECT_TRUE(result.needs_kv_cache_reset);
+}
+
+TEST_P(VLMChatContextMedia, FailedCallDoesNotReplaceMediaOfTheSameMessage) {
+    process({1});
+    EXPECT_THROW(process({2, INVALID_MEDIA}), ov::Exception);
+    const auto result = process({});
+    EXPECT_EQ(result.all_media, std::vector<int>{1});
+    EXPECT_TRUE(result.new_media.empty());
+}
+
+TEST_P(VLMChatContextMedia, NewMessageAfterCancelledCallKeepsOldMedia) {
+    process({1});
+    process({2, 3}, true);
+    m_history.push_back({{"role", "assistant"}, {"content", "A cat."}});
+    m_history.push_back({{"role", "user"}, {"content", "And now?"}});
+    const auto result = process({4});
+    EXPECT_EQ(result.all_media, (std::vector<int>{1, 4}));
+    EXPECT_EQ(result.new_media, std::vector<int>{4});
     EXPECT_FALSE(result.needs_kv_cache_reset);
 }
 

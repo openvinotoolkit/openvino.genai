@@ -1447,7 +1447,13 @@ def test_vlm_pipeline_chat_history_new_image_for_same_message(
     ids=lambda p: f"{p[0]}/{p[1]}",
     indirect=["ov_pipe_model"],
 )
-def test_vlm_pipeline_chat_history_without_new_user_message(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+@pytest.mark.parametrize("unfinished_call", [None, "cancelled", "failed"])
+def test_vlm_pipeline_chat_history_without_new_user_message(
+    ov_pipe_model: VlmModelInfo,
+    unfinished_call: str | None,
+    cat_tensor: openvino.Tensor,
+    car_tensor: openvino.Tensor,
+):
     """The images of the last user message are kept if generate() is called again without a new user message."""
     ov_pipe = ov_pipe_model.pipeline
     generation_config = _setup_generation_config(ov_pipe, do_sample=False)
@@ -1455,6 +1461,19 @@ def test_vlm_pipeline_chat_history_without_new_user_message(ov_pipe_model: VlmMo
 
     history = ChatHistory([user_message])
     expected = ov_pipe.generate(history, images=[cat_tensor], generation_config=generation_config)
+    # A call that does not finish must not replace the images.
+    if unfinished_call == "cancelled":
+        cancelled = ov_pipe.generate(
+            history,
+            images=[car_tensor],
+            generation_config=generation_config,
+            streamer=lambda _: StreamingStatus.CANCEL,
+        )
+        assert cancelled.perf_metrics.get_num_generated_tokens() < generation_config.max_new_tokens
+    elif unfinished_call == "failed":
+        invalid_image = openvino.Tensor(np.zeros((32, 32), dtype=np.uint8))
+        with pytest.raises(RuntimeError, match="Input image must have"):
+            ov_pipe.generate(history, images=[invalid_image], generation_config=generation_config)
     actual = ov_pipe.generate(history, generation_config=generation_config)
     assert actual.texts == expected.texts
 

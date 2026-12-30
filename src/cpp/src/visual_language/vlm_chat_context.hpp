@@ -76,6 +76,21 @@ private:
     size_t m_initial_base_video_index = 0;
     size_t m_initial_base_audio_index = 0;
 
+    // Already processed messages that process() replaces because of new media. rollback() puts them back.
+    // Their media are not left in EmbeddingsRegistry: it finds media by content only, so the same video
+    // with new VideoMetadata would get the old encoding.
+    struct ReplacedMessages {
+        std::vector<MessageMetadata> messages_metadata;
+        std::vector<std::pair<ov::Tensor, EncodedImage>> images;
+        std::vector<std::pair<ov::Tensor, EncodedVideo>> videos;
+        std::vector<std::pair<ov::Tensor, EncodedAudio>> audios;
+    };
+    ReplacedMessages m_replaced_messages;
+
+    void save_replaced_messages(size_t start_index, size_t end_index);
+
+    void restore_replaced_messages();
+
     void encode_visions_if_needed(
         const std::vector<size_t>& image_indices,
         const std::vector<size_t>& video_indices,

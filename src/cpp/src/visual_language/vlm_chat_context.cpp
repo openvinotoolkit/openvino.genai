@@ -2,9 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "visual_language/vlm_chat_context.hpp"
-
-#include <algorithm>
-
 #include "continuous_batching/timer.hpp"
 
 namespace ov::genai {
@@ -36,10 +33,12 @@ VLMChatContext::ProcessedChatData VLMChatContext::process(
     
     const size_t last_user_message_index = m_history_state->get_last_user_message_index();
     size_t matching_history_length = m_history_state->find_matching_history_length(m_history);
-    if (!new_images.empty() || !new_videos.empty() || !new_audios.empty()) {
-        // New media belong to the last user message. If a previous call has already processed that message,
-        // process it again, even if its text is the same.
-        matching_history_length = std::min(matching_history_length, last_user_message_index);
+    const bool has_new_media = !new_images.empty() || !new_videos.empty() || !new_audios.empty();
+    if (has_new_media && last_user_message_index < matching_history_length) {
+        // New media belong to the last user message. A previous call has already processed that message,
+        // so process it again, even if its text is the same.
+        save_replaced_messages(last_user_message_index, matching_history_length);
+        matching_history_length = last_user_message_index;
     }
     const bool history_modified = matching_history_length < m_initial_messages_metadata_count;
 
@@ -51,21 +50,27 @@ VLMChatContext::ProcessedChatData VLMChatContext::process(
         m_initial_base_audio_index = m_history_state->get_base_audio_index();
     }
     
-    std::vector<size_t> new_image_indices = m_history_state->register_images(new_images);
-    std::vector<size_t> new_video_indices = m_history_state->register_videos(new_videos);
-    std::vector<size_t> new_audio_indices = m_history_state->register_audios(new_audios);
-    
     ManualTimer vision_encoding_timer("Vision Encoding");
-    vision_encoding_timer.start();
-    encode_visions_if_needed(new_image_indices, new_video_indices, new_videos_metadata);
-    vision_encoding_timer.end();
-    
-    // Timed separately: folding audio into vision_encoding_duration would both mis-attribute it
-    // and count it twice, since encode_audios_if_needed() already reports its own durations.
-    result.audio_encoding_durations = encode_audios_if_needed(new_audio_indices);
+    try {
+        std::vector<size_t> new_image_indices = m_history_state->register_images(new_images);
+        std::vector<size_t> new_video_indices = m_history_state->register_videos(new_videos);
+        std::vector<size_t> new_audio_indices = m_history_state->register_audios(new_audios);
 
-    fill_messages_metadata(matching_history_length, new_image_indices, new_video_indices, new_audio_indices);
-    
+        vision_encoding_timer.start();
+        encode_visions_if_needed(new_image_indices, new_video_indices, new_videos_metadata);
+        vision_encoding_timer.end();
+
+        // Timed separately: folding audio into vision_encoding_duration would both mis-attribute it
+        // and count it twice, since encode_audios_if_needed() already reports its own durations.
+        result.audio_encoding_durations = encode_audios_if_needed(new_audio_indices);
+
+        fill_messages_metadata(matching_history_length, new_image_indices, new_video_indices, new_audio_indices);
+    } catch (...) {
+        // New media can be invalid, for example have a wrong shape. Then the history keeps the previous ones.
+        rollback();
+        throw;
+    }
+
     result.normalized_history = m_history_state->build_normalized_history(m_history);
     
     auto resolved_visions = m_history_state->resolve_visions_with_sequence();
@@ -110,9 +115,52 @@ VLMChatContext::ProcessedChatData VLMChatContext::process(
 
 void VLMChatContext::rollback() {
      m_history_state->truncate_to(m_initial_messages_metadata_count);
+     restore_replaced_messages();
+     m_initial_messages_metadata_count = m_history_state->get_messages_metadata().size();
      m_initial_base_image_index = m_history_state->get_base_image_index();
      m_initial_base_video_index = m_history_state->get_base_video_index();
      m_initial_base_audio_index = m_history_state->get_base_audio_index();
+}
+
+void VLMChatContext::save_replaced_messages(size_t start_index, size_t end_index) {
+    for (size_t i = start_index; i < end_index; ++i) {
+        const MessageMetadata& metadata = m_history_state->get_messages_metadata().at(i);
+        for (size_t idx : metadata.provided_image_indices) {
+            const EmbeddingID id = m_history_state->get_image_embedding_id(idx);
+            m_replaced_messages.images.emplace_back(m_embeddings_registry->get_original(id),
+                                                    m_embeddings_registry->get_encoded_image(id));
+        }
+        for (size_t idx : metadata.provided_video_indices) {
+            const EmbeddingID id = m_history_state->get_video_embedding_id(idx);
+            m_replaced_messages.videos.emplace_back(m_embeddings_registry->get_original(id),
+                                                    m_embeddings_registry->get_encoded_video(id));
+        }
+        for (size_t idx : metadata.provided_audio_indices) {
+            const EmbeddingID id = m_history_state->get_audio_embedding_id(idx);
+            m_replaced_messages.audios.emplace_back(m_embeddings_registry->get_original(id),
+                                                    m_embeddings_registry->get_encoded_audio(id));
+        }
+        m_replaced_messages.messages_metadata.push_back(metadata);
+    }
+}
+
+void VLMChatContext::restore_replaced_messages() {
+    for (auto& [original, encoded] : m_replaced_messages.images) {
+        const size_t idx = m_history_state->register_images({original}).front();
+        m_embeddings_registry->set_encoded_image(m_history_state->get_image_embedding_id(idx), std::move(encoded));
+    }
+    for (auto& [original, encoded] : m_replaced_messages.videos) {
+        const size_t idx = m_history_state->register_videos({original}).front();
+        m_embeddings_registry->set_encoded_video(m_history_state->get_video_embedding_id(idx), std::move(encoded));
+    }
+    for (auto& [original, encoded] : m_replaced_messages.audios) {
+        const size_t idx = m_history_state->register_audios({original}).front();
+        m_embeddings_registry->set_encoded_audio(m_history_state->get_audio_embedding_id(idx), std::move(encoded));
+    }
+    for (MessageMetadata& metadata : m_replaced_messages.messages_metadata) {
+        m_history_state->add_message_metadata(std::move(metadata));
+    }
+    m_replaced_messages = {};
 }
 
 void VLMChatContext::encode_visions_if_needed(
