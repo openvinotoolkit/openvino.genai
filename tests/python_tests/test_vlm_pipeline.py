@@ -4200,3 +4200,27 @@ def test_gemma3_pa_chat_does_not_duplicate_bos():
         result = pipeline.generate(ChatHistory([{"role": "user", "content": prompt}]), generation_config=config)
         input_counts.append(result.perf_metrics.get_num_input_tokens())
     assert input_counts == [len(expected_ids), len(expected_ids)]
+
+
+@pytest.mark.parametrize("backend", ["SDPA", "PA"])
+def test_vlm_chat_history_same_question_with_new_images(backend):
+    model_dir = _get_ov_model(MODELS[0])
+    pipeline = VLMPipeline(model_dir, "CPU", ATTENTION_BACKEND=backend)
+    config = GenerationConfig(max_new_tokens=10, do_sample=False)
+
+    red = ov.Tensor(np.full((64, 64, 3), (255, 0, 0), dtype=np.uint8))
+    blue = ov.Tensor(np.full((64, 64, 3), (0, 0, 255), dtype=np.uint8))
+
+    expected_blue = pipeline.generate(
+        ChatHistory([{"role": "user", "content": "What is in this image?"}]),
+        images=[blue],
+        generation_config=config,
+    )
+
+    history = ChatHistory()
+    history.append({"role": "user", "content": "What is in this image?"})
+    pipeline.generate(history, images=[red], generation_config=config)
+    history.pop()
+    history.append({"role": "user", "content": "What is in this image?"})
+    actual_blue = pipeline.generate(history, images=[blue], generation_config=config)
+    assert actual_blue.texts == expected_blue.texts
