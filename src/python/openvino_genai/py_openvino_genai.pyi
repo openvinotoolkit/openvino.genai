@@ -557,15 +557,7 @@ class ASRStreamingConfig:
                                            excluded from committed text.
         :type context_rollback_token_num: int
     """
-    def __init__(
-        self,
-        *,
-        chunk_size_sec: typing.SupportsFloat = 2.0,
-        window_max_chunk_num: typing.SupportsInt = 8,
-        window_rollback_chunk_num: typing.SupportsInt = 3,
-        warmup_pass_num: typing.SupportsInt = 1,
-        context_rollback_token_num: typing.SupportsInt = 5,
-    ) -> None:
+    def __init__(self, *, chunk_size_sec: typing.SupportsFloat = 2.0, window_max_chunk_num: typing.SupportsInt = 8, window_rollback_chunk_num: typing.SupportsInt = 3, warmup_pass_num: typing.SupportsInt = 1, context_rollback_token_num: typing.SupportsInt = 5) -> None:
         ...
     def __repr__(self) -> str:
         ...
