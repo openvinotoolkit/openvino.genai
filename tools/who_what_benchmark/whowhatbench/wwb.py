@@ -1419,6 +1419,7 @@ def create_evaluator(base_model, args):
                 language=args.language,
                 use_chat_template=use_chat_template,
                 long_prompt=(not args.short_prompt),
+                empty_adapters=args.empty_adapters,
                 num_assistant_tokens=(
                     int(args.num_assistant_tokens)
                     if args.num_assistant_tokens is not None else 0
