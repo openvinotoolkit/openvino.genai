@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from typing import NamedTuple
 
 import openvino as ov
 from huggingface_hub import snapshot_download
@@ -11,12 +12,19 @@ from openvino_genai._cli.exporters import get_native_exporter
 from utils.export import export_with_genai_cli, native_genai_cli_model_type
 from utils.network import retry_request
 
-# Tiny checkpoints of the model types genai-cli exports natively.
+
+class Checkpoint(NamedTuple):
+    repo_id: str
+    revision: str | None = None
+
+
+# Checkpoints of the native exporters; a revision is pinned where tests compare against its reference values.
 SUPPORTED_ARCHITECTURES = {
-    "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
+    "molmo2": Checkpoint("optimum-intel-internal-testing/tiny-random-molmo2"),
+    "fsmn_vad": Checkpoint("funasr/fsmn-vad", "df20e6b30c653645fa4ff125cacfcabd1020a669"),
 }
 
-# The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
+# Tasks with a GenAI pipeline: the pipeline class and its IRs.
 TASK_PIPELINES = {
     "image-text-to-text": VLMPipeline,
 }
@@ -27,14 +35,23 @@ TASK_SUBMODELS = {
         "openvino_vision_embeddings_model.xml",
     ),
 }
+VAD_TASK = "voice-activity-detection"
 
 EXPORTS = [
-    (model_type, task) for model_type in SUPPORTED_ARCHITECTURES for task in get_native_exporter(model_type, None).TASKS
+    (model_type, task)
+    for model_type in SUPPORTED_ARCHITECTURES
+    for task in get_native_exporter(model_type, None).TASKS
+    if task in TASK_PIPELINES
+]
+PIPELINE_ARCHITECTURES = sorted({model_type for model_type, _ in EXPORTS})
+SUPPORTED_VAD_ARCHITECTURES = [
+    model_type for model_type in SUPPORTED_ARCHITECTURES if VAD_TASK in get_native_exporter(model_type, None).TASKS
 ]
 
 
 def download(model_type: str) -> Path:
-    return Path(retry_request(lambda: snapshot_download(SUPPORTED_ARCHITECTURES[model_type])))
+    checkpoint = SUPPORTED_ARCHITECTURES[model_type]
+    return Path(retry_request(lambda: snapshot_download(checkpoint.repo_id, revision=checkpoint.revision)))
 
 
 def export(model_dir: Path, output: Path, model_type: str, options: list[str] = ()) -> str:

@@ -12,7 +12,7 @@ import platform
 
 import pytest
 
-from genai_cli.utils import EXPORTS, SUPPORTED_ARCHITECTURES, TASK_PIPELINES, download, export
+from genai_cli.utils import EXPORTS, PIPELINE_ARCHITECTURES, TASK_PIPELINES, download, export
 
 # Expected transformations per model type, separated by stage:
 #   "convert" - transformations applied while genai-cli exports the model
@@ -75,8 +75,8 @@ def profiled_export(request, tmp_path_factory) -> tuple[str, str, Path, str]:
     return model_type, task, output, log
 
 
-def test_every_native_exporter_has_expected_transformations():
-    assert set(EXPECTED_TRANSFORMATIONS) == set(SUPPORTED_ARCHITECTURES)
+def test_every_pipeline_architecture_has_expected_transformations():
+    assert set(EXPECTED_TRANSFORMATIONS) == set(PIPELINE_ARCHITECTURES)
 
 
 def test_convert_transformations(profiled_export):
