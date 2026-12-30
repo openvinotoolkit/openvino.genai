@@ -1,9 +1,7 @@
-export type VLMModel = {
-  name: string;
+import type { ModelNameCellProps } from '../base-models-table';
+
+export type VLMModel = ModelNameCellProps & {
   links: string[];
-  notesLink?: string;
-  // The model is converted by genai-cli only, optimum-cli does not support it yet.
-  genaiCliOnly?: boolean;
 };
 
 type VLMModelType = {

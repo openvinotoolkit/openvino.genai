@@ -33,8 +33,10 @@
 #    include "gguf_utils/gguf_frontend_extensions.hpp"
 #endif
 
-
+#include "logger.hpp"
+#include "openvino/core/op_extension.hpp"
 #include "sampling/sampler.hpp"
+#include "selective_ssm_op.hpp"
 
 namespace ov {
 
@@ -445,8 +447,22 @@ void apply_gather_before_matmul_transformation(std::shared_ptr<ov::Model> model)
     }
 }
 
+namespace {
+ov::Core create_core() {
+    ov::Core core;
+    // Models exported by genai-cli with the selective scan as one SelectiveSSM operation (Mamba-3).
+    try {
+        core.add_extension(std::make_shared<ov::OpExtension<ov::op::internal::SelectiveSSM>>());
+    } catch (const ov::Exception& error) {
+        // E.g. a future OpenVINO version registering the operation itself.
+        GENAI_WARN("Cannot register the SelectiveSSM operation: %s", error.what());
+    }
+    return core;
+}
+}  // namespace
+
 ov::Core& singleton_core() {
-    static ov::Core core;
+    static ov::Core core = create_core();
     return core;
 }
 

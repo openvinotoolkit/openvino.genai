@@ -52,12 +52,15 @@ def torch_export(model, args: tuple = (), kwargs: dict[str, Any] | None = None, 
     return ep
 
 
-def convert_exported_program(ep, input_names: Sequence[str], output_names: Sequence[str]) -> ov.Model:
-    """Converts a torch.export ExportedProgram to ov.Model and names its inputs and outputs."""
+def convert_exported_program(
+    ep, input_names: Sequence[str], output_names: Sequence[str], extensions: Sequence | None = None
+) -> ov.Model:
+    """Converts a torch.export ExportedProgram to ov.Model and names its inputs and outputs. ``extensions`` are
+    ConversionExtensions of ov.convert_model for custom operations of the program."""
     # The training IR keeps autocast / grad-mode regions as higher-order ops. Lowering with an empty decomposition
     # table inlines them while keeping operations such as scaled_dot_product_attention intact for OpenVINO fusions.
     ep = ep.run_decompositions(decomp_table={})
-    ov_model = ov.convert_model(ep)
+    ov_model = ov.convert_model(ep, extension=list(extensions)) if extensions else ov.convert_model(ep)
     if len(ov_model.inputs) != len(input_names) or len(ov_model.outputs) != len(output_names):
         raise RuntimeError(
             f"Converted model has {len(ov_model.inputs)} inputs and {len(ov_model.outputs)} outputs, "

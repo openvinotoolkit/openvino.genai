@@ -97,12 +97,18 @@ and works in two modes:
 | Model type | Architecture | Converted by | transformers version |
 |------------|--------------|--------------|----------------------|
 | `molmo2` | `Molmo2ForConditionalGeneration` | `genai-cli` only (native) | 4.57.6 |
+| `mamba3` (also `mamba_ssm` checkpoints, recognized by `ssm_cfg.layer`) | `Mamba3ForCausalLM` (Mamba-3 SISO) | `genai-cli` only (native) | [transformers#50926](https://github.com/huggingface/transformers/pull/50926) (5.24.0.dev0) |
 | Any other | | `optimum-intel` (fallback) | Supported by `optimum-intel` for the model |
+
+`genai-cli` adds one option to the ones of `optimum-cli`, accepted for natively converted models only:
+`--tokenizer <model id or path>` converts the given tokenizer instead of the model's one. Mamba-3 checkpoints have no
+tokenizer files, and default to the `meta-llama/Llama-3.1-8B` tokenizer named by their model card (see the
+[Mamba-3 notes](../../supported-models/index.mdx#mamba3-notes)).
 
 :::info How genai-cli provides dependencies
 
-- **transformers version overlays.** Every model is exported with the `transformers` version it is known to work with.
-  If the installed version differs, `genai-cli` runs the export again in an ephemeral environment created by
+- **transformers version overlays.** Every model is exported with the `transformers` version it is known to work with
+  (for a model that is not in a `transformers` release yet, the pull request adding it). If the installed version differs, `genai-cli` runs the export again in an ephemeral environment created by
   [`uv`](https://docs.astral.sh/uv/) on top of the active one (`uv run --with transformers==<version>`).
   The active virtual environment is never modified; the overlays are cached by `uv`.
 - **Fallback exports.** For models without a native exporter, `genai-cli` runs `optimum-cli export openvino` with
@@ -114,6 +120,7 @@ and works in two modes:
 - **Native exporters** support FP32, FP16 and data-free weight compression (`int8`, `int4`, `mxfp4`, `nf4`, `cb4`,
   with `--ratio`, `--group-size`, `--sym`, `--awq` and the other data-free options). Data-aware compression
   (`--dataset`), full quantization (`--quant-mode`), `--disable-stateful` and `--model-kwargs` are rejected for them.
+  Without `--weight-format`, models with more than 1B weights are compressed to `int8` (as `optimum-cli` does).
 
 :::
 

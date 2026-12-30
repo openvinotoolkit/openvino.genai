@@ -89,6 +89,13 @@ overloaded(Ts...) -> overloaded<Ts...>;
 
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config) {
+    // SDPAToPagedAttention needs attention layers; it would fail with a bare "has_attention" check otherwise. Stateless
+    // models have no states at all and are converted from their past_key_values inputs, so they are not rejected here.
+    const utils::CacheTypes cache_types = utils::get_cache_types(*model);
+    OPENVINO_ASSERT(cache_types.has_kvcache() || !cache_types.has_linear(),
+                    "Continuous batching (PagedAttention backend) requires a model with attention layers, but the model "
+                    "only has recurrent states (e.g. Mamba-3). Use the stateful backend: ATTENTION_BACKEND=SDPA.");
+
     const bool need_per_layer_kv_cache_control = scheduler_config.use_cache_eviction;
     const bool allow_cache_rotation = scheduler_config.cache_eviction_config.apply_rotation;
     const bool allow_xattention = scheduler_config.use_sparse_attention &&
