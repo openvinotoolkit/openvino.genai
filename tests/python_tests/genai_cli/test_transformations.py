@@ -38,6 +38,25 @@ EXPECTED_TRANSFORMATIONS = {
             "Tokenization",
         ],
     },
+    "qwen2_vl": {
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+            "CommonFusions",
+        ],
+        "compile": [
+            "RMSFusion",
+            "RoPEFusion",
+            "RoPEFusionGPTNEOX",
+            "SDPASubgraphFusion",
+            "CausalMaskPreprocessFusion",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+            "ConvertToSwishCPU",
+            "Snippets",
+            "Tokenization",
+        ],
+    },
 }
 
 # Transformations that adapt the stateful language model to the attention backend of GenAI pipelines.
