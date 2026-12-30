@@ -10,7 +10,7 @@ from conftest import SAMPLES_PY_DIR, SAMPLES_CPP_DIR
 from test_utils import run_sample
 
 
-def _run_spec_case(convert_model, convert_draft_model, sample_args, env):
+def _run_spec_case(convert_model, convert_draft_model, sample_args, env, compare_with_greedy=True):
     # Test CPP sample
     cpp_sample = SAMPLES_CPP_DIR / "speculative_decoding_lm"
     cpp_command = [cpp_sample, convert_model, convert_draft_model, sample_args]
@@ -21,13 +21,16 @@ def _run_spec_case(convert_model, convert_draft_model, sample_args, env):
     py_command = [sys.executable, py_script, convert_model, convert_draft_model, sample_args]
     py_result = run_sample(py_command, env=env)
 
-    # Greedy decoding
+    # Compare results, the samples print perf metrics after the generated text
+    cpp_text = cpp_result.stdout.split("MAIN MODEL")[0].strip()
+    py_text = py_result.stdout.split("MAIN MODEL")[0].strip()
+    assert cpp_text == py_text, "Python and CPP results should match"
+
+    if not compare_with_greedy:
+        return
     cpp_sample_ref = SAMPLES_CPP_DIR / "greedy_causal_lm"
     cpp_command_ref = [cpp_sample_ref, convert_model, sample_args]
     cpp_result_ref = run_sample(cpp_command_ref, env=env)
-
-    # Compare results
-    assert cpp_result_ref.stdout.strip() in py_result.stdout.strip(), "Python and CPP results should match"
     assert cpp_result_ref.stdout.strip() in cpp_result.stdout.strip(), (
         "Greedy and speculative decoding results should match"
     )
@@ -66,27 +69,21 @@ class TestSpeculativeDecodingLM:
         env["OPENVINO_LOG_LEVEL"] = "0"
         _run_spec_case(convert_model, convert_draft_model, sample_args, env)
 
-test_prompt = (
-    # Windows-specific prompt choice is intentional (PR#4226).
-    # Research summary: greedy_causal_lm and speculative_decoding_lm can diverge for any prompt,
-    # because small platform/kernel-level logit differences near top-1/top-2 boundaries may flip token
-    # selection, which makes strict output-substring checks flaky even when behavior is acceptable.
-    "1+1="
-    if sys.platform == "win32"
-    else """Code:
-def add(a, b):
-    return a + b
-
-Question: Can you please add 2 and 3
-A:"""
-)
-
 class TestEagle3SpeculativeDecodingLM:
     @pytest.mark.eagle3_decoding
     @pytest.mark.parametrize(
         "convert_model, convert_draft_model, sample_args",
         [
-            pytest.param("Qwen3-1.7B", "qwen3_1.7b_eagle3", test_prompt),
+            pytest.param(
+                "Qwen3-1.7B",
+                "qwen3_1.7b_eagle3",
+                """Code:
+def add(a, b):
+    return a + b
+
+Question: Can you please add 2 and 3
+A:""",
+            ),
         ],
         indirect=["convert_model", "convert_draft_model"],
     )
@@ -97,4 +94,8 @@ class TestEagle3SpeculativeDecodingLM:
             )  # Update mac.yml to run the test separately similar to linux.yml after resolution
         env = os.environ.copy()
         env["OPENVINO_LOG_LEVEL"] = "0"
-        _run_spec_case(convert_model, convert_draft_model, sample_args, env)
+        # greedy_causal_lm and speculative_decoding_lm can diverge for any prompt: small platform/kernel-level
+        # logit differences near top-1/top-2 boundaries may flip a token. On Windows it happens since openvino#40787.
+        _run_spec_case(
+            convert_model, convert_draft_model, sample_args, env, compare_with_greedy=sys.platform != "win32"
+        )
