@@ -143,6 +143,17 @@ export const IMAGE_GENERATION_MODELS: ImageGenerationModelType[] = [
     notesLink: '#qwen-image-2_1-notes',
   },
   {
+    architecture: 'BAGEL',
+    textToImage: true,
+    imageToImage: true,
+    inpainting: false,
+    loraSupport: false,
+    links: [
+      'https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT',
+    ],
+    notesLink: '#bagel-image-notes',
+  },
+  {
     architecture: 'Z-Image',
     textToImage: true,
     imageToImage: true,

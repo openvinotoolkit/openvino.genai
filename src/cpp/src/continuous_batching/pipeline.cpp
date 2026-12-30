@@ -105,6 +105,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
 
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
+        reject_paged_attention_for_bagel(models_path);
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model));
     }
@@ -173,6 +174,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
 
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
+        reject_paged_attention_for_bagel(models_path);
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model));
     }
@@ -244,6 +246,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     auto generation_config = utils::from_config_json_if_exists(models_path);
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
+        reject_paged_attention_for_bagel(models_path);
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model_without_gguf));
     }
@@ -306,6 +309,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
 
     std::shared_ptr<InputsEmbedder> embedder;
     if (!model_config_dir_path.empty() && std::filesystem::exists(model_config_dir_path / "openvino_text_embeddings_model.xml")) {
+        reject_paged_attention_for_bagel(model_config_dir_path);
         embedder = std::make_shared<InputsEmbedder>(model_config_dir_path, tokenizer, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
     }
@@ -365,6 +369,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
+            reject_paged_attention_for_bagel(directory);
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
                                                         forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
         }
@@ -432,6 +437,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder = nullptr;
     if (embedder_config_dir_path.has_value()) {
         auto path = *embedder_config_dir_path;
+        reject_paged_attention_for_bagel(path);
         embedder =
             std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
                                             forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
@@ -440,6 +446,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
+            reject_paged_attention_for_bagel(directory);
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
                                                         forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
         }
@@ -502,6 +509,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder = nullptr;
     if (embedder_config_dir_path.has_value()) {
         auto path = *embedder_config_dir_path;
+        reject_paged_attention_for_bagel(path);
         embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
                                                     forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
     }
@@ -509,6 +517,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
+            reject_paged_attention_for_bagel(directory);
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
                                                         forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
         }

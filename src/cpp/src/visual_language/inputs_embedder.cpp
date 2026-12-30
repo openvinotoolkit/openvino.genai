@@ -27,6 +27,7 @@
 #include "visual_language/gemma3/classes.hpp"
 #include "visual_language/gemma3n/classes.hpp"
 #include "visual_language/molmo2/classes.hpp"
+#include "visual_language/bagel/classes.hpp"
 #include "visual_language/gemma4/classes.hpp"
 #include "visual_language/deepseek_ocr2/classes.hpp"
 #include "visual_language/videochat_flash/classes.hpp"
@@ -51,6 +52,13 @@ void throw_if_video_not_implemented(const std::vector<VideoType>& videos) {
 }  // anonymous namespace
 
 namespace ov::genai {
+
+void reject_paged_attention_for_bagel(const std::filesystem::path& models_dir) {
+    const auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(models_dir, "config.json");
+    OPENVINO_ASSERT(vlm_config.model_type != VLMModelType::BAGEL,
+                    "BAGEL does not support the PagedAttention backend: with several images the second and later "
+                    "images would get causal attention. Use ATTENTION_BACKEND=\"SDPA\".");
+}
 
 std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedder::IInputsEmbedder::get_position_ids(const size_t inputs_embeds_size, const size_t history_size) {
     ov::Tensor position_ids = ov::Tensor{ov::element::i64, { 1, inputs_embeds_size }};
@@ -403,6 +411,8 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
         m_impl = std::make_shared<InputsEmbedderMistral3>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::MOLMO2) {
         m_impl = std::make_shared<InputsEmbedderMolmo2>(vlm_config, source, tokenizer, device, device_config);
+    } else if (vlm_config.model_type == VLMModelType::BAGEL) {
+        m_impl = std::make_shared<InputsEmbedderBagel>(vlm_config, source, tokenizer, device, device_config);
     } else {
         OPENVINO_THROW("Unsupported model type in VLM InputsEmbedder class. Please, create feature request on new model support");
     }

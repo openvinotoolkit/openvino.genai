@@ -85,7 +85,7 @@ public:
         m_generation_config.validate();
     }
 
-    void set_scheduler(std::shared_ptr<Scheduler> scheduler) {
+    virtual void set_scheduler(std::shared_ptr<Scheduler> scheduler) {
         auto casted = std::dynamic_pointer_cast<IScheduler>(scheduler);
         OPENVINO_ASSERT(casted != nullptr, "Passed incorrect scheduler type");
         m_scheduler = casted;
@@ -116,7 +116,7 @@ public:
     virtual ov::Tensor generate(const std::string& positive_prompt, const std::vector<ov::Tensor>& initial_images, const ov::AnyMap& properties) {
         OPENVINO_ASSERT(initial_images.size() == 1,
                         "This pipeline is conditioned on a single 'initial_image', got ", initial_images.size(),
-                        ". Multiple condition images are supported by Qwen-Image 2.1 only");
+                        ". Multiple condition images are supported by Qwen-Image 2.1 and BAGEL only");
         return generate(positive_prompt, initial_images.front(), {}, properties);
     }
 

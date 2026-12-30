@@ -16,6 +16,11 @@ SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
 }
 
+# Native exporters whose export is tested by a dedicated suite: their checkpoints are not text-generation VLMs, so the
+# shared tests below do not apply. BAGEL: tests/python_tests/test_bagel_pipeline.py, samples/test_bagel.py and the
+# BAGEL export tests in test_genai_cli.py.
+DEDICATED_SUITE_ARCHITECTURES = {"bagel"}
+
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
 TASK_PIPELINES = {
     "image-text-to-text": VLMPipeline,

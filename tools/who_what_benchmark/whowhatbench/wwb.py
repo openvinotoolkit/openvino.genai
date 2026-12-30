@@ -23,6 +23,7 @@ from whowhatbench.utils import fix_phi3_v_eos_token_id, patch_transformers_gguf_
 from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
 from whowhatbench.utils import (
     get_json_config,
+    is_bagel_model_dir,
     load_audio_dataset,
     load_reranking_csv,
     load_video_prompts,
@@ -617,6 +618,8 @@ def check_args(args):
         and args.model_type == "text-to-image"
         and args.device.upper().startswith("NPU")
         and (args.image_size is None or args.image_size <= 0)
+        # BAGEL takes the image size per generate() call
+        and not any(is_bagel_model_dir(model) for model in (args.base_model, args.target_model) if model)
     ):
         raise ValueError(
             "A positive --image-size must be provided for text-to-image GenAI evaluation on NPU "
@@ -1044,6 +1047,11 @@ def genai_gen_chat_text(
     return answers
 
 
+def genai_noise_kwargs(generator):
+    # BAGEL takes the seed of its noise instead of a generator object, see utils.genai_generator()
+    return {"rng_seed": generator} if isinstance(generator, int) else {"generator": generator}
+
+
 def genai_gen_image(model, prompt, num_inference_steps, generator=None, empty_adapters=False):
     kwargs = {}
     adapter_config = getattr(model, "adapter_config", None)
@@ -1053,20 +1061,20 @@ def genai_gen_image(model, prompt, num_inference_steps, generator=None, empty_ad
         import openvino_genai
         kwargs["adapters"] = openvino_genai.AdapterConfig()
 
+    kwargs.update(genai_noise_kwargs(generator))
+
     if model.resolution is not None and model.resolution[0] is not None:
         image_tensor = model.generate(
             prompt,
             width=model.resolution[0],
             height=model.resolution[1],
             num_inference_steps=num_inference_steps,
-            generator=generator,
             **kwargs,
         )
     else:
         image_tensor = model.generate(
             prompt,
             num_inference_steps=num_inference_steps,
-            generator=generator,
             **kwargs,
         )
     return Image.fromarray(image_tensor.data[0])
@@ -1079,11 +1087,11 @@ def genai_gen_image2image(model, prompt, image, num_inference_steps, generator=N
     kwargs = {
         "image": image_data if multiple_images else image_data[0],
         "num_inference_steps": num_inference_steps,
-        "generator": generator,
+        **genai_noise_kwargs(generator),
         **generation_kwargs,
     }
-    if not multiple_images:
-        # Qwen Image 2.1 conditions on image tokens and only accepts strength=1.0.
+    if not multiple_images and not is_bagel_model_dir(model.model_dir):
+        # BAGEL edits from pure noise. Qwen Image 2.1 conditions on image tokens and only accepts strength=1.0.
         kwargs["strength"] = 1.0 if getattr(model, "class_name", None) == "QwenImage21Pipeline" else 0.8
     image_tensor = model.generate(prompt, **kwargs)
     return Image.fromarray(image_tensor.data[0])

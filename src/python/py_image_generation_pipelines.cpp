@@ -30,7 +30,7 @@ using ov::genai::RawImageGenerationPerfMetrics;
 
 namespace {
 
-auto generate_kwargs_docstring = R"(
+auto generate_kwargs_head_docstring = R"(
     :param kwargs: arbitrary keyword arguments with keys corresponding to generate params.
 
     Expected parameters list:
@@ -50,12 +50,33 @@ auto generate_kwargs_docstring = R"(
     adapters: LoRA adapters,
     strength: strength for image to image generation. 1.0f means initial image is fully noised,
     max_sequence_length: int - length of t5_encoder_model input
+)";
 
+auto bagel_kwargs_docstring = R"(
+    BAGEL only: cfg_img_scale: float, cfg_interval: [float, float], timestep_shift: float, cfg_renorm_min: float,
+    cfg_renorm_type: str ('global', 'channel' or 'text_channel'), vae_min_size: int and vae_max_size: int - the smallest
+    short edge and largest long edge of the resized input images, which replace the values of preprocessor_config.json;
+    with several images, num_frames: int - number of next frames to predict, frame_labels: list[str] - text before each
+    input frame
+)";
+
+auto generate_return_docstring = R"(
     :return: ov.Tensor with resulting images
     :rtype: ov.Tensor
 )";
 
+auto generate_kwargs_docstring = std::string(generate_kwargs_head_docstring) + generate_return_docstring;
+auto bagel_generate_kwargs_docstring =
+    std::string(generate_kwargs_head_docstring) + bagel_kwargs_docstring + generate_return_docstring;
+
 auto text2image_generate_docstring = std::string(R"(
+    Generates images for text-to-image models.
+
+    :param prompt: input prompt
+    :type prompt: str
+)") + bagel_generate_kwargs_docstring;
+
+auto inpainting_generate_docstring = std::string(R"(
     Generates images for text-to-image models.
 
     :param prompt: input prompt
@@ -70,7 +91,7 @@ auto image2image_generate_docstring = std::string(R"(
 
     :param image: initial image
     :type image: ov.Tensor
-)") + generate_kwargs_docstring;
+)") + bagel_generate_kwargs_docstring;
 
 auto image2image_generate_several_images_docstring = std::string(R"(
     Generates images for image-to-image models conditioned on a set of reference images.
@@ -79,9 +100,9 @@ auto image2image_generate_several_images_docstring = std::string(R"(
     :param prompt: input prompt
     :type prompt: str
 
-    :param image: initial images. Only Qwen-Image 2.1 accepts more than one image
+    :param image: initial images. Only Qwen-Image 2.1 and BAGEL accept more than one image
     :type image: collections.abc.Sequence[ov.Tensor]
-)") + generate_kwargs_docstring;
+)") + bagel_generate_kwargs_docstring;
 
 auto raw_image_generation_perf_metrics_docstring = R"(
     Structure with raw performance metrics for each generation before any statistics are calculated.
@@ -504,6 +525,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(device, map);
@@ -524,6 +547,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(text_encode_device, denoise_device, vae_device, map);
@@ -615,6 +640,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(device, map);
@@ -635,6 +662,8 @@ void init_image_generation_pipelines(py::module_& m) {
                 const py::kwargs& kwargs
             ) {
                 auto map = pyutils::kwargs_to_any_map(kwargs);
+                // a BAGEL pipeline loads its tokenizer when compiled
+                ScopedVar env_manager(pyutils::ov_tokenizers_module_path());
                 {
                     py::gil_scoped_release rel;
                     pipe.compile(text_encode_device, denoise_device, vae_device, map);
@@ -684,7 +713,7 @@ void init_image_generation_pipelines(py::module_& m) {
                 return py::cast(res);
             },
             py::arg("prompt"), "Input string",
-            py::arg("image"), "Initial images. Only Qwen-Image 2.1 accepts more than one image",
+            py::arg("image"), "Initial images. Only Qwen-Image 2.1 and BAGEL accept more than one image",
             (image2image_generate_several_images_docstring + std::string(" \n ")).c_str())
         .def("decode", &ov::genai::Image2ImagePipeline::decode, py::arg("latent"))
         .def("get_performance_metrics", &ov::genai::Image2ImagePipeline::get_performance_metrics)
@@ -793,7 +822,7 @@ void init_image_generation_pipelines(py::module_& m) {
             py::arg("prompt"), "Input string",
             py::arg("image"), "Initial image",
             py::arg("mask_image"), "Mask image",
-            (text2image_generate_docstring + std::string(" \n ")).c_str())
+            (inpainting_generate_docstring + std::string(" \n ")).c_str())
         .def("decode", &ov::genai::InpaintingPipeline::decode, py::arg("latent"))
         .def("get_performance_metrics", &ov::genai::InpaintingPipeline::get_performance_metrics)
         .def("export_model", &ov::genai::InpaintingPipeline::export_model, py::arg("export_path"));

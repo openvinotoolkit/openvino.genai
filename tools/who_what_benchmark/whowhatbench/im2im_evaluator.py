@@ -10,9 +10,8 @@ from PIL import Image
 from tqdm import tqdm
 from transformers import set_seed
 import torch
-import openvino_genai
 
-from .utils import parquet_generate_tables, patched_parquet
+from .utils import genai_generator, is_bagel_model_dir, parquet_generate_tables, patched_parquet
 from .registry import register_evaluator
 from .text2image_evaluator import Text2ImageEvaluator
 
@@ -123,6 +122,7 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
             data = data.iloc[: self.num_samples]
         output_images = []
         rng = torch.Generator(device="cpu")
+        is_bagel = self.is_genai and is_bagel_model_dir(getattr(model, "model_dir", None) or ".")
 
         if not os.path.exists(image_dir):
             os.makedirs(image_dir)
@@ -135,20 +135,34 @@ class Image2ImageEvaluator(Text2ImageEvaluator):
                 for key in ("negative_prompt", "guidance_scale", "width", "height")
                 if key in row and pd.notna(row[key])
             }
-            if self.resolution is not None:
-                generation_kwargs["height"], generation_kwargs["width"] = self.resolution
-            for key in ("width", "height"):
-                size = generation_kwargs.get(key, self.DEFAULT_IMAGE_SIZE)
-                if size is not None:
-                    if isinstance(size, float) and not size.is_integer():
-                        raise ValueError(f"'{key}' must be an integer, got {size}")
-                    generation_kwargs[key] = int(size)
+            if is_bagel:
+                # BAGEL keeps the size of the input images. Sizes asked for by the caller are an error, the
+                # sizes and negative prompts of the built-in dataset are settings for other models.
+                requested = ["--image-size"] if self.resolution is not None else []
+                if self.test_data:
+                    requested += [key for key in ("width", "height", "negative_prompt") if key in generation_kwargs]
+                if requested:
+                    raise ValueError(
+                        "BAGEL edits take the size of the input images and no negative prompt, these can't be "
+                        f"used: {', '.join(requested)}"
+                    )
+                for key in ("width", "height", "negative_prompt"):
+                    generation_kwargs.pop(key, None)
+            else:
+                if self.resolution is not None:
+                    generation_kwargs["height"], generation_kwargs["width"] = self.resolution
+                for key in ("width", "height"):
+                    size = generation_kwargs.get(key, self.DEFAULT_IMAGE_SIZE)
+                    if size is not None:
+                        if isinstance(size, float) and not size.is_integer():
+                            raise ValueError(f"'{key}' must be an integer, got {size}")
+                        generation_kwargs[key] = int(size)
             output = generation_fn(
                 model,
                 row["prompts"],
                 image=self._resolve_conditioning_images(row["images"]),
                 num_inference_steps=self.num_inference_steps,
-                generator=openvino_genai.TorchGenerator(self.seed) if self.is_genai else rng,
+                generator=genai_generator(model, self.seed) if self.is_genai else rng,
                 **generation_kwargs,
             )
             image_path = os.path.join(image_dir, f"{i}.png")

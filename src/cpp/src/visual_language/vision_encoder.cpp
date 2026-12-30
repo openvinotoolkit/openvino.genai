@@ -33,6 +33,7 @@
 #include "visual_language/mistral3/classes.hpp"
 #include "visual_language/lfm3_vl/classes.hpp"
 #include "visual_language/molmo2/classes.hpp"
+#include "visual_language/bagel/classes.hpp"
 
 namespace ov::genai {
 
@@ -158,6 +159,8 @@ VisionEncoder::Ptr VisionEncoder::create(
         return std::make_shared<VisionEncoderMistral3>(source, device, properties);
     } else if (model_type == VLMModelType::MOLMO2) {
         return std::make_shared<VisionEncoderMolmo2>(source, device, properties);
+    } else if (model_type == VLMModelType::BAGEL) {
+        return std::make_shared<VisionEncoderBagel>(source, device, properties);
     } else {
         OPENVINO_THROW("Unsupported model type in VLM VisionEncoder class. Please, create feature request on new model support");
     }
