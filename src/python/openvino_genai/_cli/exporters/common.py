@@ -29,9 +29,10 @@ OV_DETOKENIZER_NAME = "openvino_detokenizer.xml"
 # Submodels with at least this number of weights are compressed to int8 when no weight format is given.
 _MAX_UNCOMPRESSED_SIZE = 1e9
 
-# Files of a Hugging Face checkpoint that are not needed next to the OpenVINO IRs.
+# Files of a Hugging Face checkpoint that are not needed next to the OpenVINO IRs. The index files of sharded weights
+# are named after the weights: model.safetensors.index.json, diffusion_pytorch_model.safetensors.index.json, ...
 _WEIGHT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".msgpack", ".h5", ".gguf")
-_WEIGHT_INDEX_FILES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+_WEIGHT_INDEX_FILE_SUFFIXES = (".safetensors.index.json", ".bin.index.json")
 
 
 def torch_export(model, args: tuple = (), kwargs: dict[str, Any] | None = None, dynamic_shapes=None):
@@ -325,7 +326,7 @@ def copy_model_files(src_dir: Path, output: Path) -> None:
             not src.is_file()
             or src.suffix in _WEIGHT_FILE_SUFFIXES
             or src.suffix == ".xml"
-            or src.name in _WEIGHT_INDEX_FILES
+            or src.name.endswith(_WEIGHT_INDEX_FILE_SUFFIXES)
         ):
             continue
         dst = output / src.name
@@ -336,14 +337,21 @@ def copy_model_files(src_dir: Path, output: Path) -> None:
         shutil.copyfile(src, dst)
 
 
-def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None = None) -> None:
-    """Converts the Hugging Face tokenizer to openvino_tokenizer.xml / openvino_detokenizer.xml."""
+def convert_tokenizer(
+    model_dir: Path, output: Path, chat_template: str | None = None, left_padding: bool = True
+) -> None:
+    """Converts the Hugging Face tokenizer to openvino_tokenizer.xml / openvino_detokenizer.xml.
+
+    Text generation pads and truncates on the left, as optimum.exporters.openvino.convert.export_tokenizer does for
+    generative tasks; other models (e.g. the text encoders of diffusers pipelines) keep the tokenizer's sides.
+    """
     from openvino_tokenizers import convert_tokenizer as ov_convert_tokenizer
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    tokenizer.padding_side = "left"
-    tokenizer.truncation_side = "left"
+    if left_padding:
+        tokenizer.padding_side = "left"
+        tokenizer.truncation_side = "left"
     ov_tokenizer, ov_detokenizer = ov_convert_tokenizer(tokenizer, with_detokenizer=True)
     if chat_template is not None:
         # The processor's chat template (that also lays out images) takes precedence, as in

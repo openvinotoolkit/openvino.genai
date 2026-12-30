@@ -186,6 +186,11 @@ MODELS: Dict[str, Dict[str, Any]] = {
         "name": "optimum-intel-internal-testing/tiny-random-ltx2.3",
         "convert_args": ["--trust-remote-code"],
     },
+    "tiny-random-wan2.2-ti2v": {
+        # Exported by genai-cli (optimum_cli_convert dispatches natively converted models to it).
+        "name": "optimum-intel-internal-testing/tiny-random-wan2.2-ti2v",
+        "convert_args": ["--trust-remote-code"],
+    },
     "tiny-random-flux": {
         "name": "optimum-intel-internal-testing/tiny-random-flux",
         "convert_args": ["--trust-remote-code", "--weight-format", "fp16"],

@@ -9,16 +9,28 @@ from openvino_genai._cli.exporters.common import validate_weight_compression_arg
 class NativeExporter:
     """Converts one model type from a Hugging Face checkpoint to the OpenVINO IRs used by OpenVINO GenAI."""
 
+    # The `model_type` of config.json, or the `_class_name` of model_index.json for a diffusers pipeline.
     MODEL_TYPE: str
+    # The library that loads the checkpoint, as `--library`: "transformers" or "diffusers".
+    LIBRARY: str = "transformers"
     # Tasks the exporter produces; the first one is used for `--task auto`.
     TASKS: tuple[str, ...]
-    # The transformers version the model is exported with, provided by a uv overlay when not installed.
-    TRANSFORMERS_VERSION: str
+    # The transformers version the model is exported with, provided by a uv overlay when not installed. None for
+    # models that do not use transformers.
+    TRANSFORMERS_VERSION: str | None
+    # Other pinned requirements of the export (e.g. "diffusers==X"), provided by the uv overlay like transformers.
+    EXTRA_REQUIREMENTS: tuple[str, ...] = ()
     # Whether the modeling code is only available as remote code in the model repository.
     REQUIRES_REMOTE_CODE: bool = False
 
     def __init__(self, args: Namespace):
         self.args = args
+
+    @classmethod
+    def requirements(cls) -> list[str]:
+        """The pinned requirements the model is exported with."""
+        transformers = [f"transformers=={cls.TRANSFORMERS_VERSION}"] if cls.TRANSFORMERS_VERSION is not None else []
+        return [*transformers, *cls.EXTRA_REQUIREMENTS]
 
     @classmethod
     def validate_args(cls, args: Namespace) -> None:

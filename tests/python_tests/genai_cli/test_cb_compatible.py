@@ -18,7 +18,10 @@ from genai_cli.utils import EXPORTS, SUPPORTED_ARCHITECTURES, download, export
 # transformation converts. Submodels without a key/value cache have no state to page, the transformation rejects them.
 CB_COMPATIBLE_SUBMODELS = {
     "molmo2": ("openvino_language_model.xml",),
+    # Diffusion pipelines have no key/value cache.
+    "WanPipeline": (),
 }
+CB_EXPORTS = [(model_type, task) for model_type, task in EXPORTS if CB_COMPATIBLE_SUBMODELS[model_type]]
 
 # The inputs through which a PagedAttention graph receives the paged cache and its layout.
 _PAGED_ATTENTION_INPUTS = (
@@ -34,7 +37,9 @@ def test_every_native_exporter_has_cb_compatible_submodels():
     assert set(CB_COMPATIBLE_SUBMODELS) == set(SUPPORTED_ARCHITECTURES)
 
 
-@pytest.mark.parametrize("model_type, task", EXPORTS, ids=[f"{model_type}-{task}" for model_type, task in EXPORTS])
+@pytest.mark.parametrize(
+    "model_type, task", CB_EXPORTS, ids=[f"{model_type}-{task}" for model_type, task in CB_EXPORTS]
+)
 def test_cb_compatible(tmp_path: Path, model_type: str, task: str):
     if sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")

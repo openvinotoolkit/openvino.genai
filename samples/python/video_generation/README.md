@@ -60,6 +60,14 @@ optimum-cli export openvino --model diffusers/LTX-2.3-Diffusers --task text-to-v
 
 LTX-2.3 generates a synchronized audio track, so [`text2video.py`](./text2video.py) also writes `genai_audio.wav`. Its guidance defaults are read from the converted model and need no configuration; see the [generation config](https://docs.openvino.ai/2026/api/genai_api/_autosummary/openvino_genai.VideoGenerationConfig.html) for the `stg_scale` / `modality_scale` knobs that control the extra guidance passes.
 
+### For Wan2.2 TI2V-5B (Text-to-Video)
+
+```sh
+optimum-cli export openvino --model Wan-AI/Wan2.2-TI2V-5B-Diffusers --task text-to-video --weight-format int8 wan2_2_ti2v_ov/INT8
+```
+
+The two-transformer Wan2.2 A14B checkpoints are not supported. Without explicit settings the pipeline uses the model card defaults (1280x704, 121 frames, 50 steps, guidance scale 5). Height and width are rounded down to multiples of 32 and the number of frames to `4k + 1`. Decoding the whole video at once needs a lot of memory at large sizes: about 81 GB of RAM at 1216x704 with 33 frames.
+
 ## Sample Descriptions
 
 ### Common Information
@@ -79,7 +87,7 @@ pip install -r ../../deployment-requirements.txt
 - **Description:**
   Basic video generation using a text-to-video model. This sample demonstrates how to generate videos from text prompts using the OpenVINO GenAI Text2VideoPipeline. The LTX-Video model is recommended for this sample.
 
-  Recommended models: Lightricks/LTX-Video, diffusers/LTX-2.3-Diffusers
+  Recommended models: Lightricks/LTX-Video, diffusers/LTX-2.3-Diffusers, Wan-AI/Wan2.2-TI2V-5B-Diffusers
 
 - **Main Feature:** Generate videos from text descriptions with customizable parameters.
 

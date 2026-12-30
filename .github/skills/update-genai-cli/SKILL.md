@@ -44,12 +44,15 @@ pipeline and IR contract of a task. Build tiny models with the
    input and output names, shapes, states, and the config files next to the IRs.
 5. Pin `TRANSFORMERS_VERSION` to a version the export was run and verified with, never to a placeholder.
 
-`get_native_exporter` returns `None` for any `--library` other than `transformers`, so such exports always go to
-optimum-intel. These capabilities are **not** in `base.py` and `main.py` yet. Add one generically when a model needs it:
+An exporter declares the library that loads the checkpoint (`LIBRARY`, `transformers` or `diffusers`); with
+`--library`, `get_native_exporter` only returns an exporter of that library, other libraries go to optimum-intel.
+`base.py` and `main.py` also provide:
 
-- Extra requirements in the uv overlay. `main.py` overlays only `transformers==<TRANSFORMERS_VERSION>`.
+- `EXTRA_REQUIREMENTS`: pinned requirements overlaid with uv like `transformers==<TRANSFORMERS_VERSION>`, e.g.
+  `("diffusers==X",)`.
 - `TRANSFORMERS_VERSION = None` for models that do not use transformers.
-- Recognising diffusers repositories, which have no `config.json`, by the `_class_name` of `model_index.json`.
+- Diffusers repositories, which have no `config.json`, are recognised by the `_class_name` of `model_index.json`:
+  that is their `MODEL_TYPE` (reference: `exporters/wan/`, `WanPipeline`).
 
 ## Step 2: Add the exporter package
 

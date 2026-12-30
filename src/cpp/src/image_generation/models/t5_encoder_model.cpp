@@ -61,10 +61,14 @@ std::shared_ptr<T5EncoderModel> T5EncoderModel::clone() {
 T5EncoderModel& T5EncoderModel::reshape(int batch_size, int max_sequence_length) {
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot reshape already compiled model");
 
-    ov::PartialShape input_shape = m_model->input(0).get_partial_shape();
-    input_shape[0] = batch_size;
-    input_shape[1] = max_sequence_length;
-    std::map<size_t, ov::PartialShape> idx_to_shape{{0, input_shape}};
+    // 'input_ids' and the optional 'attention_mask' (e.g. UMT5 encoders of Wan) share the [batch, length] shape
+    std::map<size_t, ov::PartialShape> idx_to_shape;
+    for (size_t idx = 0; idx < m_model->inputs().size(); ++idx) {
+        ov::PartialShape input_shape = m_model->input(idx).get_partial_shape();
+        input_shape[0] = batch_size;
+        input_shape[1] = max_sequence_length;
+        idx_to_shape[idx] = input_shape;
+    }
     m_model->reshape(idx_to_shape);
 
     return *this;
@@ -117,22 +121,23 @@ ov::Tensor T5EncoderModel::infer(const std::string& pos_prompt, const std::strin
         }
     };
 
-    ov::Tensor input_ids = m_request.get_input_tensor();
+    ov::Tensor input_ids = m_request.get_input_tensor(0);
 
-    // reshape in case of dynamic model
+    // The dynamic dimensions are set on every call: successive calls may switch classifier-free guidance on or off
+    // and change max_sequence_length. The static ones come from a reshape and are kept.
+    const ov::PartialShape model_shape = m_request.get_compiled_model().input(0).get_partial_shape();
     ov::Shape input_ids_shape = input_ids.get_shape();
-    m_prompt_attention_mask = ov::Tensor(input_ids.get_element_type(), input_ids_shape);
-
-
-    OPENVINO_ASSERT(input_ids_shape[1] == 0 || max_sequence_length == input_ids_shape[1],
+    if (model_shape[0].is_dynamic()) {
+        input_ids_shape[0] = do_classifier_free_guidance ? 2 : 1;
+    }
+    if (model_shape[1].is_dynamic()) {
+        input_ids_shape[1] = static_cast<size_t>(max_sequence_length);
+    }
+    OPENVINO_ASSERT(max_sequence_length == input_ids_shape[1],
         "In case of T5EncoderModel was reshaped before, reshape's max_sequence_length ", input_ids_shape[1], " must be equal to ",
         "infer's max_sequence_length ", max_sequence_length);
-
-    if (input_ids_shape[0] == 0 || input_ids_shape[1] == 0) {
-        size_t batch_size = do_classifier_free_guidance ? 2 : 1;
-        input_ids.set_shape({batch_size, static_cast<size_t>(max_sequence_length)});
-        m_prompt_attention_mask.set_shape({batch_size, static_cast<size_t>(max_sequence_length)});
-    }
+    input_ids.set_shape(input_ids_shape);
+    m_prompt_attention_mask = ov::Tensor(input_ids.get_element_type(), input_ids_shape);
 
     size_t current_batch_idx = 0;
     if (do_classifier_free_guidance) {
@@ -152,6 +157,28 @@ ov::Tensor T5EncoderModel::infer(const std::string& pos_prompt, const std::strin
                                                {current_batch_idx + 1, input_ids.get_shape()[1]}),
                          ov::Tensor(m_prompt_attention_mask, {current_batch_idx    , 0},
                                                {current_batch_idx + 1, input_ids.get_shape()[1]}));
+
+    // Exports that take the padding mask (e.g. UMT5 encoders of Wan) get the tokenizer's attention mask
+    for (const auto& input : m_request.get_compiled_model().inputs()) {
+        if (input.get_names().count("attention_mask") == 0) {
+            continue;
+        }
+        const ov::element::Type mask_type = input.get_element_type();
+        OPENVINO_ASSERT(mask_type == ov::element::i64 || mask_type == ov::element::i32,
+                        "T5 encoder 'attention_mask' input must be i32 or i64, got ", mask_type);
+        ov::Tensor attention_mask(mask_type, m_prompt_attention_mask.get_shape());
+        for (size_t i = 0; i < attention_mask.get_size(); ++i) {
+            const int64_t value = m_prompt_attention_mask.get_element_type() == ov::element::i32
+                                      ? m_prompt_attention_mask.data<const int32_t>()[i]
+                                      : m_prompt_attention_mask.data<const int64_t>()[i];
+            if (mask_type == ov::element::i32) {
+                attention_mask.data<int32_t>()[i] = static_cast<int32_t>(value);
+            } else {
+                attention_mask.data<int64_t>()[i] = value;
+            }
+        }
+        m_request.set_tensor(input, attention_mask);
+    }
 
     // text embeddings
     m_request.infer();

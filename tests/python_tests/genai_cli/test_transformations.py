@@ -12,7 +12,14 @@ import platform
 
 import pytest
 
-from genai_cli.utils import EXPORTS, SUPPORTED_ARCHITECTURES, TASK_PIPELINES, download, export
+from genai_cli.utils import (
+    EXPORTS,
+    SUPPORTED_ARCHITECTURES,
+    TASK_PIPELINES,
+    TEXT_GENERATION_TASKS,
+    download,
+    export,
+)
 
 # Expected transformations per model type, separated by stage:
 #   "convert" - transformations applied while genai-cli exports the model
@@ -34,6 +41,21 @@ EXPECTED_TRANSFORMATIONS = {
             "FullyConnectedBiasFusion",
             "ConvertToPowerStatic",
             "ConvertToSwishCPU",
+            "Snippets",
+            "Tokenization",
+        ],
+    },
+    "WanPipeline": {
+        "convert": [
+            "SDPAFusion",
+            "CommonFusions",
+        ],
+        "compile": [
+            "RMSFusion",
+            "RoPEFusion",
+            "SDPASubgraphFusion",
+            "ConvertMatMulToFC",
+            "FullyConnectedBiasFusion",
             "Snippets",
             "Tokenization",
         ],
@@ -91,10 +113,14 @@ def test_compile_transformations(profiled_export, monkeypatch, attention_backend
         pytest.skip("CVS-194249: CPU PagedAttention requires SVE, unavailable on Apple Silicon")
 
     model_type, task, output, _ = profiled_export
+    has_attention_backend = task in TEXT_GENERATION_TASKS
+    if not has_attention_backend and attention_backend != "SDPA":
+        pytest.skip(f"{TASK_PIPELINES[task].__name__} has no attention backend to select")
     # A subprocess, OpenVINO writes the pass log from C++.
+    backend_kwargs = ", ATTENTION_BACKEND=sys.argv[2]" if has_attention_backend else ""
     code = (
         "import sys, openvino_genai\n"
-        f"openvino_genai.{TASK_PIPELINES[task].__name__}(sys.argv[1], 'CPU', ATTENTION_BACKEND=sys.argv[2])\n"
+        f"openvino_genai.{TASK_PIPELINES[task].__name__}(sys.argv[1], 'CPU'{backend_kwargs})\n"
     )
     monkeypatch.setenv("OV_ENABLE_PROFILE_PASS", "1")
     result = subprocess.run(
@@ -105,9 +131,9 @@ def test_compile_transformations(profiled_export, monkeypatch, attention_backend
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    expected_transformations = (
-        EXPECTED_TRANSFORMATIONS[model_type]["compile"] + ATTENTION_BACKEND_TRANSFORMATIONS[attention_backend]
-    )
+    expected_transformations = EXPECTED_TRANSFORMATIONS[model_type]["compile"]
+    if has_attention_backend:
+        expected_transformations = expected_transformations + ATTENTION_BACKEND_TRANSFORMATIONS[attention_backend]
 
     if attention_backend == "SDPA" and sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         # Exclude SDPA fusion transformations, due to bug CVS-201007
