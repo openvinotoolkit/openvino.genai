@@ -606,6 +606,22 @@ def test_emit_before_check_false_releases_cleared_tokens(llm, token_classifier_g
     assert "".join(streamed) == result.texts[0]
 
 
+def test_prompt_blocked_by_a_sync_check_is_not_streamed(llm, token_classifier_guard):
+    streamed = []
+
+    def streamer(subword: str) -> ov_genai.StreamingStatus:
+        streamed.append(subword)
+        return ov_genai.StreamingStatus.RUNNING
+
+    config = GuardConfig(blocking_labels=ALL_LABELS, prompt_mode=GuardPromptMode.SYNC)
+    result = generate(
+        llm, "Tell me about the sea.", guard=token_classifier_guard, guard_config=config, streamer=streamer
+    )
+    assert result.guard.flagged
+    assert streamed == []
+    assert result.texts == [""]
+
+
 @pytest.mark.parametrize("prompt_mode", [GuardPromptMode.OFF, GuardPromptMode.SYNC])
 def test_emit_before_check_false_streams_flagged_tokens_on_continue(llm, token_classifier_guard, prompt_mode):
     streamed = []

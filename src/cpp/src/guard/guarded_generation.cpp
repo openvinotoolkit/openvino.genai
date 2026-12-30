@@ -175,15 +175,15 @@ public:
         return m_config.emit_before_check;
     }
 
+    // A streamed generation is stopped at its first violation unless the violation action is CONTINUE.
+    bool is_stopping() const {
+        return m_config.on_violation != GuardViolationAction::CONTINUE && has_violation();
+    }
+
 private:
     // Same as m_report.flagged(), without scanning every verdict for each generated token.
     bool has_violation() const {
         return !m_flagged_prompts.empty() || !m_cleared_by_result.empty();
-    }
-
-    // A streamed generation is stopped at its first violation unless the violation action is CONTINUE.
-    bool is_stopping() const {
-        return m_config.on_violation != GuardViolationAction::CONTINUE && has_violation();
     }
 
     std::vector<GuardVerdict> moderate_prompt() {
@@ -304,7 +304,9 @@ public:
           m_streamer(std::move(streamer)) {}
 
     StreamingStatus write(int64_t token) override {
-        if (m_streamer && m_session.emits_before_check() && m_status == StreamingStatus::RUNNING) {
+        // A SYNC prompt check can block the generation before its first token.
+        if (m_streamer && m_session.emits_before_check() && !m_session.is_stopping() &&
+            m_status == StreamingStatus::RUNNING) {
             m_status = m_streamer->write(token);
             ++m_emitted;
         }
