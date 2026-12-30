@@ -4,6 +4,7 @@
 #include "tokenizer/tokenizer_impl.hpp"
 
 #include <iostream>
+#include <limits>
 #include <utility>
 
 #include "add_second_input_pass.hpp"
@@ -799,6 +800,11 @@ std::vector<std::string> Tokenizer::TokenizerImpl::decode(const std::vector<std:
     };
     size_t max_len = std::max_element(lines.begin(), lines.end(), compare_lengths)->size();
 
+    // Align the rows with an id which is outside of any vocabulary, because detokenizers ignore such ids.
+    // m_pad_token_id gets into the decoded text if special tokens aren't skipped, and it can be unset.
+    // The max value of int32_t is used because detokenizers convert ids to i32.
+    constexpr int64_t ignored_token_id = std::numeric_limits<int32_t>::max();
+
     ov::Tensor tokens = ov::Tensor{ov::element::i64, {lines.size(), max_len}};
     auto tokens_data = tokens.data<int64_t>();
 
@@ -806,7 +812,7 @@ std::vector<std::string> Tokenizer::TokenizerImpl::decode(const std::vector<std:
         const auto& line = lines[i];
         size_t line_len = line.size();
         std::copy(line.begin(), line.end(), tokens_data + i * max_len);
-        std::fill(tokens_data + i * max_len + line_len, tokens_data + (i + 1) * max_len, m_pad_token_id);
+        std::fill(tokens_data + i * max_len + line_len, tokens_data + (i + 1) * max_len, ignored_token_id);
     }
 
     CircularBufferQueueElementGuard<InferRequestWithState> infer_request_guard(this->m_ireq_queue_detokenizer.get());

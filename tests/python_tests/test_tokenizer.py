@@ -175,17 +175,42 @@ def test_encode(ov_hf_tokenizers, prompt):
         "encoded_prompt_batched",
     ],
 )
-def test_decode(ov_hf_tokenizers, encoded_prompt):
+@pytest.mark.parametrize("skip_special_tokens", [True, False])
+def test_decode(ov_hf_tokenizers, encoded_prompt, skip_special_tokens):
     ov_tokenizer, hf_tokenizer = ov_hf_tokenizers
-    decoded_ov = ov_tokenizer.decode(encoded_prompt)
+    decoded_ov = ov_tokenizer.decode(encoded_prompt, skip_special_tokens=skip_special_tokens)
 
     if isinstance(encoded_prompt[0], list):
-        decoded_hf = hf_tokenizer.batch_decode(encoded_prompt, skip_special_tokens=True)
+        decoded_hf = hf_tokenizer.batch_decode(encoded_prompt, skip_special_tokens=skip_special_tokens)
         for tokens_ov, tokens_hf in zip(decoded_ov, decoded_hf):
             assert np.all(tokens_ov == tokens_hf)
     else:
-        decoded_hf = hf_tokenizer.decode(encoded_prompt, skip_special_tokens=True)
+        decoded_hf = hf_tokenizer.decode(encoded_prompt, skip_special_tokens=skip_special_tokens)
         assert decoded_hf == decoded_ov
+
+
+def test_decode_batch_without_pad_token(tmp_path):
+    gguf = pytest.importorskip("gguf")
+    from openvino_genai import GGUFTokenizer
+
+    # The "llama" tokenizer uses SentencePiece, which throws an exception for a negative id.
+    vocab = ["<unk>", "<s>", "</s>", "\u2581Hello", "\u2581world"] + [f"<0x{byte:02X}>" for byte in range(256)]
+    model_path = tmp_path / "tokenizer.gguf"
+    writer = gguf.GGUFWriter(model_path, "llama")
+    writer.add_tokenizer_model("llama")
+    writer.add_token_list(vocab)
+    writer.add_token_scores([0.0] * len(vocab))
+    writer.add_token_types([2, 3, 3, 1, 1] + [6] * 256)
+    writer.add_bos_token_id(1)
+    writer.add_eos_token_id(2)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    tokenizer = GGUFTokenizer(model_path)
+    assert tokenizer.get_pad_token_id() == -1
+    assert tokenizer.decode([[3, 4], [3]]) == ["Hello world", "Hello"]
 
 
 CONVERSATION_EXAMPLE = [
