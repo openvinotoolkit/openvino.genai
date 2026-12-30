@@ -21,6 +21,12 @@ class NativeExporter:
         self.args = args
 
     @classmethod
+    def supports_config(cls, config: dict) -> bool:
+        """Whether the exporter converts the model of this config.json. Models of ``MODEL_TYPE`` whose variant the
+        exporter does not implement (e.g. another language model architecture) are exported through optimum-intel."""
+        return True
+
+    @classmethod
     def validate_args(cls, args: Namespace) -> None:
         """Raises ValueError for options this exporter does not support. Runs before any overlay is created."""
         if args.task not in ("auto", *cls.TASKS):
