@@ -336,12 +336,14 @@ def copy_model_files(src_dir: Path, output: Path) -> None:
         shutil.copyfile(src, dst)
 
 
-def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None = None) -> None:
+def convert_tokenizer(model_dir: Path, output: Path, chat_template: str | None = None, tokenizer=None) -> None:
     """Converts the Hugging Face tokenizer to openvino_tokenizer.xml / openvino_detokenizer.xml."""
     from openvino_tokenizers import convert_tokenizer as ov_convert_tokenizer
-    from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    if tokenizer is None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(model_dir)
     tokenizer.padding_side = "left"
     tokenizer.truncation_side = "left"
     ov_tokenizer, ov_detokenizer = ov_convert_tokenizer(tokenizer, with_detokenizer=True)
