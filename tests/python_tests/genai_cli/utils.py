@@ -14,6 +14,7 @@ from utils.network import retry_request
 # Tiny checkpoints of the model types genai-cli exports natively.
 SUPPORTED_ARCHITECTURES = {
     "molmo2": "optimum-intel-internal-testing/tiny-random-molmo2",
+    "qwen2_vl": "<hf-org>/tiny-random-qwen2_vl-TODO",
 }
 
 # The OpenVINO GenAI pipeline and the IRs of every task the native exporters produce.
@@ -27,6 +28,16 @@ TASK_SUBMODELS = {
         "openvino_vision_embeddings_model.xml",
     ),
 }
+
+# Submodels a model type exports in addition to the ones of its task.
+MODEL_TYPE_SUBMODELS = {
+    "qwen2_vl": {"image-text-to-text": ("openvino_vision_embeddings_merger_model.xml",)},
+}
+
+
+def submodels(model_type: str, task: str) -> tuple[str, ...]:
+    return (*TASK_SUBMODELS[task], *MODEL_TYPE_SUBMODELS.get(model_type, {}).get(task, ()))
+
 
 EXPORTS = [
     (model_type, task) for model_type in SUPPORTED_ARCHITECTURES for task in get_native_exporter(model_type, None).TASKS

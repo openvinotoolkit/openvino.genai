@@ -77,8 +77,10 @@ def compared_export(request, tmp_path_factory) -> tuple[str, Path, Path, dict]:
     output = tmp_path / "model"
     export(model_dir, output, model_type, ["--task", task])
 
+    # A size Qwen2-VL processors keep (a multiple of 28): the resize of GenAI pipelines and of the transformers
+    # processors differ slightly, which changes the greedy tokens of tiny random models.
     image = tmp_path / "image.png"
-    Image.fromarray(np.random.default_rng(0).integers(0, 256, (300, 400, 3), dtype=np.uint8)).save(image)
+    Image.fromarray(np.random.default_rng(0).integers(0, 256, (280, 392, 3), dtype=np.uint8)).save(image)
 
     # The reference runs with the transformers version the model is exported with.
     python, env = _python_with_transformers(get_native_exporter(model_type, None).TRANSFORMERS_VERSION)

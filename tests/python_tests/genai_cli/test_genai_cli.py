@@ -473,10 +473,14 @@ def test_fallback_imports_export_configs_only_with_supported_transformers(monkey
 def test_native_exporters_are_found_through_their_registration():
     from openvino_genai._cli.exporters import get_native_exporter
     from openvino_genai._cli.exporters.molmo2 import Molmo2Exporter
+    from openvino_genai._cli.exporters.qwen2_vl import Qwen2VLExporter
 
     assert get_native_exporter("molmo2", None) is Molmo2Exporter
     assert get_native_exporter("molmo2", "transformers") is Molmo2Exporter
     assert get_native_exporter("molmo2", "diffusers") is None
+    assert get_native_exporter("qwen2_vl", None) is Qwen2VLExporter
+    assert get_native_exporter("qwen2_vl", "transformers") is Qwen2VLExporter
+    assert get_native_exporter("qwen2_vl", "diffusers") is None
     assert get_native_exporter("llama", None) is None
     assert get_native_exporter(None, None) is None
 
@@ -521,6 +525,108 @@ def test_molmo2_hub_download_includes_pytorch_weights():
     ]
     downloaded = set(filter_repo_objects(files, allow_patterns=molmo2._ALLOW_PATTERNS))
     assert downloaded == set(files) - {"model_and_optim/__0_0.distcp", "model_and_optim/.metadata", "config.yaml"}
+
+
+def test_qwen2_vl_exporter_attributes():
+    from openvino_genai._cli.exporters.qwen2_vl import Qwen2VLExporter
+
+    assert Qwen2VLExporter.MODEL_TYPE == "qwen2_vl"
+    assert Qwen2VLExporter.TASKS == ("image-text-to-text",)
+    assert Qwen2VLExporter.TRANSFORMERS_VERSION == "5.13.0"
+    # Qwen2-VL is implemented in transformers, no remote code is needed.
+    assert Qwen2VLExporter.REQUIRES_REMOTE_CODE is False
+    Qwen2VLExporter.validate_args(_export_args("-m", "model", "--task", "image-text-to-text", "out"))
+    with pytest.raises(ValueError, match="Task `text-generation-with-past` is not supported"):
+        Qwen2VLExporter.validate_args(_export_args("-m", "model", "--task", "text-generation-with-past", "out"))
+    with pytest.raises(ValueError, match="--disable-stateful is not supported"):
+        Qwen2VLExporter.validate_args(_export_args("-m", "model", "--disable-stateful", "out"))
+
+
+def test_qwen2_vl_hub_download_includes_pytorch_weights():
+    from huggingface_hub.utils import filter_repo_objects
+
+    from openvino_genai._cli.exporters.qwen2_vl import export as qwen2_vl
+
+    files = [
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "pytorch_model.bin",
+        "pytorch_model.bin.index.json",
+        "chat_template.jinja",
+        "chat_template.json",
+        "preprocessor_config.json",
+        "merges.txt",
+        "README.md",
+        "assets/demo.png",
+    ]
+    downloaded = set(filter_repo_objects(files, allow_patterns=qwen2_vl._ALLOW_PATTERNS))
+    assert downloaded == set(files) - {"README.md", "assets/demo.png"}
+
+
+@pytest.mark.parametrize("has_lm_head", [False, True])
+def test_qwen2_vl_ties_lm_head_missing_from_the_checkpoint(tmp_path, has_lm_head):
+    """Checkpoints saved with transformers 4.x (opendatalab/MinerU2.5-Pro-2604-1.2B) may tie the embeddings in
+    text_config only and have no lm_head weight. transformers 5 reads the top-level tie_word_embeddings and would
+    export a randomly initialized lm_head."""
+    import torch
+    from safetensors.torch import save_file
+    from transformers import AutoConfig
+
+    from openvino_genai._cli.exporters.qwen2_vl import export as qwen2_vl
+
+    config = {"model_type": "qwen2_vl", "tie_word_embeddings": False, "text_config": {"tie_word_embeddings": True}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    weights = {"model.language_model.embed_tokens.weight": torch.zeros(2, 2)}
+    if has_lm_head:
+        weights["lm_head.weight"] = torch.ones(2, 2)
+    save_file(weights, tmp_path / "model.safetensors")
+
+    resolved = qwen2_vl._load_config(tmp_path, None)
+    if has_lm_head:
+        # A checkpoint with its own lm_head keeps the config as transformers reads it.
+        assert resolved.tie_word_embeddings == AutoConfig.from_pretrained(tmp_path).tie_word_embeddings
+    else:
+        assert resolved.tie_word_embeddings is True
+
+    with pytest.raises(RuntimeError, match="misses weights"):
+        qwen2_vl._check_loaded_weights({"lm_head.weight"})
+    qwen2_vl._check_loaded_weights(set())
+
+
+def test_convert_exported_program_reads_sizes_from_size_input():
+    """torch.export reads a size shared by several inputs from any of them; size_input makes it come from one input,
+    e.g. from inputs_embeds instead of attention_mask or position_ids, which SDPAToPagedAttention replaces."""
+    import numpy as np
+    import openvino as ov
+    import torch
+    from torch.export import Dim
+
+    from openvino_genai._cli.exporters.common import convert_exported_program, torch_export
+
+    class Model(torch.nn.Module):
+        def forward(self, x, mask):
+            return (x * mask[..., None]).view(x.shape[0], x.shape[1], 2, 2)
+
+    batch, seq = Dim("batch"), Dim("sequence")
+    ep = torch_export(
+        Model(),
+        args=(torch.rand(2, 3, 4), torch.ones(2, 3)),
+        dynamic_shapes={"x": {0: batch, 1: seq}, "mask": {0: batch, 1: seq}},
+    )
+
+    def shape_sources(ov_model):
+        return {
+            name
+            for op in ov_model.get_ops()
+            if op.get_type_name() == "ShapeOf"
+            for name in op.input_value(0).get_names()
+        }
+
+    ov_model = convert_exported_program(ep, ["x", "mask"], ["out"], size_input="x")
+    assert shape_sources(ov_model) == {"x"}
+    inputs = [np.ones((3, 5, 4), np.float32), np.ones((3, 5), np.float32)]
+    assert ov.Core().compile_model(ov_model, "CPU")(inputs)[0].shape == (3, 5, 2, 2)
 
 
 def test_uv_resolves_requirements_without_excluded_distributions():
