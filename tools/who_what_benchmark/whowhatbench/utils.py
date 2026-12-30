@@ -295,6 +295,7 @@ def prepare_default_data_image(num_samples=None):
 
 
 def prepare_default_data_ocr(num_samples=None):
+    # the prompt and images are taken from Eioss/CC-OCR-V2
     OCR_PROMPTS_FILES = "ocr_en_prompts.jsonl"
     records = read_json_dataset(resolve_json_dataset_path(OCR_PROMPTS_FILES))
     if num_samples is not None:

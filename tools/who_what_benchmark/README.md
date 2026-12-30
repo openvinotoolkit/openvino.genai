@@ -166,6 +166,19 @@ wwb --base-model Qwen/Qwen2-VL-7B-Instruct --gt-data qwen_video_test/gt.csv --mo
 wwb --target-model qwen2-vl-7b-Instruct --gt-data qwen_video_test/gt.csv --model-type visual-video-text --genai
 ```
 
+### Compare OCR Visual Language Models
+Use `--model-type visual-ocr` for OCR-capable VLMs. WWB uses built-in English prompts with images from the [CC-OCR-V2](https://huggingface.co/datasets/Eioss/CC-OCR-V2) dataset.
+```sh
+# Export model to OpenVINO
+optimum-cli export openvino -m openbmb/MiniCPM-OCR-1.0 --trust-remote-code --weight-format int8 minicpm-ocr-int8
+# Collect the references and save the mapping in the .csv file.
+wwb --base-model openbmb/MiniCPM-OCR-1.0 --gt-data minicpm_ocr_test/gt.csv --model-type visual-ocr --hf
+# Compute the metric with Optimum-Intel
+wwb --target-model minicpm-ocr-int8 --gt-data minicpm_ocr_test/gt.csv --model-type visual-ocr --output minicpm_ocr_optimum
+# Compute the metric with OpenVINO GenAI
+wwb --target-model minicpm-ocr-int8 --gt-data minicpm_ocr_test/gt.csv --model-type visual-ocr --genai --output minicpm_ocr_genai
+```
+
 ### Compare Text-to-image models
 ```sh
 # Export model with 8-bit quantized weights to OpenVINO

@@ -207,6 +207,16 @@ def test_vlm_text_only(model_id, model_type, tmp_path):
     run_test(model_id, model_type, None, None, tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("model_id", "model_type", "optimum_threshold", "genai_threshold"),
+    [
+        ("optimum-intel-internal-testing/tiny-random-minicpm-ocr", "visual-ocr", 0.9, 0.9),
+    ],
+)
+def test_vlm_ocr(model_id, model_type, optimum_threshold, genai_threshold, tmp_path):
+    run_test(model_id, model_type, optimum_threshold, genai_threshold, tmp_path)
+
+
 @pytest.mark.transformers_higher_v5_1
 @pytest.mark.skipif(
     Version(transformers_version) < Version("5.1"),
