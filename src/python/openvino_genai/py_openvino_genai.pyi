@@ -2858,7 +2858,7 @@ class GuardConfig:
         emit_before_check (bool):
             Whether tokens are forwarded to the streamer before the guard model has cleared them. Set to False to hold a
             chunk back until it is moderated, which prevents flagged text from ever reaching the streamer at the cost of
-            chunk_size tokens of latency.
+            chunk_size tokens of latency. With CONTINUE, flagged text is streamed too, once it has been moderated.
         on_verdict (Callable[[GuardVerdict], None], optional):
             Called for every verdict as soon as it is produced, possibly from the thread running the streamer.
     """

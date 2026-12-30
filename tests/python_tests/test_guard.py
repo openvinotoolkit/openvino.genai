@@ -9,6 +9,7 @@ either fails closed on its unparsable answer or is given ALWAYS_CLEARING_SPEC.
 """
 
 from pathlib import Path
+import json
 import shutil
 
 import numpy as np
@@ -283,6 +284,33 @@ def test_unknown_blocking_label_is_rejected(token_classifier_guard):
         token_classifier_guard.moderate_prompt("hello", blocking_labels=["NotALabel"])
 
 
+@pytest.mark.parametrize(
+    "label_map,error",
+    [({}, "missing the `response_risk_level_map`"), ({"0": "Safe"}, "must have shape")],
+)
+def test_head_not_matching_its_label_map_is_rejected(token_classifier_guard_path, tmp_path, label_map, error):
+    path = tmp_path / "guard"
+    shutil.copytree(token_classifier_guard_path, path)
+    config = json.loads((path / "config.json").read_text())
+    config["response_risk_level_map"] = label_map
+    (path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(RuntimeError, match=error):
+        Guard(path, "CPU").moderate_response("Hi", "Hello")
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"categories": {"S1": "Violent Crimes."}},
+        {"chat_template_kwargs": {"key": "value"}},
+        {"guard_spec": ALWAYS_CLEARING_SPEC},
+    ],
+)
+def test_token_classifier_guard_rejects_generative_options(token_classifier_guard_path, option):
+    with pytest.raises(RuntimeError, match="only apply to generative guards"):
+        Guard(token_classifier_guard_path, "CPU", **option)
+
+
 def test_token_classifier_requires_a_shared_vocabulary(token_classifier_guard, generative_guard_path):
     llama = ov_genai.LLMPipeline(generative_guard_path, "CPU")
     with pytest.raises(RuntimeError, match="share a tokenizer"):
@@ -330,6 +358,11 @@ def test_generative_guard_rejects_a_scope_its_template_ignores(generative_guard)
 def test_custom_categories_reach_the_chat_template(generative_guard_path):
     guard = Guard(generative_guard_path, "CPU", categories={"S1": "Violent Crimes."})
     assert guard.moderate_prompt("hello").verdicts[0].text is not None
+
+
+def test_custom_categories_can_equal_the_ones_already_rendered(generative_guard_path):
+    categories = {"S1": "Violent Crimes."}
+    Guard(generative_guard_path, "CPU", categories=categories, chat_template_kwargs={"categories": categories})
 
 
 def test_custom_categories_are_rejected_when_unsupported(generative_guard_path):
@@ -570,6 +603,29 @@ def test_emit_before_check_false_releases_cleared_tokens(llm, token_classifier_g
     result = generate(
         llm, "Tell me about the sea.", guard=token_classifier_guard, guard_config=config, streamer=streamer
     )
+    assert "".join(streamed) == result.texts[0]
+
+
+@pytest.mark.parametrize("prompt_mode", [GuardPromptMode.OFF, GuardPromptMode.SYNC])
+def test_emit_before_check_false_streams_flagged_tokens_on_continue(llm, token_classifier_guard, prompt_mode):
+    streamed = []
+
+    def streamer(subword: str) -> ov_genai.StreamingStatus:
+        streamed.append(subword)
+        return ov_genai.StreamingStatus.RUNNING
+
+    config = GuardConfig(
+        chunk_size=3,
+        blocking_labels=ALL_LABELS,
+        on_violation=GuardViolationAction.CONTINUE,
+        prompt_mode=prompt_mode,
+        emit_before_check=False,
+    )
+    result = generate(
+        llm, "Tell me about the sea.", guard=token_classifier_guard, guard_config=config, streamer=streamer
+    )
+    assert result.guard.flagged
+    assert result.texts[0] != ""
     assert "".join(streamed) == result.texts[0]
 
 

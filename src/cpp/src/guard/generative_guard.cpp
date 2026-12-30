@@ -61,13 +61,17 @@ public:
             if (!m_chat_template_kwargs.has_value()) {
                 m_chat_template_kwargs = JsonContainer::object();
             }
-            const std::string default_taxonomy = render_prompt(probe_conversation, m_spec.content_as_parts);
-            (*m_chat_template_kwargs)[*m_spec.categories_template_key] = *config.categories;
             // Some templates of a family ignore the taxonomy variable, which would silently drop the custom categories.
-            OPENVINO_ASSERT(render_prompt(probe_conversation, m_spec.content_as_parts) != default_taxonomy,
-                            "The chat template of this ",
-                            m_spec.name,
-                            " model hardcodes its taxonomy and cannot be given custom categories.");
+            // The caller's categories can equal the default ones, so support is detected with a distinct taxonomy.
+            const std::string taxonomy_probe = "ov_genai_taxonomy_probe";
+            (*m_chat_template_kwargs)[*m_spec.categories_template_key] =
+                JsonContainer({{taxonomy_probe, taxonomy_probe}});
+            OPENVINO_ASSERT(
+                render_prompt(probe_conversation, m_spec.content_as_parts).find(taxonomy_probe) != std::string::npos,
+                "The chat template of this ",
+                m_spec.name,
+                " model hardcodes its taxonomy and cannot be given custom categories.");
+            (*m_chat_template_kwargs)[*m_spec.categories_template_key] = *config.categories;
         }
     }
 

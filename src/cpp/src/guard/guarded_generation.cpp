@@ -124,7 +124,7 @@ public:
     /// Moderates every token generated so far that has not been moderated yet.
     void flush() {
         await_prompt();
-        if (m_config.on_violation == GuardViolationAction::RAISE && m_report.flagged()) {
+        if (m_config.on_violation == GuardViolationAction::RAISE && has_violation()) {
             return;
         }
         for (size_t result = 0; result < m_responses.size(); ++result) {
@@ -144,8 +144,12 @@ public:
         return m_responses.at(result);
     }
 
-    /// Number of response tokens of result moderated so far without a violation.
+    /// Number of response tokens of result moderated so far without a violation, or all of the moderated ones with
+    /// GuardViolationAction::CONTINUE, which only records violations.
     size_t get_cleared_tokens(size_t result) const {
+        if (m_config.on_violation == GuardViolationAction::CONTINUE) {
+            return m_consumed.at(result);
+        }
         if (m_flagged_prompts.count(result / m_num_return_sequences)) {
             return 0;
         }
@@ -172,9 +176,14 @@ public:
     }
 
 private:
+    // Same as m_report.flagged(), without scanning every verdict for each generated token.
+    bool has_violation() const {
+        return !m_flagged_prompts.empty() || !m_cleared_by_result.empty();
+    }
+
     // A streamed generation is stopped at its first violation unless the violation action is CONTINUE.
     bool is_stopping() const {
-        return m_config.on_violation != GuardViolationAction::CONTINUE && m_report.flagged();
+        return m_config.on_violation != GuardViolationAction::CONTINUE && has_violation();
     }
 
     std::vector<GuardVerdict> moderate_prompt() {
@@ -255,7 +264,7 @@ private:
     }
 
     void raise_on_violation() const {
-        if (m_config.on_violation == GuardViolationAction::RAISE && m_report.flagged()) {
+        if (m_config.on_violation == GuardViolationAction::RAISE && has_violation()) {
             throw GuardViolationError(m_report);
         }
     }
@@ -286,7 +295,8 @@ namespace {
 /// Feeds generated tokens to a GuardSession and stops generation on a violation.
 ///
 /// With GuardConfig::emit_before_check set to false, tokens reach the wrapped streamer only once the guard model has
-/// cleared them, with a delay of one moderated chunk, and flagged tokens are never forwarded.
+/// cleared them, with a delay of one moderated chunk, and flagged tokens are never forwarded unless the violation
+/// action is CONTINUE.
 class GuardedStreamer : public StreamerBase {
 public:
     GuardedStreamer(GuardSession& session, std::shared_ptr<StreamerBase> streamer)

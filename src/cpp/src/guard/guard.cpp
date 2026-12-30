@@ -211,7 +211,11 @@ Guard::Guard(const std::filesystem::path& models_path,
     : m_backend(make_token_classifier_guard(models_path, device, properties)) {
     if (!m_backend) {
         m_backend = make_generative_guard(models_path, device, config, properties);
+        return;
     }
+    OPENVINO_ASSERT(!config.categories && !config.chat_template_kwargs && !config.guard_spec,
+                    "categories, chat_template_kwargs and guard_spec only apply to generative guards, but this model "
+                    "is a token classifier guard.");
 }
 
 Guard::Guard(const std::filesystem::path& models_path, const std::string& device, const ov::AnyMap& properties)

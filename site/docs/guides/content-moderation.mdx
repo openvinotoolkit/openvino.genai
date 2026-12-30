@@ -122,7 +122,7 @@ Generation stops as soon as the guard flags the prompt or a generated chunk, unl
 
 `GuardConfig.chunk_size` controls how often the response is moderated. It defaults to every token for a token classifier, and to the completed response only for a generative guard, for which re-reading a partial response costs a full extra inference.
 
-Set `GuardConfig.emit_before_check` to `False` to hold tokens back from the streamer until the guard model has cleared them, so flagged text never reaches it. `GuardConfig.on_verdict` is called for every verdict as soon as it is produced.
+Set `GuardConfig.emit_before_check` to `False` to hold tokens back from the streamer until the guard model has cleared them, so flagged text never reaches it. With `CONTINUE`, flagged text is streamed too, once it has been moderated. `GuardConfig.on_verdict` is called for every verdict as soon as it is produced.
 
 :::info Generations that cannot be streamed
 Only generations that can be streamed - batch size 1, greedy or multinomial decoding, one return sequence - are moderated as they unfold and stopped early. Batched generations, beam search and multiple return sequences are moderated once complete: the prompt verdicts and the response verdicts are reported the same way and flagged sequences are still removed, but generation is not stopped early and `chunk_size` does not apply.

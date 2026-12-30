@@ -42,7 +42,7 @@ const std::map<std::string, TokenClassifierGuardSpec> TOKEN_CLASSIFIER_GUARD_ARC
 };
 
 std::vector<std::string> read_label_map(const nlohmann::json& config, const std::string& key) {
-    OPENVINO_ASSERT(config.contains(key) && config[key].is_object(),
+    OPENVINO_ASSERT(config.contains(key) && config[key].is_object() && !config[key].empty(),
                     "The guard model config is missing the `",
                     key,
                     "` label map");
@@ -125,8 +125,8 @@ public:
 
     void validate_target(const Tokenizer& target_tokenizer) const override {
         // The model consumes the token ids of the guarded model directly and cannot re-tokenize them.
-        const std::vector<std::string> guard_vocab = m_tokenizer.get_vocab_vector();
-        const std::vector<std::string> target_vocab = target_tokenizer.get_vocab_vector();
+        const std::vector<std::string>& guard_vocab = m_tokenizer.get_vocab_vector();
+        const std::vector<std::string>& target_vocab = target_tokenizer.get_vocab_vector();
         OPENVINO_ASSERT(guard_vocab == target_vocab,
                         "A token classifier guard and the guarded model must share a tokenizer, but their "
                         "vocabularies differ (",
@@ -226,8 +226,20 @@ public:
         const GuardHead& risk_head = scope == GuardScope::PROMPT ? m_spec.prompt_risk : m_spec.response_risk;
         const GuardHead& category_head =
             scope == GuardScope::PROMPT ? m_spec.prompt_category : m_spec.response_category;
-        const auto [risk_scores, risk_indices] = softmax_max(m_request.get_tensor(risk_head.output_name));
-        const auto [category_scores, category_indices] = softmax_max(m_request.get_tensor(category_head.output_name));
+        const auto classify = [&](const GuardHead& head) {
+            const ov::Tensor logits = m_request.get_tensor(head.output_name);
+            const ov::Shape expected{batch_size, sequence_length, m_labels_by_head.at(head.output_name).size()};
+            OPENVINO_ASSERT(logits.get_shape() == expected,
+                            "Guard model output `",
+                            head.output_name,
+                            "` must have shape ",
+                            expected,
+                            " to match its label map, but got ",
+                            logits.get_shape());
+            return softmax_max(logits);
+        };
+        const auto [risk_scores, risk_indices] = classify(risk_head);
+        const auto [category_scores, category_indices] = classify(category_head);
         const auto& risk_labels = m_labels_by_head.at(risk_head.output_name);
         const auto& category_labels = m_labels_by_head.at(category_head.output_name);
 
