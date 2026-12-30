@@ -15,6 +15,7 @@ from llm_bench_utils.tts_utils import (
     SPEECHT5_SPEAKER_EMB_SHAPE,
     KOKORO_SPEAKER_EMB_SHAPE,
     is_kokoro_model_id,
+    get_qwen3_tts_variant,
 )
 from urllib.parse import urlparse
 
@@ -30,8 +31,15 @@ KNOWN_PRECISIONS = [
 
 
 def get_param_from_file(args, input_key):
+    """Read the input data from args or from the --prompt_file(s).
+
+    A third value is returned too: for each entry of the data list the prompt file
+    it was read from (None when it comes from the command line). Media paths in a prompt file are
+    relative to that file, so they must be resolved against it, not against the first prompt file.
+    """
     is_json_data = False
     data_list = []
+    sources = []
     if args['prompt_file'] is None:
         if not isinstance(input_key, (list, tuple)):
             if args[input_key] is None:
@@ -116,11 +124,23 @@ def get_param_from_file(args, input_key):
                         for line in f:
                             data = json.loads(line)
                             data_list.append(data)
+                            sources.append(input_prompt)
                 else:
                     raise RuntimeError(f'== The prompt file:{input_prompt} does not exist ==')
             else:
                 raise RuntimeError(f'== The prompt file:{input_prompt} should be ended with .jsonl ==')
-    return data_list, is_json_data
+    return data_list, is_json_data, sources or [None] * len(data_list)
+
+
+def with_prompt_files(items, sources):
+    """Pair parsed prompt entries with the prompt file each was read from.
+
+    The parse_*_json_data helpers return one entry per prompt file line, in order, so *items*
+    and *sources* (get_param_from_file's third value) match one to one.
+    """
+    if len(items) != len(sources):
+        raise RuntimeError(f"== {len(items)} parsed prompts for {len(sources)} prompt file lines ==")
+    return zip(items, sources)
 
 
 def read_wav(filepath, sampling_rate):
@@ -140,7 +160,8 @@ def resolve_model_dir(model_path: str | Path) -> Path:
     # Accepts a model dir or a path to an OpenVINO .xml; returns the dir holding the model.
     p = Path(model_path)
     if p.name.endswith("xml"):
-        return p.parents[2]
+        # The IR file sits in the model directory (openvino_model.xml next to config.json).
+        return p.parent
     return p
 
 
@@ -152,12 +173,61 @@ def set_default_param_for_ov_config(ov_config):
 
 TASK_ALIASES = {"embed": "text_embed"}
 
+# Role in --dataset_column -> key in the prompt dict used by llm_bench (see parse_vlm_json_data)
+DATASET_COLUMN_ROLES = {"text": "prompt", "image": "media"}
+
+
+def parse_dataset_columns(columns):
+    # Plain names are assigned by position (text, image), 'role=name' items are assigned by role.
+    roles = list(DATASET_COLUMN_ROLES)
+    if len(columns) > len(roles):
+        raise RuntimeError(f"--dataset_column accepts up to {len(roles)} columns ({', '.join(roles)}), got {columns}")
+    parsed = {}
+    for position, item in enumerate(columns):
+        role, sep, name = item.partition("=")
+        if not sep:
+            role, name = roles[position], item
+        if role not in DATASET_COLUMN_ROLES:
+            raise RuntimeError(
+                f"Unknown role '{role}' in --dataset_column '{item}', expected one of: {', '.join(roles)}"
+            )
+        if not name:
+            raise RuntimeError(f"Empty column name in --dataset_column '{item}'")
+        if DATASET_COLUMN_ROLES[role] in parsed:
+            raise RuntimeError(f"--dataset_column sets the {role} column more than once, got {columns}")
+        parsed[DATASET_COLUMN_ROLES[role]] = name
+    if "prompt" not in parsed:
+        raise RuntimeError(f"--dataset_column must contain a text column, got {columns}")
+    return parsed
+
+
+MODEL_TYPE_ON_TASK_MAPPING = {
+    "text": "text_gen",
+    "text-chat": "text_gen_chat",
+    "visual-text": "visual_text_gen",
+    "text-to-image": "text-to-image",
+    "text-to-video": "text-to-video",
+    "image-to-video": "image-to-video",
+    "speech-generation": "text_to_speech",
+    "visual-text-chat": "visual_text_gen_chat",
+    "image-inpainting": "inpainting",
+    "embedding": "text_embed",
+    "text-reranking": "text_rerank",
+    "speech-recognition": "speech_to_text",
+}
+
 
 def analyze_args(args):
     args.task = TASK_ALIASES.get(args.task, args.task)
     model_args = {}
     model_args['prompt'] = args.prompt
     model_args['prompt_file'] = args.prompt_file
+    model_args["dataset"] = args.dataset
+    model_args["dataset_subset"] = args.dataset_subset
+    model_args["dataset_split"] = args.dataset_split
+    model_args["dataset_columns"] = parse_dataset_columns(args.dataset_column) if args.dataset is not None else None
+    model_args["dataset_samples"] = args.dataset_samples
+    model_args["dataset_seed"] = args.dataset_seed
     model_args['infer_count'] = args.infer_count
     model_args["num_steps"] = args.num_steps
     model_args["height"] = args.height
@@ -173,15 +243,19 @@ def analyze_args(args):
     model_args['torch_compile_options'] = args.torch_compile_options
     model_args['torch_compile_input_module'] = args.torch_compile_input_module
     model_args['media'] = args.media
-    model_args["disable_prompt_permutation"] = args.disable_prompt_permutation
     model_args["static_reshape"] = args.static_reshape
     model_args["num_frames"] = args.num_frames
     model_args["frame_rate"] = args.frame_rate
     model_args["negative_prompt"] = args.negative_prompt
     model_args["mask_image"] = args.mask_image
-    model_args["task"] = args.task
+    model_args["task"] = (
+        MODEL_TYPE_ON_TASK_MAPPING.get(args.model_type, args.model_type) if args.model_type else args.task
+    )
     model_args["speech_language"] = args.speech_language
     model_args["speech_voice"] = args.speech_voice
+    model_args["speech_instruct"] = args.speech_instruct
+    model_args["speech_ref_audio"] = args.speech_ref_audio
+    model_args["speech_ref_text"] = args.speech_ref_text
     model_args["strength"] = args.strength
     model_args["emb_pooling_type"] = args.embedding_pooling
     model_args["emb_normalize"] = args.embedding_normalize
@@ -209,7 +283,13 @@ def analyze_args(args):
     model_args["genai"] = not optimum
     model_args["from_onnx"] = args.from_onnx
 
-    has_torch_compile_options = any([args.torch_compile_options is not None, args.torch_compile_options is not None, args.torch_compile_dynamic])
+    has_torch_compile_options = any(
+        [
+            args.torch_compile_options is not None,
+            args.torch_compile_input_module is not None,
+            args.torch_compile_dynamic,
+        ]
+    )
     if model_args["torch_compile_backend"] is None and has_torch_compile_options:
         log.warning("torch.compile configuration options provided, but backend is not selected, openvino backend will be used")
         model_args["torch_compile_backend"] = "openvino"
@@ -220,6 +300,7 @@ def analyze_args(args):
     model_args['lora_alphas'] = args.lora_alphas
     model_args['lora_mode'] = args.lora_mode
     model_args["empty_lora"] = args.empty_lora
+    model_args["les_predictor"] = args.les_predictor
     model_args["taylorseer_config"] = get_config(args.taylorseer_config) if args.taylorseer_config else None
     model_args["devices"] = args.device
     model_args["prompt_index"] = [] if args.prompt_index is not None else None
@@ -241,12 +322,30 @@ def analyze_args(args):
     if model_framework in ('ov', 'pt'):
         from llm_bench_utils.get_use_case import get_use_case
 
-        use_case, model_type, model_name = get_use_case(Path(args.model), args.task)
+        use_case, model_type, model_name = get_use_case(Path(args.model), model_args["task"])
         use_case.model_type = model_type
     model_args["use_case"] = use_case
     model_args["model_type"] = model_type
     model_args["is_kokoro_model"] = use_case.task == "text_to_speech" and is_kokoro_model_id(model_path)
     model_args["is_omni_model"] = isinstance(model_type, str) and model_type.startswith("qwen3-omni")
+    model_args["qwen3_tts_variant"] = get_qwen3_tts_variant(model_path) if use_case.task == "text_to_speech" else None
+    model_args["is_qwen3_tts_model"] = (
+        use_case.task == "text_to_speech" and isinstance(model_type, str) and model_type.startswith("qwen3-tts")
+    )
+    if args.dataset is not None:
+        if use_case.task not in ["text_gen", "visual_text_gen"]:
+            raise RuntimeError(
+                f"--dataset is supported only for text_gen and visual_text_gen tasks, got {use_case.task}"
+            )
+        if use_case.task == "text_gen" and len(model_args["dataset_columns"]) > 1:
+            raise RuntimeError(
+                f"Image dataset columns are supported only for visual_text_gen task, got {args.dataset_column}"
+            )
+        conflicting_args = [
+            name for name in ["prompt", "prompt_file", "media", "images", "video"] if getattr(args, name) is not None
+        ]
+        if conflicting_args:
+            raise RuntimeError(f"--dataset can not be used together with: {', '.join(conflicting_args)}")
     if use_case.task == "code_gen" and not model_args["prompt"] and not model_args["prompt_file"]:
         model_args["prompt"] = "def print_hello_world():"
     model_args["config"] = {}
@@ -259,13 +358,19 @@ def analyze_args(args):
             model_args["config"] = config
     if model_framework == "ov":
         set_default_param_for_ov_config(model_args["config"])
-        if "ATTENTION_BACKEND" not in model_args["config"] and not optimum and args.device != "NPU":
+        if "ATTENTION_BACKEND" not in model_args["config"] and not optimum and args.device.upper() != "NPU":
             if use_case.task in ["text_gen", "text_gen_chat", "visual_text_gen", "visual_text_gen_chat"]:
                 model_args["config"]["ATTENTION_BACKEND"] = PA_ATTENTION_BACKEND
         log.info(f"OV Config={model_args['config']}")
     elif model_framework == 'pt':
         log.info(f"PT Config={model_args['config']}")
     model_args['model_name'] = model_name
+
+    model_args["disable_prompt_permutation"] = args.disable_prompt_permutation
+    # prompt_permutation is designed to bypass the prefix-caching optimization in PA mode
+    # NPU does not support PA
+    if args.device.upper() == "NPU":
+        model_args["disable_prompt_permutation"] = True
 
     cb_config = None
     if args.cb_config:
@@ -314,7 +419,7 @@ def analyze_args(args):
             model_args["chat_iter"] = 1
 
     model_args["full_chat"] = args.full_chat
-    if model_args["devices"] == "NPU" and not model_args["full_chat"]:
+    if args.device.upper() == "NPU" and not model_args["full_chat"]:
         log.warning("NPU requires full chat history; enabling --full_chat.")
         model_args["full_chat"] = True
 

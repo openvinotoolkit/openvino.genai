@@ -16,8 +16,8 @@
 // Worst-case escape: each char → \uXXXX (6 bytes) + null terminator
 #define MAX_ESCAPED_PROMPT_LENGTH (MAX_PROMPT_LENGTH * 6 + 1)
 
-// JSON template: {"role": "user", "content": ""} ≈ 32 bytes
-#define MAX_MESSAGE_JSON_LENGTH (MAX_ESCAPED_PROMPT_LENGTH + 32 + 1)
+// JSON template: {"role": "system", "content": ""} = 33 bytes + null terminator
+#define MAX_MESSAGE_JSON_LENGTH (MAX_ESCAPED_PROMPT_LENGTH + 34)
 
 // Worst-case escaped output: MAX_JSON_LENGTH * 6 + null terminator
 #define MAX_ESCAPED_OUTPUT_LENGTH ((MAX_JSON_LENGTH - 1) * 6 + 1)
@@ -63,6 +63,7 @@ int main(int argc, char* argv[]) {
     const char* models_path = argv[1];
     const char* device = (argc == 3) ? argv[2] : "CPU";  // GPU, NPU can be used as well
 
+    int return_code = EXIT_FAILURE;
     ov_genai_generation_config* config = NULL;
     ov_genai_llm_pipeline* pipeline = NULL;
     ov_genai_chat_history* chat_history = NULL;
@@ -86,6 +87,23 @@ int main(int argc, char* argv[]) {
     CHECK_STATUS(ov_genai_generation_config_set_max_new_tokens(config, 100));
 
     CHECK_CHAT_HISTORY_STATUS(ov_genai_chat_history_create(&chat_history));
+    // Customize the system prompt to set the assistant's role and behavior.
+    const char* system_prompt = "You are a helpful assistant.";
+    if (json_escape_string(system_prompt, escaped_prompt, sizeof(escaped_prompt)) != 0) {
+        fprintf(stderr, "[ERROR] Failed to escape system prompt: buffer too small\n");
+        goto err;
+    }
+    int system_message_json_len = snprintf(
+        message_json, sizeof(message_json), "{\"role\": \"system\", \"content\": \"%s\"}", escaped_prompt);
+    if (system_message_json_len < 0 || (size_t)system_message_json_len >= sizeof(message_json)) {
+        fprintf(stderr, "[ERROR] Failed to format system message JSON\n");
+        goto err;
+    }
+    CHECK_JSON_CONTAINER_STATUS(ov_genai_json_container_create_from_json_string(
+        &message_container, message_json));
+    CHECK_CHAT_HISTORY_STATUS(ov_genai_chat_history_push_back(chat_history, message_container));
+    ov_genai_json_container_free(message_container);
+    message_container = NULL;
 
     printf("question:\n");
     while (fgets(prompt, MAX_PROMPT_LENGTH, stdin)) {
@@ -163,6 +181,7 @@ int main(int argc, char* argv[]) {
 
         printf("\n----------\nquestion:\n");
     }
+    return_code = EXIT_SUCCESS;
 
 err:
     if (results)
@@ -178,5 +197,5 @@ err:
     if (config)
         ov_genai_generation_config_free(config);
 
-    return EXIT_SUCCESS;
+    return return_code;
 }

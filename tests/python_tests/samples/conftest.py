@@ -1,7 +1,7 @@
 # Copyright (C) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-import subprocess # nosec B404
+import subprocess  # nosec B404
 import os
 import json
 import pytest
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from utils.network import retry_request
+from utils.export import export_command
 from utils.constants import (
     get_ov_cache_dir,
     get_ov_cache_downloaded_models_dir,
@@ -33,61 +34,47 @@ logger = logging.getLogger(__name__)
 MODELS: Dict[str, Dict[str, Any]] = {
     "TinyLlama-1.1B-Chat-v1.0": {
         "name": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-        "convert_args": ['--weight-format', 'fp16']
+        "convert_args": ["--weight-format", "fp16"],
     },
-    "SmolLM-135M": {
-        "name": "HuggingFaceTB/SmolLM-135M",
-        "convert_args": ['--trust-remote-code']
-    },
-    "SmolLM2-135M": {
-        "name": "HuggingFaceTB/SmolLM2-135M",
-        "convert_args": ['--trust-remote-code']
-    },
+    "SmolLM-135M": {"name": "HuggingFaceTB/SmolLM-135M", "convert_args": ["--trust-remote-code"]},
+    "SmolLM2-135M": {"name": "HuggingFaceTB/SmolLM2-135M", "convert_args": ["--trust-remote-code"]},
     "SmolLM2-135M-GGUF": {
         "name": "prithivMLmods/SmolLM2-135M-GGUF",
         "gguf_filename": "SmolLM2-135M.F16.gguf",
-        "convert_args": ['--trust-remote-code']
+        "convert_args": ["--trust-remote-code"],
     },
     "SmolLM2-360M": {"name": "HuggingFaceTB/SmolLM2-360M", "convert_args": ["--trust-remote-code"]},
     "WhisperTiny": {"name": "openai/whisper-tiny", "convert_args": ["--trust-remote-code", "--weight-format", "fp16"]},
+    "tiny-random-sense-voice-small": {
+        "name": "optimum-intel-internal-testing/tiny-random-sense-voice-small",
+        "convert_args": ["--trust-remote-code"],
+    },
     "Qwen2.5-0.5B-Instruct": {"name": "Qwen/Qwen2.5-0.5B-Instruct", "convert_args": ["--trust-remote-code"]},
     "Qwen2.5-0.5B-Instruct-GGUF": {
         "name": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
         "gguf_filename": "qwen2.5-0.5b-instruct-q4_0.gguf",
-        "convert_args": ['--trust-remote-code']
+        "convert_args": ["--trust-remote-code"],
     },
-    "Qwen2-0.5B-Instruct": {
-        "name": "Qwen/Qwen2-0.5B-Instruct",
-        "convert_args": ['--trust-remote-code']
-    },
+    "Qwen2-0.5B-Instruct": {"name": "Qwen/Qwen2-0.5B-Instruct", "convert_args": ["--trust-remote-code"]},
     "Qwen2-0.5B-Instruct-GGUF": {
         "name": "Qwen/Qwen2-0.5B-Instruct-GGUF",
         "gguf_filename": "qwen2-0_5b-instruct-q4_0.gguf",
-        "convert_args": ['--trust-remote-code']
+        "convert_args": ["--trust-remote-code"],
     },
-    "phi-1_5": {
-        "name": "microsoft/phi-1_5",
-        "convert_args": ['--trust-remote-code', '--weight-format', 'fp16']
-    },
-    "TinyStories-1M": {
-        "name": "roneneldan/TinyStories-1M",
-        "convert_args": ['--trust-remote-code']
-    },
+    "phi-1_5": {"name": "microsoft/phi-1_5", "convert_args": ["--trust-remote-code", "--weight-format", "fp16"]},
+    "TinyStories-1M": {"name": "roneneldan/TinyStories-1M", "convert_args": ["--trust-remote-code"]},
     "dreamlike-anime-1.0": {
         "name": "dreamlike-art/dreamlike-anime-1.0",
-        "convert_args": ['--trust-remote-code', '--weight-format', 'fp16', "--task", "stable-diffusion"]
+        "convert_args": ["--trust-remote-code", "--weight-format", "fp16", "--task", "stable-diffusion"],
     },
-    "LCM_Dreamshaper_v7-int8-ov": {
-        "name": "OpenVINO/LCM_Dreamshaper_v7-int8-ov",
-        "convert_args": []
-    },
+    "LCM_Dreamshaper_v7-int8-ov": {"name": "OpenVINO/LCM_Dreamshaper_v7-int8-ov", "convert_args": []},
     "llava-1.5-7b-hf": {
         "name": "llava-hf/llava-1.5-7b-hf",
-        "convert_args": ['--trust-remote-code', '--weight-format', 'fp16']
+        "convert_args": ["--trust-remote-code", "--weight-format", "fp16"],
     },
     "llava-v1.6-mistral-7b-hf": {
         "name": "llava-hf/llava-v1.6-mistral-7b-hf",
-        "convert_args": ['--trust-remote-code', '--weight-format', 'fp16']
+        "convert_args": ["--trust-remote-code", "--weight-format", "fp16"],
     },
     "tiny-random-minicpmv-2_6": {
         "name": "optimum-intel-internal-testing/tiny-random-minicpmv-2_6",
@@ -95,63 +82,65 @@ MODELS: Dict[str, Dict[str, Any]] = {
     },
     "tiny-random-phi3-vision": {
         "name": "optimum-intel-internal-testing/tiny-random-phi3-vision",
-        "convert_args": ['--trust-remote-code', "--task", "image-text-to-text"]
+        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
+    },
+    "tiny-random-molmo2": {
+        # Exported by genai-cli (optimum_cli_convert dispatches natively converted models to it).
+        "name": "optimum-intel-internal-testing/tiny-random-molmo2",
+        "convert_args": ["--trust-remote-code"],
     },
     "InternVL2-1B": {
         "name": "OpenGVLab/InternVL2-1B",
-        "convert_args": ['--trust-remote-code', '--weight-format', 'fp16']
+        "convert_args": ["--trust-remote-code", "--weight-format", "fp16"],
     },
     "Qwen2-VL-2B-Instruct": {
         "name": "Qwen/Qwen2-VL-2B-Instruct",
-        "convert_args": ['--trust-remote-code', '--weight-format', 'fp16']
+        "convert_args": ["--trust-remote-code", "--weight-format", "fp16"],
     },
-    "tiny-dummy-qwen2": {
-        "name": "fxmarty/tiny-dummy-qwen2",
-        "convert_args": ['--trust-remote-code']
-    },
+    "tiny-dummy-qwen2": {"name": "fxmarty/tiny-dummy-qwen2", "convert_args": ["--trust-remote-code"]},
     "tiny-random-qwen2": {
         "name": "fxmarty/tiny-dummy-qwen2",
-        "convert_args": ["--task", "text-generation-with-past", "--weight-format", "fp16"]
+        "convert_args": ["--task", "text-generation-with-past", "--weight-format", "fp16"],
     },
     "tiny-random-qwen2-int8": {
         "name": "fxmarty/tiny-dummy-qwen2",
-        "convert_args": ["--task", "text-generation-with-past", "--weight-format", "int8"]
+        "convert_args": ["--task", "text-generation-with-past", "--weight-format", "int8"],
     },
     "tiny-random-latent-consistency": {
         "name": "optimum-intel-internal-testing/tiny-random-latent-consistency",
-        "convert_args": ['--trust-remote-code', '--weight-format', 'fp16']
+        "convert_args": ["--trust-remote-code", "--weight-format", "fp16"],
     },
     "tiny-random-latent-consistency-lora": {
         "name": "katuni4ka/tiny-random-latent-consistency-lora",
-        "convert_args": []
+        "convert_args": [],
     },
     "tiny-random-llava": {
         "name": "optimum-intel-internal-testing/tiny-random-llava",
-        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"]
+        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
     },
     "tiny-random-qwen2vl": {
         "name": "optimum-intel-internal-testing/tiny-random-qwen2vl",
-        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"]
+        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
     },
-    "bge-small-en-v1.5": {
-        "name": "BAAI/bge-small-en-v1.5",
-        "convert_args": ["--trust-remote-code"]
-    },
+    "bge-small-en-v1.5": {"name": "BAAI/bge-small-en-v1.5", "convert_args": ["--trust-remote-code"]},
     "ms-marco-TinyBERT-L2-v2": {
         "name": "cross-encoder/ms-marco-TinyBERT-L2-v2",
         "convert_args": ["--trust-remote-code", "--task", "text-classification"],
+    },
+    # A short key: on Windows, the path of openvino_vision_embeddings_merger_model.xml in the converted model
+    # directory must not exceed MAX_PATH, otherwise the C++ sample doesn't find the file
+    "tr-minicpm-ocr-jev": {
+        "name": "optimum-intel-internal-testing/tiny-random-minicpm-ocr-jev",
+        "convert_args": ["--task", "text-classification"],
     },
     "Qwen3-Embedding-0.6B": {
         "name": "Qwen/Qwen3-Embedding-0.6B",
         "convert_args": ["--trust-remote-code", "--task", "feature-extraction"],
     },
-    "Qwen3-Reranker-0.6B": {
-        "name": "Qwen/Qwen3-Reranker-0.6B",
-        "convert_args": ["--trust-remote-code"]
-    },
+    "Qwen3-Reranker-0.6B": {"name": "Qwen/Qwen3-Reranker-0.6B", "convert_args": ["--trust-remote-code"]},
     "tiny-random-SpeechT5ForTextToSpeech": {
         "name": "hf-internal-testing/tiny-random-SpeechT5ForTextToSpeech",
-        "convert_args": ["--model-kwargs",  json.dumps({"vocoder": "fxmarty/speecht5-hifigan-tiny"})]
+        "convert_args": ["--model-kwargs", json.dumps({"vocoder": "fxmarty/speecht5-hifigan-tiny"})],
     },
     "tiny-random-qwen3-tts": {
         "name": "optimum-intel-internal-testing/tiny-random-qwen3-tts",
@@ -183,7 +172,7 @@ MODELS: Dict[str, Dict[str, Any]] = {
     },
     "tiny-random-llava-next-video": {
         "name": "optimum-intel-internal-testing/tiny-random-llava-next-video",
-        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"]
+        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
     },
     "tiny-random-ltx-video": {
         "name": "optimum-intel-internal-testing/tiny-random-ltx-video",
@@ -213,8 +202,16 @@ MODELS: Dict[str, Dict[str, Any]] = {
         "name": "optimum-intel-internal-testing/tiny-random-gemma4",
         "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
     },
+    "tiny-random-gemma4-unified-it": {
+        "name": "optimum-intel-internal-testing/tiny-random-gemma4-unified-it",
+        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
+    },
     "tiny-random-qwen3-omni": {
         "name": "optimum-intel-internal-testing/tiny-random-qwen3-omni",
+        "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
+    },
+    "tiny-random-lfm3-omni": {
+        "name": "optimum-intel-internal-testing/tiny-random-lfm3-omni",
         "convert_args": ["--trust-remote-code", "--task", "image-text-to-text"],
     },
     "tiny-random-qwen3-vl-embedding": {
@@ -327,7 +324,7 @@ def download_gguf_model(model: Dict[str, Any], model_path: str) -> None:
             )
         )
         logger.info(f"Downloaded GGUF model: {result.stdout}")
-    
+
     try:
         manager.execute(download_to_temp)
     except subprocess.CalledProcessError as error:
@@ -336,22 +333,16 @@ def download_gguf_model(model: Dict[str, Any], model_path: str) -> None:
 
 
 def optimum_cli_convert(model, model_path):
-    """Convert the model using optimum-cli."""
+    """Convert the model using optimum-cli, or genai-cli when it converts the model natively."""
     sub_env = os.environ.copy()
     model_name = model["name"]
     model_args = model["convert_args"]
     dest_path = Path(model_path)
-    
+
     manager = AtomicDownloadManager(dest_path)
-    
+
     def convert_to_temp(temp_path: Path) -> None:
-        command = [
-            "optimum-cli", "export", "openvino",
-            "--model", model_name, 
-            str(temp_path)
-        ]
-        if model_args:
-            command.extend(model_args)
+        command = export_command(model_name, temp_path, model_args or [])
         logger.info(f"Conversion command: {' '.join(command)}")
         retry_request(
             lambda: subprocess.run(
@@ -368,7 +359,7 @@ def optimum_cli_convert(model, model_path):
     try:
         manager.execute(convert_to_temp)
     except subprocess.CalledProcessError as error:
-        logger.error(f"optimum-cli returned {error.returncode}. Output:\n{error.output}")
+        logger.error(f"{error.cmd[0]} returned {error.returncode}. Output:\n{error.output}")
         raise
 
 
@@ -436,6 +427,7 @@ def convert_draft_model(request):
             logger.info(f"Removing cached model: {model_cache}")
             shutil.rmtree(model_cache)
 
+
 @pytest.fixture(scope="session")
 def download_model(request):
     """Fixture to download the model once for the session."""
@@ -444,9 +436,9 @@ def download_model(request):
     model_name = MODELS[model_id]["name"]
     model_cache = downloaded_models_dir / model_id
     model_path = model_cache / model_name
-    
+
     logger.info(f"Preparing model: {model_name}")
-    
+
     manager = AtomicDownloadManager(model_path)
 
     def download_to_temp(temp_path: Path) -> None:
@@ -545,6 +537,7 @@ def generate_test_content(request):
 
         from PIL import Image
         import numpy as np
+
         res = 28, 28
         lines = np.arange(res[0] * res[1] * 3, dtype=np.uint8) % 255
         lines = lines.reshape([*res, 3])

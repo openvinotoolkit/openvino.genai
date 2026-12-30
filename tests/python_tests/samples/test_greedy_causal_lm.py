@@ -1,11 +1,13 @@
 # Copyright (C) 2025-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import pytest
 import sys
 
 from conftest import logger, MODELS, SAMPLES_PY_DIR, SAMPLES_CPP_DIR, SAMPLES_C_DIR, SAMPLES_JS_DIR
 from test_utils import run_sample
+from utils.les_predictor import write_les_predictor
 from optimum.intel.utils.import_utils import is_transformers_version
 
 
@@ -92,3 +94,30 @@ class TestGreedyCausalLM:
             idx = cpp_predictions.find(ref)
             assert -1 != idx, f'Missing "{ref=}" from predictions'
             cpp_predictions = cpp_predictions[:idx] + cpp_predictions[idx + len(ref):]
+
+    @pytest.mark.llm
+    @pytest.mark.samples
+    @pytest.mark.parametrize("convert_model", ["tiny-random-qwen2"], indirect=True)
+    def test_sample_les_greedy_causal_lm(self, convert_model, tmp_path):
+        # LES is supported only on GPU. The samples take the device as a hidden last argument for this test: CPU reads
+        # the predictor and ignores it with a warning, so the LES samples generate the same text as greedy_causal_lm.
+        # The predictor does not need to match the model then.
+        predictor = write_les_predictor(tmp_path / "les_predictor.safetensors")
+        prompt = "Why is the Sun yellow?"
+        env = {**os.environ, "OPENVINO_LOG_LEVEL": "1"}  # shows the warning
+
+        cpp_sample = SAMPLES_CPP_DIR / "les_greedy_causal_lm"
+        cpp_result = run_sample([cpp_sample, convert_model, predictor, prompt, "50", "CPU"], env=env)
+        py_script = SAMPLES_PY_DIR / "text_generation/les_greedy_causal_lm.py"
+        py_result = run_sample([sys.executable, py_script, convert_model, predictor, prompt, "CPU"], env=env)
+        ref_result = run_sample([SAMPLES_CPP_DIR / "greedy_causal_lm", convert_model, prompt])
+
+        # the LES samples print the text, then a line with the performance metrics
+        def text(stdout):
+            warning = "[WARNING] LES predictor: device CPU does not support"
+            assert warning in stdout, "The sample should pass the predictor to the pipeline"
+            lines = [line for line in stdout.splitlines(keepends=True) if not line.startswith(warning)]
+            return "".join(lines).rsplit("\nTTFT ", 1)[0]
+
+        assert text(cpp_result.stdout) == ref_result.stdout, "Results should match"
+        assert text(py_result.stdout) == ref_result.stdout, "Results should match"

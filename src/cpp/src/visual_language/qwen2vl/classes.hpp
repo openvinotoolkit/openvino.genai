@@ -7,6 +7,7 @@
 
 #include "visual_language/vlm_config.hpp"
 
+#include "openvino/genai/lora_adapter.hpp"
 #include "visual_language/vision_encoder.hpp"
 #include "visual_language/inputs_embedder.hpp"
 #include "circular_buffer_queue.hpp"
@@ -16,17 +17,13 @@ namespace ov::genai {
 
 class VisionEncoderQwen2VL : public VisionEncoder {
 public:
-    explicit VisionEncoderQwen2VL(const std::filesystem::path& model_dir, const std::string& device, const ov::AnyMap properties);
-    explicit VisionEncoderQwen2VL(const ModelsMap& models_map, const std::filesystem::path& config_dir_path, const std::string& device, const ov::AnyMap properties);
-
+    explicit VisionEncoderQwen2VL(const VLMModelSource& source, const std::string& device, const ov::AnyMap properties);
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
     EncodedVideo encode_frames(const std::vector<ov::Tensor>& frames) override;
 
 protected:
     // Loads processor configuration while deferring model compilation to subclasses.
-    VisionEncoderQwen2VL(const std::filesystem::path& config_dir, ConfigOnlyTag);
-    VisionEncoderQwen2VL(const ModelsMap& models_map, const std::filesystem::path& config_dir, ConfigOnlyTag);
-
+    VisionEncoderQwen2VL(const VLMModelSource& source, ConfigOnlyTag);
     /**
      * @brief Encodes video frames by grouping them into chunks of config.temporal_patch_size adjacent frames
      * and saves results into the encoded_video struct.
@@ -60,20 +57,11 @@ private:
 
 class InputsEmbedderQwen2VL : public InputsEmbedder::IInputsEmbedder {
 public:
-    InputsEmbedderQwen2VL(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config);
-
-    InputsEmbedderQwen2VL(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer, 
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderQwen2VL(const VLMConfig& vlm_config,
+                          const VLMModelSource& source,
+                          const Tokenizer& tokenizer,
+                          const std::string& device,
+                          const ov::AnyMap device_config);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) override;
     ov::Tensor get_inputs_embeds(const std::string& prompt,
@@ -96,7 +84,7 @@ public:
 
     std::pair<ov::Tensor, std::optional<int64_t>> get_generation_phase_position_ids(const size_t inputs_embeds_size, const size_t history_size, int64_t rope_delta) override;
 
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
     std::string get_last_pruned_prompt(const std::string& original_prompt) const override;
 
@@ -117,6 +105,9 @@ public:
         const std::vector<EncodedImage>& images,
         const std::vector<EncodedVideo>& videos) const override;
 
+    void set_adapters(const std::optional<AdapterConfig>& adapters) override;
+    std::optional<std::string> get_lora_tensor_prefix() const override;
+
 protected:
     // Chat template hardcodes char sequence instead of referring to tag values, so NATIVE_TAG is hardcoded as well.
     inline static const std::string NATIVE_TAG = "<|vision_start|><|image_pad|><|vision_end|>";
@@ -136,7 +127,24 @@ protected:
 
     bool m_with_cu_seqlens_input = false;
 
-    virtual void expand_video_tags_in_prompt(
+    // Patches the merger sub-model with LoRA adapters. Kept alive because in the dynamic modes the adapter weights
+    // live in the infer request state and have to be uploaded into every request taken from the pool.
+    std::optional<AdapterController> m_vision_adapter_controller;
+    // Adapters requested for the next generation, forwarded from the pipeline generation config.
+    std::optional<AdapterConfig> m_vision_adapters;
+    std::optional<std::string> m_lora_tensor_prefix;
+
+    void init_vision_lora(const std::shared_ptr<ov::Model>& merger,
+                          const std::string& device,
+                          const ov::AnyMap& properties);
+
+    // Uploads the LoRA state into a merger infer request taken from the pool. Does nothing in the static modes,
+    // where the adapter weights are already baked into the compiled model.
+    void apply_vision_adapters(ov::InferRequest& request);
+
+    virtual std::string get_expanded_video_tag(const EncodedVideo& encoded_video) const;
+
+    void expand_video_tags_in_prompt(
         std::string& unified_prompt,
         const std::vector<EncodedVideo>& encoded_videos,
         const std::vector<size_t>& videos_sequence,
@@ -185,6 +193,9 @@ protected:
 namespace qwen2_vl_utils {
 
 ImageSize smart_resize(size_t height, size_t width, size_t factor, size_t min_pixels, size_t max_pixels);
+    
+std::array<size_t, 3> get_grid_thw(const EncodedImage& encoded_image);
+std::array<size_t, 3> get_grid_thw(const EncodedVideo& encoded_video);
 
 ov::Tensor reshape_image_patches(
     const ov::Tensor& patches,

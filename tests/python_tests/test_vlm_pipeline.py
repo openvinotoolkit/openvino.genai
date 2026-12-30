@@ -32,6 +32,7 @@ import utils.patch_pyav_for_servercore as patch_pyav_for_servercore
 patch_pyav_for_servercore.install_av_stub_module_for_windows()
 
 import inspect
+import io
 import json
 import shutil
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from optimum.intel.utils.import_utils import is_optimum_version
 from huggingface_hub import snapshot_download
 from openvino_genai import (
     VLMPipeline,
+    Tokenizer,
     GenerationConfig,
     SchedulerConfig,
     ContinuousBatchingPipeline,
@@ -71,6 +73,7 @@ from utils.generation_config import (
 )
 from utils.constants import get_ov_cache_converted_models_dir
 from utils.atomic_download import AtomicDownloadManager
+from utils.export import export_with_genai_cli, native_genai_cli_model_type
 from utils.media_tags import ModalityType, get_media_inputs_kwargs, get_universal_tag
 from utils.custom_op import assert_ir_contains_op_type, get_extension_model, get_extension_lib_path, CustomAdd
 from utils.hugging_face import download_and_convert_model
@@ -141,11 +144,23 @@ PROMPTS: list[str] = [
     "Describe the image"
 ]
 
+MODEL_GEMMA = "optimum-intel-internal-testing/tiny-random-gemma3"
+MODEL_GEMMA3N = "optimum-intel-internal-testing/tiny-random-gemma3n"
+MODEL_QWEN3_OMNI = "optimum-intel-internal-testing/tiny-random-qwen3-omni"
+MODEL_QWEN35_MTP = "optimum-intel-internal-testing/tiny-random-qwen3.5-mtp"
+MODEL_QWEN38_FLASH_NEXT = "optimum-intel-internal-testing/tiny-random-qwen38-flash-next"
+MODEL_QWEN4 = "optimum-intel-internal-testing/tiny-random-qwen4"
+MODEL_QWEN4_MOE = "optimum-intel-internal-testing/tiny-random-qwen4-moe"
+MODEL_MINICPMV4_6 = "optimum-intel-internal-testing/tiny-random-minicpmv4_6"
+MODEL_DEEPSEEK_OCR2 = "optimum-intel-internal-testing/tiny-random-deepseek-ocr-2"
+MODEL_MOLMO2 = "optimum-intel-internal-testing/tiny-random-molmo2"
+
 VIDEO_MODEL_IDS: list[str] = []
 if is_transformers_version("<", "5.0"):
     # llava_next_video is not supported yet by optimum-intel 423b423 with transformers 5.0
     # qwen3_vl fails with error: "Eltwise shape infer input shapes dim index: 1 mismatch", CVS-186059
     VIDEO_MODEL_IDS = [
+        "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5",
         "optimum-intel-internal-testing/tiny-random-llava-next-video",
         "optimum-intel-internal-testing/tiny-random-qwen3-vl",
         VIDEOCHAT_FLASH_QWEN_MODEL_ID,
@@ -160,13 +175,15 @@ else:
         "optimum-intel-internal-testing/tiny-random-gemma4-moe",
         "optimum-intel-internal-testing/tiny-random-gemma4-unified-it",
         "optimum-intel-internal-testing/tiny-random-gemma4-31B",
+        "optimum-intel-internal-testing/tiny-random-minicpmv47",
+        MODEL_QWEN38_FLASH_NEXT,
+        MODEL_QWEN4,
+        MODEL_QWEN4_MOE,
     ]
-
-MODEL_GEMMA = "optimum-intel-internal-testing/tiny-random-gemma3"
-MODEL_GEMMA3N = "optimum-intel-internal-testing/tiny-random-gemma3n"
-MODEL_QWEN3_OMNI = "optimum-intel-internal-testing/tiny-random-qwen3-omni"
-MODEL_QWEN35_MTP = "optimum-intel-internal-testing/tiny-random-qwen3.5-mtp"
-MODEL_DEEPSEEK_OCR2 = "optimum-intel-internal-testing/tiny-random-deepseek-ocr-2"
+# Models genai-cli exports natively: genai-cli provides the transformers version each of them needs (molmo2
+# remote code requires 4.57.x), so they are tested with any installed transformers.
+GENAI_CLI_NATIVE_MODEL_IDS = [MODEL_MOLMO2]
+VIDEO_MODEL_IDS.append(MODEL_MOLMO2)
 
 AUDIO_INPUT_SUPPORTED_MODELS = [
     "optimum-intel-internal-testing/tiny-random-gemma4",
@@ -180,8 +197,8 @@ if is_transformers_version("<", "5.0"):
     # MiniCPM-o-2_6 maximum supported version of transformers is 4.51.3
     MODEL_IDS = [
         "optimum-intel-internal-testing/tiny-random-minicpmv-2_6",
-        "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5",
         "optimum-intel-internal-testing/tiny-random-internvl2",
+        "optimum-intel-internal-testing/tiny-random-internvl3_5",
         "optimum-intel-internal-testing/tiny-random-llava",
         "optimum-intel-internal-testing/tiny-random-llava-next",
         "optimum-intel-internal-testing/tiny-random-gemma3",
@@ -194,10 +211,16 @@ else:
         "optimum-intel-internal-testing/tiny-random-phi3-vision",
         "optimum-intel-internal-testing/tiny-random-phi-4-multimodal",
         "qnguyen3/nanoLLaVA",
+        MODEL_MINICPMV4_6,
         MODEL_DEEPSEEK_OCR2,
+        "optimum-intel-internal-testing/tiny-random-mistral3",
         *VIDEO_MODEL_IDS,
     ]
-
+MODEL_IDS += [model_id for model_id in GENAI_CLI_NATIVE_MODEL_IDS if model_id not in MODEL_IDS]
+# optimum-intel cannot export these models yet, so there is no optimum-intel reference to compare with.
+OPTIMUM_INTEL_UNSUPPORTED_MODEL_IDS = {
+    MODEL_MOLMO2,  # huggingface/optimum-intel#1950
+}
 
 ADD_REQUEST_MODEL_IDS = [
     MODEL_IDS[0],
@@ -212,13 +235,19 @@ IMAGE_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
     "optimum-intel-internal-testing/tiny-random-qwen2.5-vl": lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-qwen3.5": lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
+    MODEL_QWEN38_FLASH_NEXT: lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
+    MODEL_QWEN4: lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
+    MODEL_QWEN4_MOE: lambda idx: "<|vision_start|><|image_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-gemma3": lambda idx: "<start_of_image>",
     MODEL_GEMMA3N: lambda idx: "<image_soft_token>",
+    "optimum-intel-internal-testing/tiny-random-mistral3": lambda idx: "[IMG]",
     "optimum-intel-internal-testing/tiny-random-internvl2": lambda idx: "<image>\n",
+    "optimum-intel-internal-testing/tiny-random-internvl3_5": lambda idx: "<image>\n",
     MODEL_DEEPSEEK_OCR2: lambda idx: "<image>",
     "optimum-intel-internal-testing/tiny-random-minicpmv-2_6": lambda idx: "<image>./</image>\n",
     "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5": lambda idx: "<image>./</image>\n",
     "optimum-intel-internal-testing/tiny-random-MiniCPM-o-2_6": lambda idx: "<image>./</image>\n",
+    "optimum-intel-internal-testing/tiny-random-minicpmv47": lambda idx: "<image>./</image>\n",
     "optimum-intel-internal-testing/tiny-random-phi3-vision": lambda idx: f"<|image_{idx + 1}|>\n",
     "optimum-intel-internal-testing/tiny-random-llava-next-video": lambda idx: "<image>\n",
     "optimum-intel-internal-testing/tiny-random-gemma4": lambda idx: "<|image|>",
@@ -226,40 +255,56 @@ IMAGE_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
     "optimum-intel-internal-testing/tiny-random-gemma4-unified-it": lambda idx: "<|image|>",
     "optimum-intel-internal-testing/tiny-random-gemma4-31B": lambda idx: "<|image|>",
     "optimum-intel-internal-testing/tiny-random-muse-glimmer": lambda idx: "<|image|>",
+    MODEL_MOLMO2: lambda idx: "<|image|>",
     "qnguyen3/nanoLLaVA": lambda idx: "<image>\n",
+    MODEL_MINICPMV4_6: lambda idx: "<|image_pad|>",
     VIDEOCHAT_FLASH_QWEN_MODEL_ID: lambda idx: f"<|image_{idx + 1}|>\n",
 }
 
 
 VIDEO_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
+    "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5": lambda idx: "<image>./</image>\n",
     "optimum-intel-internal-testing/tiny-random-llava-next-video": lambda idx: "<video>",
     "optimum-intel-internal-testing/tiny-random-qwen2vl": lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-qwen2.5-vl": lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-qwen3.5": lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
+    MODEL_QWEN38_FLASH_NEXT: lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
+    MODEL_QWEN4: lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
+    MODEL_QWEN4_MOE: lambda idx: "<|vision_start|><|video_pad|><|vision_end|>",
     "optimum-intel-internal-testing/tiny-random-gemma4": lambda idx: "<|video|>",
     "optimum-intel-internal-testing/tiny-random-gemma4-moe": lambda idx: "<|video|>",
     "optimum-intel-internal-testing/tiny-random-gemma4-unified-it": lambda idx: "<|video|>",
     "optimum-intel-internal-testing/tiny-random-gemma4-31B": lambda idx: "<|video|>",
     "optimum-intel-internal-testing/tiny-random-muse-glimmer": lambda idx: "<|video|>",
     VIDEOCHAT_FLASH_QWEN_MODEL_ID: lambda idx: f"<|image_{idx + 1}|>\n",
+    "optimum-intel-internal-testing/tiny-random-minicpmv47": lambda idx: "<video>./</video>\n",
+    MODEL_MOLMO2: lambda idx: "<|video|>",
 }
 
 
 RESOLUTION_BY_MODEL: dict[str, int | None] = {
     "optimum-intel-internal-testing/tiny-random-gemma3": 32,
+    "optimum-intel-internal-testing/tiny-random-mistral3": 32,
     "qnguyen3/nanoLLaVA": 384,
+    MODEL_MINICPMV4_6: 448,
     "optimum-intel-internal-testing/tiny-random-llava-next-video": 336,
     "optimum-intel-internal-testing/tiny-random-MiniCPM-o-2_6": 448,
     "optimum-intel-internal-testing/tiny-random-qwen2vl": 336,
     "optimum-intel-internal-testing/tiny-random-qwen2.5-vl": 336,
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": 256,
     "optimum-intel-internal-testing/tiny-random-qwen3.5": 256,
+    MODEL_QWEN38_FLASH_NEXT: 256,
+    MODEL_QWEN4: 256,
+    MODEL_QWEN4_MOE: 256,
 }
 
 
 RESOLUTION_BY_VIDEO_MODEL: dict[str, int | None] = {
     "optimum-intel-internal-testing/tiny-random-llava-next-video": 32,
+    MODEL_QWEN38_FLASH_NEXT: 64,
+    MODEL_QWEN4: 64,
+    MODEL_QWEN4_MOE: 64,
 }
 
 
@@ -286,6 +331,7 @@ TEST_IMAGE_URLS = {
 
 NPU_UNSUPPORTED_MODELS = {
     "optimum-intel-internal-testing/tiny-random-internvl2",
+    "optimum-intel-internal-testing/tiny-random-internvl3_5",
     MODEL_GEMMA3N,
     VIDEOCHAT_FLASH_QWEN_MODEL_ID,
     "optimum-intel-internal-testing/tiny-random-gemma4",
@@ -323,6 +369,10 @@ def _maybe_skip_unsupported_model_export(model_id: str) -> None:
         pytest.skip(
             "ValueError: The current version of Transformers does not allow for the export of the model. Maximum supported version is 4.51.3"
         )
+    if "minicpmv47" in model_id and is_transformers_version("<", "5.18.0"):
+        pytest.skip(
+            "ValueError: The current version of Transformers does not allow for the export of the model. Minimum supported version is 5.18.0"
+        )
     if "qwen3-vl" in model_id and is_transformers_version("<", "4.57.0"):
         pytest.skip(
             "ValueError: The current version of Transformers does not allow for the export of the model. Minimum required is 4.57.0."
@@ -337,6 +387,14 @@ def _maybe_skip_unsupported_model_export(model_id: str) -> None:
     } and is_transformers_version("<", "5.2.0"):
         pytest.skip(
             "ValueError: The current version of Transformers does not allow for the export of the model. Minimum required is 5.2.0."
+        )
+    if model_id in [
+        MODEL_QWEN38_FLASH_NEXT,
+        MODEL_QWEN4,
+        MODEL_QWEN4_MOE,
+    ] and is_transformers_version("<", "5.26.0"):
+        pytest.skip(
+            "ValueError: The current version of Transformers does not allow for the export of Qwen38-Flash-Next and Qwen4. Minimum required is 5.26.0."
         )
     if model_id == "optimum-intel-internal-testing/tiny-random-muse-glimmer" and is_transformers_version("<", "5.15.0"):
         pytest.skip(
@@ -364,6 +422,10 @@ def _maybe_skip_unsupported_model_export(model_id: str) -> None:
     if model_id == MODEL_DEEPSEEK_OCR2 and is_transformers_version("<", "5.11.0"):
         pytest.skip(
             "ValueError: The current version of Transformers does not allow for the export of DeepSeek-OCR-2. Minimum required is 5.11.0."
+        )
+    if model_id == MODEL_MINICPMV4_6 and is_transformers_version("<", "5.7.0"):
+        pytest.skip(
+            "ValueError: The current version of Transformers does not allow for the export of MiniCPM-V-4.6. Minimum required is 5.7.0."
         )
     if _is_videochat_flash_qwen_model(model_id) and not is_optimum_intel_version_for_videochat_flash_qwen():
         pytest.skip("ValueError: The current version of optimum-intel does not support videochat_flash_qwen")
@@ -437,15 +499,36 @@ def _get_ov_model(model_id: str) -> str:
         return model_dir
 
     def convert_to_temp(temp_dir: Path) -> None:
-        model_cached = snapshot_download(model_id)  # required to avoid HF rate limits
+        tokenizer = None
+        model_cached = retry_request(lambda: snapshot_download(model_id))
+        if native_genai_cli_model_type(model_cached) is not None:
+            # genai-cli converts the model natively (IRs, tokenizers and processor files) with the transformers
+            # version it pins, so the installed transformers and optimum-intel are not involved.
+            export_with_genai_cli(model_cached, temp_dir, ["--trust-remote-code"])
+            return
         align_with_optimum_cli = {"padding_side": "left", "truncation_side": "left"}
-        processor = retry_request(
-            lambda: transformers.AutoProcessor.from_pretrained(
-                model_cached,
-                trust_remote_code=True,
-                **align_with_optimum_cli,
+        model_config = transformers.AutoConfig.from_pretrained(model_cached, trust_remote_code=True)
+        # processor_config.json of remote-code InternVL (internvl_chat) checkpoints may reference transformers
+        # InternVLProcessor, which requires tokenizer attributes (start_image_token) that the remote-code tokenizer
+        # does not define. Load the tokenizer instead, the image processor is loaded separately below.
+        if model_config.model_type == "internvl_chat":
+            # InternVLProcessor can require token attributes missing from the remote-code tokenizer.
+            tokenizer = retry_request(
+                lambda: transformers.AutoTokenizer.from_pretrained(
+                    model_cached,
+                    trust_remote_code=True,
+                    **align_with_optimum_cli,
+                )
             )
-        )
+            processor = transformers.AutoImageProcessor.from_pretrained(model_cached, trust_remote_code=True)
+        else:
+            processor = retry_request(
+                lambda: transformers.AutoProcessor.from_pretrained(
+                    model_cached,
+                    trust_remote_code=True,
+                    **align_with_optimum_cli,
+                )
+            )
         model = retry_request(
             lambda: OVModelForVisualCausalLM.from_pretrained(
                 model_cached,
@@ -457,6 +540,7 @@ def _get_ov_model(model_id: str) -> str:
                     "optimum-intel-internal-testing/tiny-random-minicpmv-2_6",
                     "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5",
                     "optimum-intel-internal-testing/tiny-random-internvl2",
+                    "optimum-intel-internal-testing/tiny-random-internvl3_5",
                     "optimum-intel-internal-testing/tiny-random-phi3-vision",
                     "optimum-intel-internal-testing/tiny-random-phi-4-multimodal",
                     "qnguyen3/nanoLLaVA",
@@ -467,11 +551,7 @@ def _get_ov_model(model_id: str) -> str:
         )
         if model.config.model_type == "llava-qwen2" or _is_videochat_flash_qwen_model(model_id):
             tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
-        # For tiny-random-internvl2 processor is actually tokenizer
-        elif isinstance(processor, transformers.Qwen2TokenizerFast):
-            tokenizer = processor
-            processor = transformers.AutoImageProcessor.from_pretrained(model_cached, trust_remote_code=True)
-        else:
+        if tokenizer is None:
             tokenizer = processor.tokenizer
             if tokenizer.chat_template is None:
                 tokenizer.chat_template = processor.chat_template
@@ -510,6 +590,9 @@ def _get_ov_model(model_id: str) -> str:
                 pass
 
         processor.save_pretrained(temp_dir)
+        if model.config.model_type == "mistral3":
+            # Align with optimum-cli: HF repo nests image processor settings in processor_config.json only.
+            processor.image_processor.save_pretrained(temp_dir)
         model.save_pretrained(temp_dir)
 
     manager.execute(convert_to_temp)
@@ -698,8 +781,9 @@ parametrize_one_model_npu = _parametrize_npu_models(
 
 
 @pytest.fixture(scope="module")
-def ov_continuous_batching_pipe() -> ContinuousBatchingPipeline:
-    models_path = _get_ov_model(MODEL_IDS[0])
+def ov_continuous_batching_pipe(request: pytest.FixtureRequest) -> ContinuousBatchingPipeline:
+    model_id = getattr(request, "param", MODEL_IDS[0])
+    models_path = _get_ov_model(model_id)
     return ContinuousBatchingPipeline(models_path, SchedulerConfig(), "CPU")
 
 
@@ -725,13 +809,15 @@ def from_cache_or_download(pytestconfig: pytest.Config, link: str, file_name: st
             image_path = pytestconfig.cache.mkdir("images") / file_name
         except AttributeError:
             # Cache is disabled with -p no:cacheprovider
-            return download_image(link)
-        if image_path.exists():
-            image: PIL.Image = PIL.Image.open(image_path)
-        else:
+            image_buffer = io.BytesIO()
+            image_format = PIL.Image.registered_extensions()[Path(file_name).suffix.lower()]
+            download_image(link).save(image_buffer, format=image_format)
+            image_buffer.seek(0)
+            return PIL.Image.open(image_buffer)
+        if not image_path.exists():
             image = download_image(link)
             image.save(image_path)
-        return image
+        return PIL.Image.open(image_path)
     return retry(implementation, PIL.UnidentifiedImageError)
 
 
@@ -850,11 +936,9 @@ SINGLE_IMAGE_ONLY_MODELS = {
 }
 
 
-@pytest.mark.transformers_dependent(
-    reason="minicpmv, internvl_chat, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
-)
-@parametrize_all_models
-def test_vlm_pipeline(ov_pipe_model: VlmModelInfo, test_images: list[openvino.Tensor]):
+def run_vlm_pipeline(
+    ov_pipe_model: VlmModelInfo, test_images: list[openvino.Tensor], *, prompt=PROMPTS[0], generation_config=None
+):
     if ov_pipe_model.model_id in SINGLE_IMAGE_ONLY_MODELS and len(test_images) != 1:
         pytest.skip("Model supports single image input only")
     ov_pipe = ov_pipe_model.pipeline
@@ -864,15 +948,28 @@ def test_vlm_pipeline(ov_pipe_model: VlmModelInfo, test_images: list[openvino.Te
         result_from_streamer.append(word)
         return False
 
-    generation_config = _setup_generation_config(ov_pipe, prompt_lookup=ov_pipe_model.prompt_lookup)
+    if generation_config is None:
+        generation_config = _setup_generation_config(
+            ov_pipe, do_sample=False, prompt_lookup=ov_pipe_model.prompt_lookup
+        )
 
     res = ov_pipe.generate(
-        PROMPTS[0],
+        prompt,
         images=test_images,
         generation_config=generation_config,
         streamer=streamer,
     )
     assert res.texts[0] == "".join(result_from_streamer)
+
+    return res
+
+
+@pytest.mark.transformers_dependent(
+    reason="minicpmv, internvl_chat, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
+)
+@parametrize_all_models
+def test_vlm_pipeline(ov_pipe_model: VlmModelInfo, test_images: list[openvino.Tensor]):
+    run_vlm_pipeline(ov_pipe_model, test_images)
 
 
 @parametrize_one_model_sdpa
@@ -1187,87 +1284,63 @@ def test_vlm_pipeline_chat(
         result_from_streamer.append(word)
         return False
 
-    generation_config = _setup_generation_config(ov_pipe, prompt_lookup=ov_pipe_model.prompt_lookup)
-
-    ov_pipe.start_chat(system_message)
-
-    images = iteration_images[0]
-
-    result_from_streamer = []
-    res = ov_pipe.generate(
-        PROMPTS[0],
-        images=images,
-        generation_config=generation_config,
-        streamer=streamer,
-    )
-    assert res.texts[0] == "".join(result_from_streamer)
-
-    for image_set in iteration_images[1:]:
-        result_from_streamer = []
-        res = ov_pipe.generate(
-            PROMPTS[1],
-            images=image_set,
-            generation_config=generation_config,
-            streamer=streamer,
-        )
-        assert res.texts[0] == "".join(result_from_streamer)
-
-    ov_pipe.finish_chat()
-
-
-@parametrize_all_models
-@pytest.mark.transformers_dependent(
-    reason="minicpmv, internvl_chat, minicpmo is not supported by transformers>=v5; gemma3, llava-next, llava - CVS-186059"
-)
-def test_vlm_pipeline_start_chat_vs_chat_history(
-    ov_pipe_model: VlmModelInfo,
-    iteration_images: list[list[PIL.Image]],
-):
-    if ov_pipe_model.model_id in MODELS_WITHOUT_CHAT_TEMPLATE:
-        pytest.skip("Model has no chat template")
-    ov_pipe = ov_pipe_model.pipeline
-
     generation_config = _setup_generation_config(ov_pipe, do_sample=False, prompt_lookup=ov_pipe_model.prompt_lookup)
+
+    history = ChatHistory()
+    if system_message:
+        history.append({"role": "system", "content": system_message})
 
     prompts_with_images = [
         (PROMPTS[0], iteration_images[0]),
         *[(PROMPTS[1], image_set) for image_set in iteration_images[1:]],
     ]
-
-    # Collect chat_history results
-    answers_chat_history = []
-    history = ChatHistory()
     for prompt, images in prompts_with_images:
+        result_from_streamer = []
         history.append({"role": "user", "content": prompt})
         messages_before = history.get_messages()
         res = ov_pipe.generate(
             history,
             images=images,
             generation_config=generation_config,
+            streamer=streamer,
         )
-        messages_after = history.get_messages()
-        assert messages_before == messages_after, "ChatHistory messages should not be mutated after generate."
-        answer = res.texts[0]
-        history.append({"role": "assistant", "content": answer})
-        answers_chat_history.append(answer)
+        assert history.get_messages() == messages_before, "ChatHistory messages should not be mutated after generate."
+        assert res.texts[0] == "".join(result_from_streamer)
+        history.append({"role": "assistant", "content": res.texts[0]})
 
-    # Collect start_chat results
-    answers_start_chat = []
-    ov_pipe.start_chat()
-    for prompt, images in prompts_with_images:
-        res = ov_pipe.generate(
-            prompt,
-            images=images,
-            generation_config=generation_config,
-        )
-        answers_start_chat.append(res.texts[0])
-    ov_pipe.finish_chat()
 
-    for i, (answer_start_chat, answer_chat_history) in enumerate(zip(answers_start_chat, answers_chat_history)):
-        assert answer_start_chat == answer_chat_history, (
-            f"Answer {i} does not match!\n"
-            f"answer_start_chat: {answer_start_chat}\n"
-            f"answer_chat_history: {answer_chat_history}"
+@pytest.mark.skipif(
+    is_transformers_version(">=", "5.0"),
+    reason="MiniCPM-V-4.5 requires Transformers 4.x; CVS-186059",
+)
+@pytest.mark.transformers_dependent(reason="MiniCPM-V-4.5 requires Transformers 4.x; CVS-186059")
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [("optimum-intel-internal-testing/tiny-random-minicpm-v-4_5", backend) for backend in ATTENTION_BACKEND],
+    ids=lambda item: f"{item[0]}/{item[1]}",
+    indirect=["ov_pipe_model"],
+)
+@pytest.mark.parametrize(
+    "query_num,error",
+    [
+        (0, "MiniCPM query_num must be positive, got 0"),
+        (128, "Unexpected MiniCPM video group feature size: expected 16384, got 8192"),
+    ],
+)
+def test_minicpm_invalid_query_num(ov_pipe_model: VlmModelInfo, query_num: int, error: str, tmp_path: Path):
+    model_path = tmp_path / "minicpm_invalid_query_num"
+    shutil.copytree(_get_ov_model(ov_pipe_model.model_id), model_path)
+    config_path = model_path / "config.json"
+    model_config = json.loads(config_path.read_text(encoding="utf-8"))
+    model_config["query_num"] = query_num
+    config_path.write_text(json.dumps(model_config), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match=error):
+        pipeline = VLMPipeline(model_path, "CPU", ATTENTION_BACKEND=ov_pipe_model.ov_backend)
+        pipeline.generate(
+            "Describe",
+            videos=[openvino.Tensor(np.zeros((1, 32, 32, 3), dtype=np.uint8))],
+            generation_config=GenerationConfig(max_new_tokens=1),
         )
 
 
@@ -1338,9 +1411,22 @@ def test_vlm_pipeline_chat_history_multipart_content(
         )
 
 
-def finish_chat(ov_pipe_model: VlmModelInfo):
-    # Clear chat state left by ChatHistory on the shared pipeline.
-    ov_pipe_model.pipeline.finish_chat()
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [("optimum-intel-internal-testing/tiny-random-qwen2.5-vl", backend) for backend in ATTENTION_BACKEND],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
+def test_vlm_pipeline_string_generate_after_chat_history(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+    ov_pipe = ov_pipe_model.pipeline
+    generation_config = _setup_generation_config(ov_pipe, max_new_tokens=20, do_sample=False)
+
+    expected = ov_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=generation_config)
+    history = ChatHistory([{"role": "user", "content": PROMPTS[1]}])
+    ov_pipe.generate(history, images=[cat_tensor], generation_config=generation_config)
+    actual = ov_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=generation_config)
+
+    assert actual.texts == expected.texts
 
 
 @parametrize_audio_models
@@ -1360,7 +1446,6 @@ def test_vlm_pipeline_audio_chat_history(
         generation_config=generation_config,
     )
     assert history.get_messages() == messages_before
-    finish_chat(ov_pipe_model)
 
 
 @parametrize_audio_models
@@ -1377,7 +1462,6 @@ def test_vlm_pipeline_implicit_audio_placement(
     explicit_result = ov_pipe.generate(prompt + "<|audio|>", audios=audios, generation_config=generation_config)
 
     assert implicit_result.texts == explicit_result.texts
-    finish_chat(ov_pipe_model)
 
 
 @parametrize_audio_models
@@ -1402,7 +1486,6 @@ def test_vlm_pipeline_audio_placeholder_count(
             audios=[synthetic_audio_tensor] * audio_count,
             do_sample=False,
         )
-    finish_chat(ov_pipe_model)
 
 
 @pytest.fixture(scope="module", params=[
@@ -1441,19 +1524,21 @@ def test_vlm_pipeline_chat_npu(ov_npu_pipe_model: VlmModelInfo, system_message, 
         generation_config.max_new_tokens = 30
         generation_config.set_eos_token_id(ov_pipe.get_tokenizer().get_eos_token_id())
 
-        ov_pipe.start_chat(system_message)
+        history = ChatHistory()
+        if system_message:
+            history.append({"role": "system", "content": system_message})
 
         for i, image_set in enumerate(iteration_images):
             result_from_streamer = []
+            history.append({"role": "user", "content": PROMPTS[i % len(PROMPTS)]})
             res = ov_pipe.generate(
-                PROMPTS[i % len(PROMPTS)],
+                history,
                 images=image_set,
                 generation_config=generation_config,
                 streamer=streamer,
             )
             assert res.texts[0] == "".join(result_from_streamer)
-
-        ov_pipe.finish_chat()
+            history.append({"role": "assistant", "content": res.texts[0]})
 
     npu_pipe = ov_npu_pipe_model.pipeline
 
@@ -1486,36 +1571,28 @@ def test_vlm_pipeline_chat_with_video(
         generation_config.num_assistant_tokens = 5
         generation_config.max_ngram_size = 3
 
-    ov_pipe.start_chat(system_message)
+    history = ChatHistory()
+    if system_message:
+        history.append({"role": "system", "content": system_message})
     iteration_images = iteration_images_and_videos[0]
     iteration_videos = iteration_images_and_videos[1]
 
-    images = iteration_images[0]
-    videos = iteration_videos[0]
-
-    result_from_streamer = []
-    res = ov_pipe.generate(
-        PROMPTS[0],
-        images=images,
-        videos=videos,
-        generation_config=generation_config,
-        streamer=streamer,
-    )
-    assert res.texts[0] == "".join(result_from_streamer)
-
-    for idx, image_set in enumerate(iteration_images[1:]):
+    prompts_with_media = [
+        (PROMPTS[0], iteration_images[0], iteration_videos[0]),
+        *[(PROMPTS[1], image_set, iteration_videos[idx]) for idx, image_set in enumerate(iteration_images[1:])],
+    ]
+    for prompt, images, videos in prompts_with_media:
         result_from_streamer = []
-        videos = iteration_videos[idx]
+        history.append({"role": "user", "content": prompt})
         res = ov_pipe.generate(
-            PROMPTS[1],
-            images=image_set,
+            history,
+            images=images,
             videos=videos,
             generation_config=generation_config,
             streamer=streamer,
         )
         assert res.texts[0] == "".join(result_from_streamer)
-
-    ov_pipe.finish_chat()
+        history.append({"role": "assistant", "content": res.texts[0]})
 
 
 @parametrize_one_model_backends
@@ -1633,6 +1710,43 @@ def test_perf_metrics(
     assert len(vlm_raw_metrics.per_image_slice_counts) > 0
     assert all(count > 0 for count in vlm_raw_metrics.per_image_slice_counts)
     assert perf_metrics.get_total_image_slice_count() == sum(vlm_raw_metrics.per_image_slice_counts)
+
+
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [("optimum-intel-internal-testing/tiny-random-mistral3", backend) for backend in ATTENTION_BACKEND],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
+def test_perf_metrics_accumulation(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+    ov_pipe = ov_pipe_model.pipeline
+    config = GenerationConfig(max_new_tokens=DEFAULT_MAX_NEW_TOKENS)
+    first = ov_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=config).perf_metrics
+    second = ov_pipe.generate(PROMPTS[0], images=[cat_tensor, cat_tensor], generation_config=config).perf_metrics
+
+    raw_metrics_names = (
+        "prepare_embeddings_durations",
+        "vision_encoding_durations",
+        "text_embedding_durations",
+        "per_image_slice_counts",
+    )
+    expected = {
+        name: getattr(first.vlm_raw_metrics, name) + getattr(second.vlm_raw_metrics, name) for name in raw_metrics_names
+    }
+    expected_slice_count = first.get_total_image_slice_count() + second.get_total_image_slice_count()
+
+    accumulated = first + second
+    accumulated_in_place = first
+    accumulated_in_place += second
+
+    for metrics in (accumulated, accumulated_in_place):
+        assert type(metrics) is type(second)
+        assert len(metrics.raw_metrics.generate_durations) == 2
+        for name in raw_metrics_names:
+            assert getattr(metrics.vlm_raw_metrics, name) == expected[name]
+        prepare_embeddings_durations = np.array(expected["prepare_embeddings_durations"]) / 1000
+        assert np.allclose(metrics.get_prepare_embeddings_duration().mean, np.mean(prepare_embeddings_durations))
+        assert metrics.get_total_image_slice_count() == expected_slice_count
 
 
 @pytest.mark.transformers_dependent(
@@ -1776,96 +1890,37 @@ def test_vlm_pipeline_chat_streamer_cancel_second_generate(
         video = request.getfixturevalue("synthetic_video_32x32_tensor")
         images_and_videos["videos"] = video
 
-    results_with_cancel = ""
-    ov_pipe.start_chat()
-    results_with_cancel += ov_pipe.generate(
-        callback_questions[0], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    # doesn't add to results_with_cancel as it should be completely removed from the history
-    ov_pipe.generate(
-        callback_questions[1],
+    def run_reference() -> str:
+        history = ChatHistory([{"role": "user", "content": callback_questions[0]}])
+        first = ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+        history.append({"role": "assistant", "content": first})
+        history.append({"role": "user", "content": callback_questions[2]})
+        return first + ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+
+    history = ChatHistory([{"role": "user", "content": callback_questions[0]}])
+    first = ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+    history.append({"role": "assistant", "content": first})
+    history.append({"role": "user", "content": callback_questions[1]})
+    cancelled = ov_pipe.generate(
+        history,
         images=image_sequence,
         generation_config=generation_config,
         streamer=streamer,
     )
-    results_with_cancel += ov_pipe.generate(
-        callback_questions[2], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
 
-    results = ""
-    ov_pipe.start_chat()
-    results += ov_pipe.generate(
-        callback_questions[0], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    results += ov_pipe.generate(
-        callback_questions[2], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
+    # Check generation was cancelled
+    assert current_iter >= num_iters
+    assert cancelled.perf_metrics.get_num_generated_tokens() < generation_config.max_new_tokens
 
-    assert results_with_cancel == results
+    # Remove cancelled user message before replacing it with the next question
+    history.pop()
+    history.append({"role": "user", "content": callback_questions[2]})
+    results_with_cancel = (
+        first + ov_pipe.generate(history, **images_and_videos, generation_config=generation_config).texts[0]
+    )
 
-    results = ""
-    ov_pipe.start_chat()
-    results += ov_pipe.generate(
-        callback_questions[0], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    results += ov_pipe.generate(
-        callback_questions[2], **images_and_videos, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
-
-    assert results_with_cancel == results
-
-
-@parametrize_one_model_backends
-def test_start_chat_clears_history(
-    ov_pipe_model: VlmModelInfo,
-    image_sequence: list[openvino.Tensor],
-):
-    ov_pipe = ov_pipe_model.pipeline
-    callback_questions = [
-        "Why is the Sun yellow?"
-    ]
-    generation_config = ov_pipe.get_generation_config()
-    generation_config.max_new_tokens = DEFAULT_MAX_NEW_TOKENS
-
-    ov_pipe.start_chat()
-    results_first_generate = ov_pipe.generate(
-        callback_questions[0], images=image_sequence, generation_config=generation_config
-    ).texts[0]
-
-    ov_pipe.start_chat()
-    results_second_generate = ov_pipe.generate(
-        callback_questions[0], images=image_sequence, generation_config=generation_config
-    ).texts[0]
-    ov_pipe.finish_chat()
-
-    assert results_first_generate == results_second_generate
-
-
-def test_start_chat_clears_history_cb_api(
-    ov_continuous_batching_pipe: ContinuousBatchingPipeline, image_sequence: list[openvino.Tensor]
-):
-    callback_questions = [
-        "Why is the Sun yellow?"
-    ]
-    generation_config = GenerationConfig(max_new_tokens=DEFAULT_MAX_NEW_TOKENS)
-
-    results_first_generate = ""
-    ov_continuous_batching_pipe.start_chat("You are helpful assistant.")
-    results_first_generate = ov_continuous_batching_pipe.generate(
-        [callback_questions[0]], images=[image_sequence], generation_config=[generation_config]
-    )[0].texts[0]
-
-    results_second_generate = ""
-    ov_continuous_batching_pipe.start_chat("You are helpful assistant.")
-    results_second_generate += ov_continuous_batching_pipe.generate(
-        [callback_questions[0]], images=[image_sequence], generation_config=[generation_config]
-    )[0].texts[0]
-    ov_continuous_batching_pipe.finish_chat()
-
-    assert results_first_generate == results_second_generate
+    assert results_with_cancel == run_reference()
+    assert results_with_cancel == run_reference()
 
 
 @pytest.mark.transformers_dependent(
@@ -1916,23 +1971,33 @@ def test_vlm_pipeline_chat_streamer_cancel_first_generate(
         video = request.getfixturevalue("synthetic_video_32x32_tensor")
         images_and_videos["videos"] = video
 
-    ov_pipe.start_chat()
-    ov_pipe.generate(
-        callback_questions[0],
+    history = ChatHistory([{"role": "user", "content": callback_questions[0]}])
+    cancelled = ov_pipe.generate(
+        history,
         **images_and_videos,
         generation_config=generation_config,
         streamer=streamer,
     )
+
+    # Check generation was cancelled
+    assert current_iter >= num_iters
+    assert cancelled.perf_metrics.get_num_generated_tokens() < generation_config.max_new_tokens
+
     res_first = streamer_generation_result
+
     current_iter = 0
     streamer_generation_result = ""
-    ov_pipe.generate(
-        callback_questions[0],
+    cancelled = ov_pipe.generate(
+        history,
         **images_and_videos,
         generation_config=generation_config,
         streamer=streamer,
     )
-    ov_pipe.finish_chat()
+
+    # Check generation was cancelled
+    assert current_iter >= num_iters
+    assert cancelled.perf_metrics.get_num_generated_tokens() < generation_config.max_new_tokens
+
     res_second = streamer_generation_result
 
     assert res_first == res_second
@@ -1956,12 +2021,13 @@ def generate(
 ):
     generation_config = _setup_generation_config(vlm, set_eos_token=False)
     vlm.set_generation_config(generation_config)
-    vlm.start_chat()
-    answers = [
-        vlm.generate(prompt, **get_media_inputs_kwargs(media, modality_type), do_sample=False)
-        for (prompt, media) in requests
-    ]
-    vlm.finish_chat()
+    history = ChatHistory()
+    answers = []
+    for prompt, media in requests:
+        history.append({"role": "user", "content": prompt})
+        answer = vlm.generate(history, **get_media_inputs_kwargs(media, modality_type), do_sample=False)
+        history.append({"role": "assistant", "content": answer.texts[0]})
+        answers.append(answer)
     return answers
 
 
@@ -2005,6 +2071,10 @@ else:
         ("optimum-intel-internal-testing/tiny-random-gemma4-unified-it", "SDPA"),
         ("optimum-intel-internal-testing/tiny-random-gemma4-31B", "SDPA"),
         ("optimum-intel-internal-testing/tiny-random-qwen3.5", "SDPA"),
+        (MODEL_QWEN38_FLASH_NEXT, "PA"),
+        (MODEL_QWEN4, "PA"),
+        (MODEL_QWEN4_MOE, "PA"),
+        ("optimum-intel-internal-testing/tiny-random-mistral3", "PA"),
     ]
 
 
@@ -2013,7 +2083,12 @@ if is_transformers_version("<", "5.0"):
     # internvl_chat architectures are deprecating support for transformers >= v5 by optimum-intel
     IMAGE_ID_IGNORANT_MODELS_TO_TAG += [
         ("optimum-intel-internal-testing/tiny-random-internvl2", "PA"),
+        ("optimum-intel-internal-testing/tiny-random-internvl3_5", "PA"),
     ]
+# Molmo2 is not in TAG_INSERTED_BY_TEMPLATE: its Hugging Face processor (remote code) needs the transformers version
+# genai-cli exports it with. SDPA: PagedAttention restricts the bidirectional attention of image tokens to contiguous
+# runs of them (CVS-199398), which prompts with text between the media break.
+IMAGE_ID_IGNORANT_MODELS_TO_TAG.append((MODEL_MOLMO2, "SDPA"))
 
 
 MODELS_TO_TAG = [*IMAGE_ID_IGNORANT_MODELS_TO_TAG]
@@ -2021,10 +2096,12 @@ if is_transformers_version("<", "5.0"):
     # minicpmv architectures are deprecating support for transformers >= v5 by optimum-intel
     MODELS_TO_TAG += [
         ("optimum-intel-internal-testing/tiny-random-minicpmv-2_6", "PA"),
+        ("optimum-intel-internal-testing/tiny-random-minicpm-v-4_5", "PA"),
     ]
 else:
     MODELS_TO_TAG += [
         ("optimum-intel-internal-testing/tiny-random-phi3-vision", "PA"),
+        ("optimum-intel-internal-testing/tiny-random-minicpmv47", "PA"),
     ]
 
 
@@ -2142,22 +2219,17 @@ def test_model_tags_prepend_native(
         __tracebackhide__ = True
         answers = generate(ov_pipe, conversation_requests, modality_type)
 
-        ov_pipe.start_chat()
-        native_tag0 = ov_pipe.generate(
-            media_tag(0) + conversation_requests[0][0],
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
+        native_tags = generate(
+            ov_pipe,
+            [
+                (media_tag(0) + conversation_requests[0][0], conversation_requests[0][1]),
+                (media_tag(1) + media_tag(2) + conversation_requests[1][0], conversation_requests[1][1]),
+            ],
+            modality_type,
         )
-        assert native_tag0.texts == answers[0].texts
-        assert native_tag0.scores == answers[0].scores
-        native_tags1 = ov_pipe.generate(
-            media_tag(1) + media_tag(2) + conversation_requests[1][0],
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False,
-        )
-        assert native_tags1.texts == answers[1].texts
-        assert native_tags1.scores == answers[1].scores
-        ov_pipe.finish_chat()
+        for native, answer in zip(native_tags, answers):
+            assert native.texts == answer.texts
+            assert native.scores == answer.scores
 
     retry(workaround_inconsistent_inference)
 
@@ -2181,22 +2253,22 @@ def test_model_tags_prepend_universal(
         __tracebackhide__ = True
         answers = generate(ov_pipe, conversation_requests, modality_type)
 
-        ov_pipe.start_chat()
-        universal_tag0 = ov_pipe.generate(
-            get_universal_tag(modality_type, 0) + conversation_requests[0][0],
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
+        universal_tags = generate(
+            ov_pipe,
+            [
+                (get_universal_tag(modality_type, 0) + conversation_requests[0][0], conversation_requests[0][1]),
+                (
+                    get_universal_tag(modality_type, 1)
+                    + get_universal_tag(modality_type, 2)
+                    + conversation_requests[1][0],
+                    conversation_requests[1][1],
+                ),
+            ],
+            modality_type,
         )
-        assert universal_tag0.texts == answers[0].texts
-        assert universal_tag0.scores == answers[0].scores
-        universal_tags1 = ov_pipe.generate(
-            get_universal_tag(modality_type, 1) + get_universal_tag(modality_type, 2) + conversation_requests[1][0],
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False
-        )
-        assert universal_tags1.texts == answers[1].texts
-        assert universal_tags1.scores == answers[1].scores
-        ov_pipe.finish_chat()
+        for universal, answer in zip(universal_tags, answers):
+            assert universal.texts == answer.texts
+            assert universal.scores == answer.scores
 
     retry(workaround_inconsistent_inference)
 
@@ -2222,35 +2294,30 @@ def test_model_tags_append(
 
     def workaround_inconsistent_inference():
         __tracebackhide__ = True
-        ov_pipe.start_chat()
-        native_tag0 = ov_pipe.generate(
-            conversation_requests[0][0] + media_tag(0),
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
+        native_tags = generate(
+            ov_pipe,
+            [
+                (conversation_requests[0][0] + media_tag(0), conversation_requests[0][1]),
+                (conversation_requests[1][0] + media_tag(1) + media_tag(2), conversation_requests[1][1]),
+            ],
+            modality_type,
         )
-        native_tags1 = ov_pipe.generate(
-            conversation_requests[1][0] + media_tag(1) + media_tag(2),
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False,
+        universal_tags = generate(
+            ov_pipe,
+            [
+                (conversation_requests[0][0] + get_universal_tag(modality_type, 0), conversation_requests[0][1]),
+                (
+                    conversation_requests[1][0]
+                    + get_universal_tag(modality_type, 1)
+                    + get_universal_tag(modality_type, 2),
+                    conversation_requests[1][1],
+                ),
+            ],
+            modality_type,
         )
-        ov_pipe.finish_chat()
-
-        ov_pipe.start_chat()
-        universal_tag0 = ov_pipe.generate(
-            conversation_requests[0][0] + get_universal_tag(modality_type, 0),
-            **get_media_inputs_kwargs(conversation_requests[0][1], modality_type),
-            do_sample=False,
-        )
-        assert universal_tag0.texts == native_tag0.texts
-        assert universal_tag0.scores == native_tag0.scores
-        universal_tags1 = ov_pipe.generate(
-            conversation_requests[1][0] + get_universal_tag(modality_type, 1) + get_universal_tag(modality_type, 2),
-            **get_media_inputs_kwargs(conversation_requests[1][1], modality_type),
-            do_sample=False
-        )
-        assert universal_tags1.texts == native_tags1.texts
-        assert universal_tags1.scores == native_tags1.scores
-        ov_pipe.finish_chat()
+        for universal, native in zip(universal_tags, native_tags):
+            assert universal.texts == native.texts
+            assert universal.scores == native.scores
 
     retry(workaround_inconsistent_inference)
 
@@ -2308,11 +2375,13 @@ def test_model_tags_older(
 
     generation_config = _setup_generation_config(ov_pipe, set_eos_token=False)
     ov_pipe.set_generation_config(generation_config)
-    ov_pipe.start_chat()
-    ov_pipe.generate("", **get_media_inputs_kwargs([input_tensor], modality_type))
+    media_kwargs = get_media_inputs_kwargs([input_tensor], modality_type)
+    history = ChatHistory([{"role": "user", "content": ""}])
+    first = ov_pipe.generate(history, **media_kwargs)
+    history.append({"role": "assistant", "content": first.texts[0]})
+    history.append({"role": "user", "content": get_universal_tag(modality_type, 0)})
     with pytest.raises(RuntimeError):
-        ov_pipe.generate(get_universal_tag(modality_type, 0), **get_media_inputs_kwargs([input_tensor], modality_type))
-    ov_pipe.finish_chat()
+        ov_pipe.generate(history, **media_kwargs)
 
 
 @pytest.mark.transformers_dependent(
@@ -2567,6 +2636,15 @@ def run_compare_genai_optimum(ov_pipe_model: VlmModelInfo, image, video, audio=N
         preprocess_inputs = MODEL_TYPE_TO_CLS_MAPPING[optimum_model.config.model_type].preprocess_inputs
         logger.debug("video shape: %s", video.shape if video is not None else None)
         inputs = preprocess_inputs(prompt, None, processor, tokenizer, config=optimum_model.config, video=video)
+    elif optimum_model.config.model_type == "internvl_chat":
+        # preprocessor_config.json of remote-code InternVL (internvl_chat) checkpoints may reference transformers
+        # InternVLProcessor, which requires tokenizer attributes (start_image_token) that the remote-code tokenizer
+        # does not define. optimum-intel preprocesses internvl_chat inputs with the tokenizer and config only.
+        tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
+        processor = tokenizer
+        inputs = optimum_model.preprocess_inputs(
+            text=prompt, image=image, video=video, audio=audio, tokenizer=tokenizer, config=optimum_model.config
+        )
     else:
         processor = transformers.AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
         # Gemma3 input_ids has two bos tokens when running with optimum: one in chat template + "add_bos_token" is set to True in tokenizer_config.json
@@ -2576,9 +2654,8 @@ def run_compare_genai_optimum(ov_pipe_model: VlmModelInfo, image, video, audio=N
             processor.tokenizer.add_bos_token = False
         if optimum_model.config.model_type == "gemma4_unified":
             tokenizer = processor.tokenizer
-        if optimum_model.config.model_type in ["internvl_chat", "minicpmv"]:
-            tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
         if optimum_model.config.model_type == "minicpmv":
+            tokenizer = transformers.AutoTokenizer.from_pretrained(model_cached, trust_remote_code=True)
             # optimum 1.27.0 will manually apply chat template if processor.chat_template isn't set.
             # So, make sure we set it here to align with GenAI routines.
             if (
@@ -2643,6 +2720,9 @@ OPTIMUM_VS_GENAI_PER_MODEL_IMAGE_RESOLUTIONS = {
     "optimum-intel-internal-testing/tiny-random-qwen2.5-vl": [(100, 77), (350, 350), (480, 512)],
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": [(100, 77), (350, 350), (480, 512)],
     "optimum-intel-internal-testing/tiny-random-qwen3.5": [(100, 77), (350, 350), (480, 512)],
+    MODEL_QWEN38_FLASH_NEXT: [(100, 77), (350, 350), (480, 512)],
+    MODEL_QWEN4: [(100, 77), (350, 350), (480, 512)],
+    MODEL_QWEN4_MOE: [(100, 77), (350, 350), (480, 512)],
     # (999, 666) resolution fails, result is reasonable and close to optimum-intel output.
     # There is a known image resize incompatibility, so different image sizes are used to test the Gemma 4 model.
     "optimum-intel-internal-testing/tiny-random-gemma4": [(100, 77), (1000, 666), (997, 666), (999, 665), (1920, 1080)],
@@ -2653,12 +2733,17 @@ OPTIMUM_VS_GENAI_PER_MODEL_VIDEO_RESOLUTIONS = {
     "optimum-intel-internal-testing/tiny-random-qwen2.5-vl": [(32, 32), (70, 70)],
     "optimum-intel-internal-testing/tiny-random-qwen3-vl": [(32, 32), (70, 70)],
     "optimum-intel-internal-testing/tiny-random-qwen3.5": [(32, 32), (70, 70)],
+    MODEL_QWEN38_FLASH_NEXT: [(32, 32), (70, 70)],
+    MODEL_QWEN4: [(32, 32), (70, 70)],
+    MODEL_QWEN4_MOE: [(32, 32), (70, 70)],
 }
 
 # test-id glob pattern -> xfail reason
 # test-id's are of the form:
 # "<model_id>/<attn_backend>/<preprocessing>/image-<W>x<H>/video-<W>x<H>"
 OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
+    # mistral3 text-only case
+    "*tiny-random-mistral3/PA/CPP/text-only": "CVS-199308",
     # muse glimmer
     "*tiny-random-muse-glimmer/*/CPP/image*": "CVS-192673",
     "*tiny-random-muse-glimmer/*/CPP/video*": "CVS-192673",
@@ -2690,6 +2775,21 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     "*tiny-random-qwen3.5/*/video-32x32": "CVS-180070",
     # qwen3.5 cases that use 70x70 video (both CPP and GRAPH preprocessing)
     "*tiny-random-qwen3.5/*/video-70x70": "CVS-180070",
+    # Qwen3.8-Flash-Next, Qwen4 image cases
+    "*tiny-random-qwen38-flash-next/*/GRAPH/image-100x77": "CVS-180070",
+    "*tiny-random-qwen38-flash-next/*/image-350x350": "CVS-180070",
+    "*tiny-random-qwen4/*/GRAPH/image-100x77": "CVS-180070",
+    "*tiny-random-qwen4/*/image-350x350": "CVS-180070",
+    "*tiny-random-qwen4/PA/*/preresized-image": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/image-100x77": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/image-350x350": "CVS-180070",
+    # Qwen3.8-Flash-Next, Qwen4 video cases
+    "*tiny-random-qwen38-flash-next/*/video-*": "CVS-180070",
+    "*tiny-random-qwen38-flash-next/*/preresized-image+video": "CVS-180070",
+    "*tiny-random-qwen4/*/video-*": "CVS-180070",
+    "*tiny-random-qwen4/*/preresized-image+video": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/video-*": "CVS-180070",
+    "*tiny-random-qwen4-moe/*/preresized-image+video": "CVS-180070",
     # llava-next-video graph pre-processing 'real' resize cases that include video
     "*tiny-random-llava-next-video/*/GRAPH/video*": "CVS-180070",
     "*tiny-random-llava-next-video/*/GRAPH/image*/video*": "CVS-180070",
@@ -2705,6 +2805,9 @@ OPTIMUM_VS_GENAI_MODEL_EXPECTED_FAIL_CASES = {
     "*tiny-videochat-flash-qwen/PA/CPP/text-only": "CVS-183813",
     # deepseek-ocr-2 text-only cases
     "*tiny-random-deepseek-ocr-2/*/text-only": "DeepSeek OCR-2 model requires image input.",
+    # MiniCPM-V-4.7 cases - different images with 32x32 and 176x132 videos (both SDPA and PA)
+    "*tiny-random-minicpmv47/*/CPP/image-*/video-32x32": "CVS-197356",
+    "*tiny-random-minicpmv47/*/CPP/image-*/video-176x132": "CVS-197356",
 }
 
 # For these models, we will add both CPP and GRAPH pre-processing tests.
@@ -2716,6 +2819,10 @@ MODELS_THAT_SUPPORT_GRAPH_PREPROCESSING = [
     "optimum-intel-internal-testing/tiny-random-qwen2.5-vl",
     "optimum-intel-internal-testing/tiny-random-qwen3-vl",
     "optimum-intel-internal-testing/tiny-random-qwen3.5",
+    "optimum-intel-internal-testing/tiny-random-qwen3.8",
+    MODEL_QWEN38_FLASH_NEXT,
+    MODEL_QWEN4,
+    MODEL_QWEN4_MOE,
     VIDEOCHAT_FLASH_QWEN_MODEL_ID,
 ]
 
@@ -2737,7 +2844,7 @@ def parametrize_optimum_vs_genai(models: list[str] | None = None) -> Callable[[C
     from fnmatch import fnmatch
 
     if models is None:
-        models = MODEL_IDS
+        models = [model_id for model_id in MODEL_IDS if model_id not in OPTIMUM_INTEL_UNSUPPORTED_MODEL_IDS]
 
     params = []
 
@@ -2890,7 +2997,6 @@ def test_vlm_pipeline_audio_match_optimum(
     synthetic_audio_tensor: openvino.Tensor,
 ):
     run_compare_genai_optimum(ov_pipe_model, None, None, np.array(synthetic_audio_tensor.data, copy=True))
-    finish_chat(ov_pipe_model)
 
 
 # CDPruner Tests
@@ -2946,60 +3052,23 @@ def test_cdpruner_functionality(ov_pipe_model: VlmModelInfo, cat_tensor: openvin
 
 
 @parametrize_cdpruner_models
-def test_cdpruner_chat_mode(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor, car_tensor: openvino.Tensor):
-    """Test CDPruner in chat mode.
+def test_cdpruner_chat_history_api(
+    ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor, car_tensor: openvino.Tensor
+):
+    """Test CDPruner with ChatHistory API to verify pruned content is used in subsequent turns.
     Verifies that pruning reduces the first vision turn's input token count compared to the
     unpruned baseline, and that a text-only follow-up turn works with pruning enabled."""
     ov_pipe = ov_pipe_model.pipeline
 
-    # Baseline: run the first turn with pruning disabled in a separate chat context to get
-    # the unpruned input token count for comparison.
     baseline_config = _setup_generation_config(ov_pipe, max_new_tokens=20, do_sample=False)
     baseline_config.pruning_ratio = 0
-    ov_pipe.start_chat("You are a helpful assistant.")
-    try:
-        baseline_result = ov_pipe.generate(
-            "What is in this image?", images=[cat_tensor], generation_config=baseline_config
-        )
-    finally:
-        ov_pipe.finish_chat()
-    assert baseline_result.perf_metrics is not None, "Baseline performance metrics should be available"
+    baseline_result = ov_pipe.generate(
+        ChatHistory([{"role": "user", "content": "Describe this image"}]),
+        images=[cat_tensor],
+        generation_config=baseline_config,
+    )
     baseline_input_tokens = baseline_result.perf_metrics.get_num_input_tokens()
 
-    generation_config = _setup_generation_config(ov_pipe, max_new_tokens=20, do_sample=False)
-    generation_config.pruning_ratio = 25
-
-    ov_pipe.start_chat("You are a helpful assistant.")
-    try:
-        # First turn with image
-        result1 = ov_pipe.generate("What is in this image?", images=[cat_tensor], generation_config=generation_config)
-        assert result1.texts[0].strip() != "", "First turn result should not be empty"
-
-        # Second turn with different image
-        result2 = ov_pipe.generate("Now describe this one.", images=[car_tensor], generation_config=generation_config)
-        assert result2.texts[0].strip() != "", "Second turn result should not be empty"
-
-        # Third turn is text-only (no image) to verify CDPruner handles text-only turns after
-        # prior vision turns without corrupting the chat history.
-        result3 = ov_pipe.generate("What did you see in total?", generation_config=generation_config)
-        assert result3.texts[0].strip() != "", "Third turn result should not be empty"
-    finally:
-        ov_pipe.finish_chat()
-
-    # Verify pruning was actually applied on the first vision turn.
-    assert result1.perf_metrics is not None, "Performance metrics should be available for turn 1"
-    assert result1.perf_metrics.get_num_input_tokens() < baseline_input_tokens, (
-        "CDPruner chat turn 1 should process fewer input tokens than the unpruned baseline, "
-        f"got {result1.perf_metrics.get_num_input_tokens()} vs {baseline_input_tokens}"
-    )
-
-
-@parametrize_cdpruner_models
-def test_cdpruner_chat_history_api(
-    ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor, car_tensor: openvino.Tensor
-):
-    """Test CDPruner with ChatHistory API to verify pruned content is used in subsequent turns."""
-    ov_pipe = ov_pipe_model.pipeline
     generation_config = _setup_generation_config(ov_pipe, max_new_tokens=20, do_sample=False)
 
     # Enable pruning
@@ -3028,9 +3097,10 @@ def test_cdpruner_chat_history_api(
 
     # Verify all generations succeeded with pruning enabled
     assert len(history) == 6, "Should have 3 user messages and 3 assistant messages"
-
-    # Reset pipeline state so subsequent tests start with a clean cache.
-    ov_pipe.finish_chat()
+    assert result1.perf_metrics.get_num_input_tokens() < baseline_input_tokens, (
+        "CDPruner chat turn 1 should process fewer input tokens than the unpruned baseline, "
+        f"got {result1.perf_metrics.get_num_input_tokens()} vs {baseline_input_tokens}"
+    )
 
 
 @parametrize_cdpruner_models
@@ -3149,64 +3219,6 @@ def ov_continuous_batching_pipe_qwen2vl() -> ContinuousBatchingPipeline:
     return ContinuousBatchingPipeline(model_path, SchedulerConfig(), "CPU")
 
 
-def test_cdpruner_continuous_batching_chat_mode(
-    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
-    cat_tensor: openvino.Tensor,
-    car_tensor: openvino.Tensor,
-):
-    """Test CDPruner with continuous batching pipeline using String API in multi-turn chat mode.
-    Verifies the pipeline produces non-empty output for all turns and does not crash.
-    Chat history integrity is confirmed by the text-only turn 3 receiving a response.
-    Verifies that pruning reduces input token count compared to the unpruned baseline."""
-    # Baseline: run single-turn with pruning_ratio=0 inside the same chat context to get
-    # an unpruned token count that is comparable to the pruned run (same system message overhead).
-    baseline_config = GenerationConfig()
-    baseline_config.max_new_tokens = 10
-    baseline_config.do_sample = False
-    baseline_config.pruning_ratio = 0
-    ov_continuous_batching_pipe_qwen2vl.start_chat("You are a helpful assistant.")
-    try:
-        baseline_result = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["What is in this image?"], images=[[cat_tensor]], generation_config=[baseline_config]
-        )[0]
-    finally:
-        ov_continuous_batching_pipe_qwen2vl.finish_chat()
-    assert baseline_result.perf_metrics is not None, "Baseline performance metrics should be available"
-    baseline_input_tokens = baseline_result.perf_metrics.get_num_input_tokens()
-
-    generation_config = GenerationConfig()
-    generation_config.max_new_tokens = 10
-    generation_config.do_sample = False
-    generation_config.pruning_ratio = 30
-
-    ov_continuous_batching_pipe_qwen2vl.start_chat("You are a helpful assistant.")
-    try:
-        result1_obj = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["What is in this image?"], images=[[cat_tensor]], generation_config=[generation_config]
-        )[0]
-        result1 = result1_obj.texts[0]
-        result2 = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["Now describe this one."], images=[[car_tensor]], generation_config=[generation_config]
-        )[0].texts[0]
-        result3 = ov_continuous_batching_pipe_qwen2vl.generate(
-            ["What did you see in total?"], generation_config=[generation_config]
-        )[0].m_generation_ids[0]
-    finally:
-        ov_continuous_batching_pipe_qwen2vl.finish_chat()
-
-    assert len(result1) > 0, "CDPruner chat turn 1 should produce non-empty output"
-    assert len(result2) > 0, "CDPruner chat turn 2 should produce non-empty output"
-    assert len(result3) > 0, (
-        "CDPruner chat turn 3 (text-only) should produce non-empty output, verifying chat history is maintained"
-    )
-    # Verify pruning was actually applied on the first vision turn
-    assert result1_obj.perf_metrics is not None, "Performance metrics should be available for turn 1"
-    assert result1_obj.perf_metrics.get_num_input_tokens() < baseline_input_tokens, (
-        "CDPruner chat turn 1 should process fewer input tokens than the unpruned baseline, "
-        f"got {result1_obj.perf_metrics.get_num_input_tokens()} vs {baseline_input_tokens}"
-    )
-
-
 def test_cdpruner_continuous_batching_chat_history(
     ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
     cat_tensor: openvino.Tensor,
@@ -3228,9 +3240,6 @@ def test_cdpruner_continuous_batching_chat_history(
     )[0]
     assert baseline_result.perf_metrics is not None, "Baseline performance metrics should be available"
     baseline_input_tokens = baseline_result.perf_metrics.get_num_input_tokens()
-
-    # Reset pipeline state after baseline so pruned run starts with clean cache.
-    ov_continuous_batching_pipe_qwen2vl.finish_chat()
 
     generation_config = GenerationConfig()
     generation_config.max_new_tokens = 10
@@ -3258,9 +3267,6 @@ def test_cdpruner_continuous_batching_chat_history(
     ].m_generation_ids[0]
     history.append({"role": "assistant", "content": result3})
 
-    # Reset pipeline state so subsequent tests start with a clean cache.
-    ov_continuous_batching_pipe_qwen2vl.finish_chat()
-
     assert len(result1) > 0, "CDPruner chat turn 1 should produce non-empty output"
     assert len(result2) > 0, "CDPruner chat turn 2 should produce non-empty output"
     assert len(result3) > 0, (
@@ -3274,16 +3280,17 @@ def test_cdpruner_continuous_batching_chat_history(
     )
 
 
-@pytest.fixture(scope="module")
-def qwen35_mtp_model_path() -> Path:
-    model_path = Path(_get_ov_model(MODEL_QWEN35_MTP))
-    assert (model_path / "openvino_mtp_model.xml").is_file(), "Qwen3.5 export must include the MTP draft model"
+@pytest.fixture(scope="module", params=[MODEL_QWEN35_MTP, MODEL_QWEN38_FLASH_NEXT])
+def mtp_model_path(request) -> Path:
+    model_path = Path(_get_ov_model(request.param))
+    assert (model_path / "openvino_mtp_model.xml").is_file(), "Qwen3.5/8 export must include the MTP draft model"
     return model_path
 
 
+@pytest.mark.parametrize("mtp_model_path", [MODEL_QWEN35_MTP], indirect=True)
 @pytest.mark.parametrize("main_prefix", [False, True])
-def test_qwen35_mtp_rejects_prefix_mismatch(qwen35_mtp_model_path, main_prefix):
-    model_path = qwen35_mtp_model_path
+def test_qwen35_mtp_rejects_prefix_mismatch(mtp_model_path, main_prefix):
+    model_path = mtp_model_path
     scheduler = SchedulerConfig()
     scheduler.cache_size = 1
     scheduler.enable_prefix_caching = main_prefix
@@ -3299,8 +3306,8 @@ def test_qwen35_mtp_rejects_prefix_mismatch(qwen35_mtp_model_path, main_prefix):
         )
 
 
-def test_qwen35_mtp_text_add_request(qwen35_mtp_model_path, monkeypatch, capfd):
-    model_path = qwen35_mtp_model_path
+def test_qwen_mtp_text_add_request(mtp_model_path, monkeypatch, capfd):
+    model_path = mtp_model_path
     monkeypatch.setenv("OPENVINO_LOG_LEVEL", "5")
     scheduler = SchedulerConfig()
     scheduler.cache_size = 1
@@ -3339,8 +3346,8 @@ def test_qwen35_mtp_text_add_request(qwen35_mtp_model_path, monkeypatch, capfd):
             assert "MTP paired prefix replay:" in captured.out + captured.err
 
 
-def test_qwen35_mtp_image_add_request(qwen35_mtp_model_path, monkeypatch, capfd):
-    model_path = qwen35_mtp_model_path
+def test_mtp_image_add_request(mtp_model_path, monkeypatch, capfd):
+    model_path = mtp_model_path
     monkeypatch.setenv("OPENVINO_LOG_LEVEL", "5")
     scheduler = SchedulerConfig()
     scheduler.cache_size = 1
@@ -3383,14 +3390,15 @@ def test_qwen35_mtp_image_add_request(qwen35_mtp_model_path, monkeypatch, capfd)
             assert "MTP paired prefix replay:" in captured.out + captured.err
 
 
+@pytest.mark.parametrize("mtp_model_path", [MODEL_QWEN35_MTP], indirect=True)
 @pytest.mark.parametrize("media", ["text", "image", "video", "video_metadata"])
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])
 @pytest.mark.parametrize("num_assistant_tokens", [1, 4])
 @pytest.mark.parametrize("strategy", ["prompt_lookup", "mtp"])
 def test_qwen35_vlm_verifier_cache_contract(
-    qwen35_mtp_model_path, media, enable_prefix_caching, num_assistant_tokens, strategy, monkeypatch, capfd
+    mtp_model_path, media, enable_prefix_caching, num_assistant_tokens, strategy, monkeypatch, capfd
 ):
-    model_path = qwen35_mtp_model_path
+    model_path = mtp_model_path
     monkeypatch.setenv("OPENVINO_LOG_LEVEL", "5")
     scheduler = SchedulerConfig()
     scheduler.enable_prefix_caching = False
@@ -3606,6 +3614,105 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         assert (
             output.finish_reason == GenerationFinishReason.STOP or output.finish_reason == GenerationFinishReason.LENGTH
         )
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [{}, {"repetition_penalty": 1.1}, {"no_repeat_ngram_size": 2}],
+    ids=["default", "repetition_penalty", "no_repeat_ngram_size"],
+)
+def test_vlm_continuous_batching_echo_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    properties: dict,
+):
+    config = GenerationConfig(max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, **properties)
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    output = handle.read_all()[0]
+    assert len(output.generated_ids) == len(output.generated_log_probs) == len(output.top_logprobs)
+    # VideoChat-Flash has no tokens for video embeddings: their positions are negative ids without a log probability.
+    assert any(token < 0 for token in output.generated_ids)
+    for token, log_prob, top in list(zip(output.generated_ids, output.generated_log_probs, output.top_logprobs))[1:]:
+        assert top.logprobs.size == 1
+        if token < 0:
+            assert log_prob == 1.0
+        else:
+            assert log_prob <= top.logprobs[0] <= 0.0
+
+
+@pytest.mark.parametrize("ngram_ban", [{}, {"no_repeat_ngram_size": 1}], ids=["unset", "1"])
+def test_vlm_continuous_batching_beam_search_ngram_ban_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    ngram_ban: dict,
+):
+    max_new_tokens = 4
+    config = GenerationConfig(max_new_tokens=max_new_tokens, num_beams=2, echo=True, **ngram_ban)
+    # Without the ban the model starts with ".OUT" and repeats it.
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video.OUT", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    for output in handle.read_all():
+        assert output.finish_reason == GenerationFinishReason.LENGTH
+        prompt, generated = output.generated_ids[:-max_new_tokens], output.generated_ids[-max_new_tokens:]
+        # The ban must skip the negative ids of the video embeddings in the prompt.
+        assert any(token < 0 for token in prompt)
+        assert (len(set(generated)) == max_new_tokens) == bool(ngram_ban)
+        assert set(generated).isdisjoint(prompt) == bool(ngram_ban)
+
+
+# The tokens tiny-random-qwen2vl generates for each prompt depend on the prompt tokens.
+PROMPT_DEPENDENT_GENERATION = [
+    # A repetition penalty below 1 favours the prompt tokens.
+    pytest.param(PROMPTS[0], {"repetition_penalty": 0.5}, id="repetition_penalty"),
+    # The model starts its answer about the cat image with "∈" unless the 1-gram ban finds it in the prompt.
+    pytest.param("∈", {"no_repeat_ngram_size": 1}, id="no_repeat_ngram_size"),
+]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_keeps_generated_tokens(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    max_new_tokens = 8
+    generated = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=max_new_tokens, echo=echo, **properties)
+        handle = ov_continuous_batching_pipe_qwen2vl.add_request(
+            0, prompt, images=[cat_tensor], generation_config=config
+        )
+        while handle.get_status() != GenerationStatus.FINISHED:
+            ov_continuous_batching_pipe_qwen2vl.step()
+        generated.append(handle.read_all()[0].generated_ids[-max_new_tokens:])
+    assert generated[0] == generated[1]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_with_chat_history(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    history = ChatHistory([{"role": "user", "content": prompt}])
+    texts = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=8, echo=echo, **properties)
+        results = ov_continuous_batching_pipe_qwen2vl.generate(
+            [history], images=[[cat_tensor]], generation_config=[config]
+        )
+        texts.append(results[0].texts[0])
+    assert len(texts[1]) > len(texts[0])
+    assert texts[1].endswith(texts[0])
 
 
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:
@@ -4032,3 +4139,64 @@ def test_qwen3_omni_audio_rejected_on_audio_token_id_mismatch(tmp_path: Path) ->
     audio = openvino.Tensor(np.zeros(16000, dtype=np.float32))
     with pytest.raises(RuntimeError, match="does not encode <\\|audio_pad\\|> as the single token"):
         pipe.generate("Describe", audios=[audio], generation_config=GenerationConfig(max_new_tokens=1))
+
+
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [(MODEL_GEMMA, "SDPA")],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
+@pytest.mark.parametrize("interrupt_with", ["history", "string"])
+@pytest.mark.parametrize("cancel_replay", [False, True])
+@pytest.mark.transformers_lower_v5(
+    reason="CVS-186059: Gemma3 export fails with an eltwise shape mismatch with Transformers 5.0"
+)
+def test_vlm_sdpa_history_replay_after_interruption(ov_pipe_model: VlmModelInfo, interrupt_with, cancel_replay):
+    pipeline = ov_pipe_model.pipeline
+    image = openvino.Tensor(np.random.default_rng(0).integers(0, 256, (1, 48, 64, 3), dtype=np.uint8))
+    config = GenerationConfig(max_new_tokens=16 if cancel_replay else 2, do_sample=False, ignore_eos=True)
+    history = ChatHistory([{"role": "user", "content": "Describe the image."}])
+    first = pipeline.generate(history, images=[image], generation_config=config)
+    history.append({"role": "assistant", "content": first.texts[0]})
+    history.append({"role": "user", "content": "What else can you see?"})
+    expected = pipeline.generate(history, generation_config=config)
+    if interrupt_with == "history":
+        pipeline.generate(ChatHistory([{"role": "user", "content": "Hello"}]), generation_config=config)
+    else:
+        pipeline.generate("Hello", generation_config=config)
+    if cancel_replay:
+        chunks = []
+
+        def cancel(chunk):
+            chunks.append(chunk)
+            return StreamingStatus.CANCEL
+
+        cancelled = pipeline.generate(history, generation_config=config, streamer=cancel)
+        assert chunks
+        assert cancelled.perf_metrics.get_num_generated_tokens() < config.max_new_tokens
+    actual = pipeline.generate(history, generation_config=config)
+    assert actual.texts == expected.texts
+    assert actual.perf_metrics.get_num_input_tokens() == expected.perf_metrics.get_num_input_tokens()
+
+
+@pytest.mark.transformers_lower_v5(
+    reason="CVS-186059: Gemma3 export fails with an eltwise shape mismatch with Transformers 5.0"
+)
+def test_gemma3_pa_chat_does_not_duplicate_bos():
+    model_dir = _get_ov_model(MODEL_GEMMA)
+    prompt = "Hello"
+    tokenizer = Tokenizer(model_dir)
+    templated = tokenizer.apply_chat_template(ChatHistory([{"role": "user", "content": prompt}]), True)
+    expected_ids = tokenizer.encode(templated, add_special_tokens=False).input_ids.data.flatten().tolist()
+    extra_ids = tokenizer.encode(templated, add_special_tokens=True).input_ids.data.flatten().tolist()
+    assert expected_ids[0] == tokenizer.get_bos_token_id()
+    assert extra_ids == [tokenizer.get_bos_token_id(), *expected_ids]
+
+    input_counts = []
+    for backend in ["SDPA", "PA"]:
+        pipeline = VLMPipeline(model_dir, "CPU", ATTENTION_BACKEND=backend)
+        config = GenerationConfig(max_new_tokens=2, do_sample=False, ignore_eos=True)
+        result = pipeline.generate(ChatHistory([{"role": "user", "content": prompt}]), generation_config=config)
+        input_counts.append(result.perf_metrics.get_num_input_tokens())
+    assert input_counts == [len(expected_ids), len(expected_ids)]

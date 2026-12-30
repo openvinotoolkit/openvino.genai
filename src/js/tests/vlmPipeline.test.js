@@ -104,7 +104,7 @@ describe("VLMPipeline", { skip: process.platform === "darwin" }, () => {
       pipeline.generate("What is 2+2?", {
         generationConfig: { max_new_tokens: "five" },
       }),
-      /vlmPerformInferenceThread error/,
+      /vlm_inference_thread error/,
     );
   });
 
@@ -217,25 +217,74 @@ describe("VLMPipeline", { skip: process.platform === "darwin" }, () => {
     );
   });
 
+  it("should accumulate VLM-specific perf metrics with add()", async () => {
+    const generationConfig = { max_new_tokens: 10, temperature: 0 };
+    const firstResult = await pipeline.generate("Describe the image.", {
+      images: [testImage1],
+      generationConfig,
+    });
+    const secondResult = await pipeline.generate("Compare these images.", {
+      images: [testImage1, testImage2],
+      generationConfig,
+    });
+
+    const firstMetrics = firstResult.perfMetrics;
+    const secondMetrics = secondResult.perfMetrics;
+    const rawMetricNames = [
+      "prepareEmbeddingsDurations",
+      "visionEncodingDurations",
+      "audioEncodingDurations",
+      "textEmbeddingDurations",
+      "perImageSliceCounts",
+    ];
+    const expected = Object.fromEntries(
+      rawMetricNames.map((name) => [
+        name,
+        [...firstMetrics.vlmRawMetrics[name], ...secondMetrics.vlmRawMetrics[name]],
+      ]),
+    );
+    const expectedSliceCount =
+      firstMetrics.getTotalImageSliceCount() + secondMetrics.getTotalImageSliceCount();
+
+    // Populate cached statistics before add() to verify that accumulation refreshes them.
+    firstMetrics.getPrepareEmbeddingsDuration();
+    firstMetrics.getVisionEncodingDuration();
+    firstMetrics.getTextEmbeddingDuration();
+    firstMetrics.add(secondMetrics);
+
+    for (const name of rawMetricNames) {
+      assert.deepStrictEqual(
+        firstMetrics.vlmRawMetrics[name],
+        expected[name],
+        `Should accumulate VLM raw metric ${name}`,
+      );
+    }
+    assert.strictEqual(
+      firstMetrics.getTotalImageSliceCount(),
+      expectedSliceCount,
+      "Should accumulate the total image slice count",
+    );
+
+    const durationMetrics = [
+      ["prepareEmbeddingsDurations", () => firstMetrics.getPrepareEmbeddingsDuration()],
+      ["visionEncodingDurations", () => firstMetrics.getVisionEncodingDuration()],
+      ["textEmbeddingDurations", () => firstMetrics.getTextEmbeddingDuration()],
+    ];
+    for (const [rawMetricName, getMetric] of durationMetrics) {
+      // Raw durations are in microseconds, the calculated statistics are in milliseconds.
+      const durations = expected[rawMetricName].map((duration) => duration / 1000);
+      const expectedMean =
+        durations.reduce((sum, duration) => sum + duration, 0) / durations.length;
+      assert.ok(
+        Math.abs(getMetric().mean - expectedMean) < 1e-3,
+        `Should recalculate the mean for ${rawMetricName} after accumulation`,
+      );
+    }
+  });
+
   it("should get tokenizer from pipeline", () => {
     const tokenizer = pipeline.getTokenizer();
     assert.ok(tokenizer instanceof Tokenizer, "Should return tokenizer");
-  });
-
-  it("should work with start and finish chat", async () => {
-    await pipeline.startChat("You are an assistant named Tom.");
-    const result = await pipeline.generate("What is on the image?", {
-      generationConfig: {
-        max_new_tokens: 20,
-      },
-      images: [testImage1],
-    });
-    await pipeline.finishChat();
-    assert.ok(
-      result instanceof VLMDecodedResults,
-      "Result should be instance of VLMDecodedResults",
-    );
-    assert.ok(result.texts.length > 0, "Should generate some output");
   });
 
   it("getGenerationConfig returns object with expected fields", async () => {

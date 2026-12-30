@@ -8,7 +8,6 @@
 
 using ov::genai::ModalityType;
 using ov::genai::normalize_media_tags;
-using ov::genai::vlm_utils::rebase_media_sequence;
 
 namespace {
 
@@ -149,50 +148,6 @@ TEST(MediaTagNormalization, AudioModalityIgnoresImageAndVideoTags) {
     EXPECT_EQ(prompt, AUDIO_TAG + "<ov_genai_video_0><ov_genai_image_0>x")
         << "video/image tags are inert under AUDIO, so the audio falls back to prepend";
     EXPECT_EQ(sequence, (std::vector<size_t>{0}));
-}
-
-// ------------------------------------------- rebasing absolute indices onto one turn
-
-// The SDPA prompt path shipped audio without this rebase, so turn 2 asked for index 1 of a
-// one-element list. Gated here because the end-to-end SDPA path cannot run.
-TEST(MediaTagNormalization, RebaseShiftsIndicesOntoThisTurn) {
-    std::vector<size_t> sequence{3, 4, 5};
-    rebase_media_sequence(sequence, 3);
-    EXPECT_EQ(sequence, (std::vector<size_t>{0, 1, 2}));
-}
-
-TEST(MediaTagNormalization, RebaseWithZeroBaseIsIdentity) {
-    std::vector<size_t> sequence{0, 1, 2};
-    rebase_media_sequence(sequence, 0);
-    EXPECT_EQ(sequence, (std::vector<size_t>{0, 1, 2}));
-}
-
-TEST(MediaTagNormalization, RebaseHandlesEmptyAndOutOfOrderSequences) {
-    std::vector<size_t> empty;
-    rebase_media_sequence(empty, 7);
-    EXPECT_TRUE(empty.empty());
-
-    // Out-of-order indices must keep their order; only the offset changes.
-    std::vector<size_t> reversed{5, 4};
-    rebase_media_sequence(reversed, 4);
-    EXPECT_EQ(reversed, (std::vector<size_t>{1, 0}));
-}
-
-// An index below the base would underflow size_t and index far out of bounds, so it must throw
-// rather than wrap.
-TEST(MediaTagNormalization, RebaseRejectsIndexBelowBase) {
-    std::vector<size_t> sequence{2};
-    EXPECT_THROW(rebase_media_sequence(sequence, 3), ov::Exception);
-}
-
-// The full chain a second turn goes through: absolute indices out of normalize, then rebased.
-TEST(MediaTagNormalization, SecondTurnAbsoluteIndicesRebaseToLocalSlots) {
-    // Turn 2 supplies one audio; its absolute index is 1 because turn 1 consumed index 0.
-    auto [prompt, sequence] = normalize_audio("Second <ov_genai_audio_1>", 1, 1);
-    EXPECT_EQ(sequence, (std::vector<size_t>{1})) << "normalize returns absolute indices";
-
-    rebase_media_sequence(sequence, 1);
-    EXPECT_EQ(sequence, (std::vector<size_t>{0})) << "rebased onto this turn's single-element list";
 }
 
 // ------------------------------------------------- known gap, pinned rather than fixed

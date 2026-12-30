@@ -95,4 +95,9 @@ VLMPerfMetrics VLMPerfMetrics::operator+(const VLMPerfMetrics& right) const {
     );
     return result;
 }
+
+VLMPerfMetrics& VLMPerfMetrics::operator+=(const VLMPerfMetrics& right) {
+    *this = *this + right;
+    return *this;
+}
 }  // namespace ov::genai

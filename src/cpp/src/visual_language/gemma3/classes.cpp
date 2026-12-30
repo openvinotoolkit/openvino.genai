@@ -51,26 +51,14 @@ EncodedImage VisionEncoderGemma3::encode(const ov::Tensor& image, const ov::AnyM
     return {std::move(image_features)};
 }
 
-InputsEmbedderGemma3::InputsEmbedderGemma3(
-    const VLMConfig& vlm_config,
-    const std::filesystem::path& model_dir,
-    const Tokenizer& tokenizer,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, model_dir, tokenizer, device, device_config) {
-        patch_chat_template();
-    }
-
-InputsEmbedderGemma3::InputsEmbedderGemma3(
-    const VLMConfig& vlm_config,
-    const ModelsMap& models_map,
-    const Tokenizer& tokenizer,
-    const std::filesystem::path& config_dir_path,
-    const std::string& device,
-    const ov::AnyMap device_config) :
-    IInputsEmbedder(vlm_config, models_map, tokenizer, config_dir_path, device, device_config) {
-        patch_chat_template();
-    }
+InputsEmbedderGemma3::InputsEmbedderGemma3(const VLMConfig& vlm_config,
+                                           const VLMModelSource& source,
+                                           const Tokenizer& tokenizer,
+                                           const std::string& device,
+                                           const ov::AnyMap device_config)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+    patch_chat_template();
+}
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderGemma3::encode_images(const std::vector<ov::Tensor>& images) {
     std::vector<EncodedImage> embeds;
@@ -114,14 +102,16 @@ NormalizedPrompt InputsEmbedderGemma3::normalize_prompt(const std::string& promp
 }
 
 void InputsEmbedderGemma3::patch_chat_template() {
-    std::string patched_chat_template = m_tokenizer.get_chat_template();
-    const std::string trim_filter = "| trim";
-    size_t pos = patched_chat_template.find(trim_filter);
-    while (pos != std::string::npos) {
-        patched_chat_template.erase(pos, trim_filter.length());
-        pos = patched_chat_template.find(trim_filter, pos);
-    }
-    m_tokenizer.set_chat_template(patched_chat_template);
+    set_chat_template_patcher(m_tokenizer, [](const std::string& chat_template) {
+        std::string patched_chat_template = chat_template;
+        const std::string trim_filter = "| trim";
+        size_t pos = patched_chat_template.find(trim_filter);
+        while (pos != std::string::npos) {
+            patched_chat_template.erase(pos, trim_filter.length());
+            pos = patched_chat_template.find(trim_filter, pos);
+        }
+        return patched_chat_template;
+    });
 }
 
 ov::Tensor InputsEmbedderGemma3::get_inputs_embeds(

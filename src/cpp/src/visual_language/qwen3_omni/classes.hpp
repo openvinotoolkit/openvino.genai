@@ -35,14 +35,6 @@ void expand_audio_tags(std::string& prompt,
                        const std::vector<EncodedAudio>& audios,
                        const std::vector<size_t>& audios_sequence,
                        size_t base_audio_id);
-
-/// @brief Copy each audio's features into its own placeholder run. Binds run k to
-/// audios[audios_sequence[k]], so out-of-order tags still place the right audio.
-void merge_audio_embeddings(ov::Tensor& input_embeds,
-                            const std::vector<int64_t>& input_ids,
-                            const std::vector<EncodedAudio>& audios,
-                            const std::vector<size_t>& audios_sequence,
-                            int64_t audio_token_id);
 }  // namespace qwen3_omni
 
 /// @brief Vision encoder for Qwen3-Omni.
@@ -61,14 +53,9 @@ public:
     // boundaries. Compilation errors are propagated without fallback, and an unknown value is rejected.
     enum class PatchPreprocMode { CPP, OV_REARRANGE, OV };
 
-    explicit VisionEncoderQwen3Omni(const std::filesystem::path& model_dir,
+    explicit VisionEncoderQwen3Omni(const VLMModelSource& source,
                                     const std::string& device,
                                     const ov::AnyMap properties);
-    explicit VisionEncoderQwen3Omni(const ModelsMap& models_map,
-                                    const std::filesystem::path& config_dir_path,
-                                    const std::string& device,
-                                    const ov::AnyMap properties);
-
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
     EncodedVideo encode_frames(const std::vector<ov::Tensor>& frames) override;
 
@@ -92,15 +79,8 @@ private:
 class InputsEmbedderQwen3Omni : public InputsEmbedderQwen3VL {
 public:
     InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                            const std::filesystem::path& model_dir,
+                            const VLMModelSource& source,
                             const Tokenizer& tokenizer,
-                            const std::string& device,
-                            const ov::AnyMap device_config);
-
-    InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
-                            const ModelsMap& models_map,
-                            const Tokenizer& tokenizer,
-                            const std::filesystem::path& config_dir_path,
                             const std::string& device,
                             const ov::AnyMap device_config);
 

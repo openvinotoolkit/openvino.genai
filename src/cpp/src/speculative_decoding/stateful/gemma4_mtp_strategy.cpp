@@ -254,7 +254,7 @@ StatefulGemma4MTPLLMPipeline::StatefulGemma4MTPLLMPipeline(const ModelDesc& targ
     OPENVINO_ASSERT(target_model_desc.device != "NPU" && draft_model_desc.device != "NPU",
                     "Gemma4 MTP stateful speculative decoding currently supports CPU/GPU only.");
     
-    utils::patch_chat_template_multiline_strings(m_tokenizer);
+    set_chat_template_patcher(m_tokenizer, utils::patch_chat_template_multiline_strings);
 
     if ((!m_generation_config.num_assistant_tokens.has_value() || m_generation_config.num_assistant_tokens.value() == 0) &&
         draft_model_desc.generation_config.num_assistant_tokens.has_value() &&
@@ -487,7 +487,6 @@ EncodedResults StatefulGemma4MTPLLMPipeline::generate_tokens(const EncodedInputs
         });
     }
 
-    m_streaming_was_cancelled = streaming_status == StreamingStatus::CANCEL;
     if (streamer_ptr) {
         streamer_ptr->end();
     }
@@ -528,15 +527,8 @@ EncodedResults StatefulGemma4MTPLLMPipeline::generate_tokens(const EncodedInputs
     results.perf_metrics = m_sd_perf_metrics;
     results.extended_perf_metrics = std::make_shared<SDPerModelsPerfMetrics>(m_sd_perf_metrics);
 
-    if (!m_is_chat_active) {
-        m_target->reset_state();
-    }
-    return results;
-}
-
-void StatefulGemma4MTPLLMPipeline::finish_chat() {
-    StatefulSpeculativePipelineBase::finish_chat();
     m_target->reset_state();
+    return results;
 }
 
 SpeculativeDecodingMetrics StatefulGemma4MTPLLMPipeline::get_speculative_decoding_metrics() const {

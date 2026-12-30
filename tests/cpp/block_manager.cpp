@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <numeric>
 
 #include "continuous_batching/scheduler.hpp"
 #include "openvino/genai/generation_config.hpp"
@@ -52,6 +53,14 @@ void ensure_two_running_sequences(const ov::genai::SequenceGroup::Ptr& sequence_
     auto parent = sequence_group->get_running_sequences().at(0);
     sequence_group->fork_sequence(parent);
     ASSERT_EQ(sequence_group->num_running_seqs(), 2);
+}
+
+void set_block_timestamps_oldest_first(const ov::genai::BlocksPerLayer& blocks) {
+    // Make LRU eviction deterministic because the steady clock can give multiple blocks the same timestamp.
+    const auto timestamp = std::chrono::steady_clock::now();
+    for (size_t index = 0; index < blocks.size(); ++index) {
+        blocks[index]->set_timestamp(timestamp - std::chrono::seconds(blocks.size() - index));
+    }
 }
 
 class PrefixCachingCopyOnWriteLayerTest : public testing::TestWithParam<size_t> {};
@@ -1025,7 +1034,10 @@ TEST(TestBlockManager, PrefixCachingRollbackInvalidatesLatestOnlyEndpointWithLog
     producer_group->schedule_tokens(source_tokens.size());
     block_manager.append_slots(producer_group);
     producer_group->finish_iteration();
-    block_manager.free_sequence(producer_group->get_running_sequences().front()->get_id());
+    const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
+    const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
+    set_block_timestamps_oldest_first(producer_blocks);
+    block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23}, 73);
     pressure_group->schedule_tokens(4);
@@ -1347,7 +1359,10 @@ TEST(TestBlockManager, PrefixCachingRestoredLiveCheckpointRejectsCombinedDeficit
     producer_group->schedule_tokens(tokens.size());
     block_manager.append_slots(producer_group);
     producer_group->finish_iteration();
-    block_manager.free_sequence(producer_group->get_running_sequences().front()->get_id());
+    const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
+    const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
+    set_block_timestamps_oldest_first(producer_blocks);
+    block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23}, 90);
     pressure_group->schedule_tokens(4);
@@ -1392,7 +1407,10 @@ TEST(TestBlockManager, PrefixCachingRestoredLiveCheckpointWithSufficientCapacity
     producer_group->schedule_tokens(tokens.size());
     block_manager.append_slots(producer_group);
     producer_group->finish_iteration();
-    block_manager.free_sequence(producer_group->get_running_sequences().front()->get_id());
+    const auto producer_sequence_id = producer_group->get_running_sequences().front()->get_id();
+    const auto producer_blocks = block_manager.get_block_table(producer_sequence_id, 0);
+    set_block_timestamps_oldest_first(producer_blocks);
+    block_manager.free_sequence(producer_sequence_id);
 
     auto pressure_group = create_sequence_group(std::vector<int64_t>{20, 21, 22, 23, 24, 25, 26, 27}, 94);
     pressure_group->schedule_tokens(8);
@@ -1755,6 +1773,8 @@ TEST(TestBlockManager, PrefixCachingLatestOnlyRestoreKeepsLogicalOffsetWhenOlder
     const auto latest_checkpoint_idx = block_manager.get_block_table(producer_seq_id, 0).at(1)->get_index();
     block_manager.free_sequence(producer_seq_id);
 
+    set_block_timestamps_oldest_first({older_checkpoint, latest_checkpoint});
+
     std::vector<int64_t> pressure_tokens = {10, 11, 12, 13};
     auto pressure_group = create_sequence_group(pressure_tokens, 29);
     pressure_group->schedule_tokens(pressure_tokens.size());
@@ -1835,6 +1855,52 @@ TEST(TestBlockManager, PrefixRestorePlanningCapsFullRestoreToLatestStateRestore)
 
     kv_block_manager.free_sequence(consumer_seq_id);
     state_block_manager.free_sequence(consumer_seq_id);
+}
+
+TEST(TestBlockManager, PartialRestoredStateIsNotAnExactPreemptionCheckpoint) {
+    constexpr size_t block_size = 4;
+    ov::genai::BlockManager block_manager(5, true, block_size, 1, 0, true);
+
+    std::vector<int64_t> complete_tokens(16);
+    std::iota(complete_tokens.begin(), complete_tokens.end(), 0);
+    auto complete_producer = create_sequence_group(complete_tokens, 33);
+    complete_producer->schedule_tokens(complete_tokens.size());
+    block_manager.append_slots(complete_producer);
+    complete_producer->finish_iteration();
+    const auto old_eight_token_block = block_manager.get_block_table(
+        complete_producer->get_running_sequences().front()->get_id(), 0)[1];
+    block_manager.free_sequence(complete_producer->get_running_sequences().front()->get_id());
+    old_eight_token_block->set_timestamp(std::chrono::steady_clock::now() - std::chrono::hours(1));
+
+    std::vector<int64_t> partial_tokens = {0, 1, 2, 3, 4, 5, 6};
+    auto partial_producer = create_sequence_group(partial_tokens, 32);
+    partial_producer->schedule_tokens(partial_tokens.size());
+    block_manager.append_slots(partial_producer);
+    partial_producer->finish_iteration();
+    block_manager.free_sequence(partial_producer->get_running_sequences().front()->get_id());
+
+    std::vector<int64_t> consumer_tokens(20);
+    std::iota(consumer_tokens.begin(), consumer_tokens.end(), 0);
+    auto consumer = create_sequence_group(consumer_tokens, 34);
+    const auto plan = block_manager.get_prefix_restore_plan(consumer);
+    ASSERT_EQ(plan.block_content_lengths, (std::vector<size_t>{7, 12, 16}));
+    auto prepared_restore = block_manager.prepare_prefix_restore(consumer, plan);
+    ASSERT_TRUE(prepared_restore.has_value());
+    prepared_restore->apply();
+    prepared_restore.reset();
+    consumer->update_processed_tokens_num(plan.processed_tokens);
+
+    const auto parent = consumer->get_running_sequences().front();
+    EXPECT_EQ(block_manager.get_block_table_logical_start(parent->get_id()), 1);
+    EXPECT_EQ(block_manager.get_num_stored_blocks(parent->get_id()), 3);
+    EXPECT_EQ(block_manager.get_earliest_complete_checkpoint(parent->get_id()), 12);
+
+    const auto child = consumer->fork_sequence(parent);
+    block_manager.fork_sequence(parent->get_id(), child->get_id());
+    EXPECT_EQ(block_manager.get_earliest_complete_checkpoint(child->get_id()), 12);
+
+    block_manager.free_sequence(parent->get_id());
+    block_manager.free_sequence(child->get_id());
 }
 
 TEST(TestBlockManager, PrefixRestoreStalePlanReturnsFalseWithoutRestoring) {

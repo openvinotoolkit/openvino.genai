@@ -124,6 +124,17 @@ void init_ltx_video_transformer_3d_model(py::module_& m) {
                 latent (ov.Tensor): Latent video tensor.
                 timestep (ov.Tensor): Current timestep tensor.
                 Returns: Denoised latent tensor.
+            )")
+        .def("infer",
+             py::overload_cast<const ov::Tensor&, float>(&ov::genai::LTXVideoTransformer3DModel::infer),
+             py::call_guard<py::gil_scoped_release>(),
+             py::arg("latent"),
+             py::arg("timestep"),
+             R"(
+                Performs inference with one timestep shared by all tokens.
+                latent (ov.Tensor): Packed latent video tensor [B, S, C].
+                timestep (float): Current timestep.
+                Returns: Denoised latent tensor.
             )");
 }
 
@@ -197,7 +208,10 @@ void init_autoencoder_kl_ltx_video(py::module_& m) {
         .def_readonly("scaling_factor", &ov::genai::AutoencoderKLLTXVideo::Config::scaling_factor)
         .def_readonly("block_out_channels", &ov::genai::AutoencoderKLLTXVideo::Config::block_out_channels)
         .def_readonly("patch_size", &ov::genai::AutoencoderKLLTXVideo::Config::patch_size)
-        .def_readonly("patch_size_t", &ov::genai::AutoencoderKLLTXVideo::Config::patch_size_t);
+        .def_readonly("patch_size_t", &ov::genai::AutoencoderKLLTXVideo::Config::patch_size_t)
+        .def_readonly("spatial_compression_ratio", &ov::genai::AutoencoderKLLTXVideo::Config::spatial_compression_ratio)
+        .def_readonly("temporal_compression_ratio", &ov::genai::AutoencoderKLLTXVideo::Config::temporal_compression_ratio)
+        .def_readonly("timestep_conditioning", &ov::genai::AutoencoderKLLTXVideo::Config::timestep_conditioning);
 
     vae.def("get_config", &ov::genai::AutoencoderKLLTXVideo::get_config)
         .def("get_vae_scale_factor", &ov::genai::AutoencoderKLLTXVideo::get_vae_scale_factor)
@@ -244,13 +258,24 @@ void init_autoencoder_kl_ltx_video(py::module_& m) {
                     (mean + logvar); unused when it outputs a latent sample directly.
                 Returns: Normalized latent tensor.
             )")
-        .def("decode",
-             &ov::genai::AutoencoderKLLTXVideo::decode,
+           .def("decode",
+               py::overload_cast<const ov::Tensor&>(&ov::genai::AutoencoderKLLTXVideo::decode),
              py::call_guard<py::gil_scoped_release>(),
              py::arg("latent"),
              R"(
                 Decodes latent video to pixel space.
                 latent (ov.Tensor): Latent video tensor.
+                Returns: Decoded video tensor.
+            )")
+        .def("decode",
+             py::overload_cast<const ov::Tensor&, const ov::Tensor&>(&ov::genai::AutoencoderKLLTXVideo::decode),
+             py::call_guard<py::gil_scoped_release>(),
+             py::arg("latent"),
+             py::arg("timestep"),
+             R"(
+                Decodes latent video with timestep conditioning to pixel space.
+                latent (ov.Tensor): Latent video tensor.
+                timestep (ov.Tensor): Float32 timestep tensor shaped [B].
                 Returns: Decoded video tensor.
             )");
 }
@@ -312,6 +337,18 @@ void init_ltx2_video_transformer_3d_model(py::module_& m) {
         .def_readonly("perturbed_attn", &ov::genai::LTX2VideoTransformer3DModel::Config::perturbed_attn);
 
     ltx2_transformer.def("get_config", &ov::genai::LTX2VideoTransformer3DModel::get_config)
+        .def("has_input", &ov::genai::LTX2VideoTransformer3DModel::has_input, py::arg("name"),
+             "Returns whether the export has an input with this exact name.")
+        .def("set_rope_coords",
+             &ov::genai::LTX2VideoTransformer3DModel::set_rope_coords,
+             py::arg("video_coords"),
+             py::arg("audio_coords"),
+             R"(
+                Initializes positional inputs from f32 patch boundaries.
+                video_coords (ov.Tensor): Shape [B, 3, video_sequence_length, 2].
+                audio_coords (ov.Tensor): Shape [B, 1, audio_sequence_length, 2].
+                Computes and binds external RoPE, or binds coordinates for legacy exports.
+            )")
         .def(
             "compile",
             [](ov::genai::LTX2VideoTransformer3DModel& self, const std::string& device, const py::kwargs& kwargs) {

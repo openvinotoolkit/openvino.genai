@@ -73,6 +73,7 @@ updates:
       - "./tests/python_tests/"
       - "./tools/llm_bench/"
       - "./tools/who_what_benchmark/"
+      - "/.github/scripts/workflow_rerun/"
     schedule:
       interval: "daily"
       time: "06:00"
@@ -110,5 +111,6 @@ updates:
           - ">=1.0.0"
     groups:
       pip-dependencies:
+        group-by: dependency-name
         patterns:
           - "*"

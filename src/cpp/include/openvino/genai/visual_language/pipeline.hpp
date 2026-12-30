@@ -3,11 +3,15 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 #include <filesystem>
 
+#include "openvino/core/except.hpp"
 #include "openvino/genai/llm_pipeline.hpp"
+#include "openvino/genai/omni/streamer_base.hpp"
+#include "openvino/genai/omni/talker_results.hpp"
 #include "openvino/genai/streamer_base.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "openvino/genai/visual_language/perf_metrics.hpp"
@@ -32,6 +36,10 @@ public:
     // Outer index is per return sequence, aligned with intermediate_hidden_states;
     // inner is prompt tokens followed by that sequence's generated tokens.
     std::vector<std::vector<int64_t>> full_token_ids;
+
+    /// Speech output. VLMPipeline fills it only for LFM3-Omni when talker_speech_config.return_audio is true;
+    /// empty for other models. OmniPipeline also fills it for Qwen3-Omni. Preview API: subject to change.
+    TalkerResults speech_result;
 };
 
 /**
@@ -208,6 +216,42 @@ public:
                                        const std::vector<VideoMetadata>& videos_metadata,
                                        const GenerationConfig& generation_config,
                                        const StreamerVariant& streamer) = 0;
+
+    /// @brief Omni-streaming generate: additionally pushes every decode step's tokens and thinker
+    /// hidden states into `omni_streamer` as they are produced, so a talker reading the other end
+    /// of the same object can generate speech while text generation is still running. Used by
+    /// OmniPipeline; `omni_streamer` is null for conventional VLM use.
+    ///
+    /// Overriding is optional: this overload exists only to serve
+    /// `GenerationConfig::stream_text2speech`. With a null `omni_streamer` the default delegates to the
+    /// non-streaming overload above; with a non-null one it throws `ov::NotImplemented` rather than
+    /// quietly dropping the streamer and producing no speech. A backend that skips it still supports
+    /// non-streaming speech output in full — OmniPipeline calls the non-streaming overload above when
+    /// streaming is off.
+    /// @note This is a preview API and is subject to change.
+    virtual VLMDecodedResults generate(const std::string& prompt,
+                                       const std::vector<ov::Tensor>& images,
+                                       const std::vector<ov::Tensor>& videos,
+                                       const std::vector<ov::Tensor>& audios,
+                                       const std::vector<VideoMetadata>& videos_metadata,
+                                       const GenerationConfig& generation_config,
+                                       const StreamerVariant& streamer,
+                                       const std::shared_ptr<OmniStreamerBase>& omni_streamer);
+
+    /// @brief ChatHistory form of the omni-streaming generate above; same optional-override contract.
+    /// OmniPipeline uses this one for its ChatHistory overload rather than applying the chat template
+    /// itself and calling the string form: the multimodal normalization that places image and audio
+    /// tags inside the user message only happens on the ChatHistory path, and going through a
+    /// templated string changes the Thinker's output.
+    /// @note This is a preview API and is subject to change.
+    virtual VLMDecodedResults generate(const ChatHistory& history,
+                                       const std::vector<ov::Tensor>& images,
+                                       const std::vector<ov::Tensor>& videos,
+                                       const std::vector<ov::Tensor>& audios,
+                                       const std::vector<VideoMetadata>& videos_metadata,
+                                       const GenerationConfig& generation_config,
+                                       const StreamerVariant& streamer,
+                                       const std::shared_ptr<OmniStreamerBase>& omni_streamer);
 
     /// @brief Backend capability: true when the active execution path emits the per-step hidden
     /// states the talker consumes. Depends on how the model was loaded — only the continuous-batching
@@ -442,6 +486,35 @@ public:
         const StreamerVariant& streamer
     ) override;
 
+    /// @brief Omni-streaming generate. Forwards to the backing implementation; see VLMPipelineBase.
+    /// Only the continuous-batching backend can feed a talker — the SDPA fallback throws when
+    /// `omni_streamer` is non-null.
+    /// @note This is a preview API and is subject to change.
+    VLMDecodedResults generate(
+        const std::string& prompt,
+        const std::vector<ov::Tensor>& images,
+        const std::vector<ov::Tensor>& videos,
+        const std::vector<ov::Tensor>& audios,
+        const std::vector<VideoMetadata>& videos_metadata,
+        const GenerationConfig& generation_config,
+        const StreamerVariant& streamer,
+        const std::shared_ptr<OmniStreamerBase>& omni_streamer
+    ) override;
+
+    /// @brief ChatHistory form of the omni-streaming generate. Forwards to the backing
+    /// implementation; see VLMPipelineBase.
+    /// @note This is a preview API and is subject to change.
+    VLMDecodedResults generate(
+        const ChatHistory& history,
+        const std::vector<ov::Tensor>& images,
+        const std::vector<ov::Tensor>& videos,
+        const std::vector<ov::Tensor>& audios,
+        const std::vector<VideoMetadata>& videos_metadata,
+        const GenerationConfig& generation_config,
+        const StreamerVariant& streamer,
+        const std::shared_ptr<OmniStreamerBase>& omni_streamer
+    ) override;
+
     /// @brief Generate a response given a chat history and a single uint8 RGB image with [NHWC] or [HWC] layout.
     /// @param history Chat history with messages.
     /// For using media tags in prompt, see:
@@ -487,26 +560,6 @@ public:
             history, AnyMap{std::forward<Properties>(properties)...}
         );
     }
-
-    /// @brief Activate chat mode. Chat preserves previous history.
-    /// Calling start_chat() again or finish_chat() drops the memorized history.
-    /// @param system_message Some chat_templates contain system role
-    /// in addition to user and assistant roles. Set a message for that
-    /// role.
-    /// @deprecated start_chat() / finish_chat() API is deprecated and will be removed in the next major release.
-    /// Please, use generate() with ChatHistory argument.
-    OPENVINO_DEPRECATED(
-        "start_chat() / finish_chat() API is deprecated and will be removed in the next major release. "
-        "Please, use generate() with ChatHistory argument.")
-    void start_chat(const std::string& system_message="");
-
-    /// @brief Deactivate chat mode.
-    /// @deprecated start_chat() / finish_chat() API is deprecated and will be removed in the next major release.
-    /// Please, use generate() with ChatHistory argument.
-    OPENVINO_DEPRECATED(
-        "start_chat() / finish_chat() API is deprecated and will be removed in the next major release. "
-        "Please, use generate() with ChatHistory argument.")
-    void finish_chat();
 
     /// @brief Set a custom chat template. Can be used to deactivate
     /// chat_template application for chat mode if called with

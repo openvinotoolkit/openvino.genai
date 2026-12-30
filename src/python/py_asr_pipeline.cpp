@@ -23,6 +23,9 @@ using ov::genai::ASRGenerationConfig;
 using ov::genai::ASRPerfMetrics;
 using ov::genai::ASRPipeline;
 using ov::genai::ASRRawPerfMetrics;
+using ov::genai::ASRStreamingConfig;
+using ov::genai::ASRStreamingResult;
+using ov::genai::ASRStreamingSession;
 using ov::genai::AudioInputs;
 using ov::genai::GenerationConfig;
 using ov::genai::PerfMetrics;
@@ -36,20 +39,25 @@ namespace common_utils = ov::genai::common_bindings::utils;
 namespace {
 
 auto asr_generate_docstring = R"(
-    High level generate that receives raw speech as a vector of floats and returns decoded output.
+    High level generate that receives raw speech as a single audio input or a batch of audio inputs and returns decoded output.
+    The generation configuration applies to all audio inputs. Batch results are returned in input order.
+    Batches must be non-empty. Models without batching support accept at most one audio input per call,
+    either directly or as a batch of one.
 
-    :param audio_inputs: inputs in the form of list of floats. Required to be normalized to near [-1, 1] range and have 16k Hz sampling rate.
-    :type audio_inputs: list[float]
+    :param audio_inputs: a single audio input as a list of floats, or a non-empty list of such lists for a batch.
+                         Each audio input is required to be normalized to near [-1, 1] range and have 16k Hz sampling rate.
+    :type audio_inputs: list[float] | list[list[float]]
 
     :param generation_config: generation_config
     :type generation_config: ASRGenerationConfig
 
-    :param streamer: streamer either as a lambda with a boolean returning flag whether generation should be stopped.
-                     Streamer supported for short-form audio (< 30 seconds) with `return_timestamps=False` only
-    :type : Callable[[str], bool], ov.genai.StreamerBase
+    :param streamer: streamer either as a callback or as a StreamerBase instance.
+                     The callback receives decoded text and may return None or an integer StreamingStatus value.
+                     Handling of stop statuses depends on the model. Streaming is not supported for batches larger than one.
+    :type streamer: Callable[[str], int | None] | StreamerBase | None
 
     :param kwargs: arbitrary keyword arguments with keys corresponding to ASRGenerationConfig fields.
-    :type : dict
+    :type kwargs: dict
 
     :return: return results in decoded form
     :rtype: ASRDecodedResults
@@ -67,6 +75,11 @@ auto asr_decoded_results_docstring = R"(
     perf_metrics:       performance metrics with tpot, ttft, etc. of type ov::genai::ASRPerfMetrics.
     chunks:             optional chunks of resulting sequences with timestamps
     words:              optional chunks of resulting words with timestamps
+    metadata:           optional model-specific metadata for each transcription.
+                        Models without metadata support leave this unset (None in Python).
+                        When present, metadata[i] corresponds to texts[i]. Each map holds
+                        model-defined key/value metadata and may be empty when no metadata
+                        is predicted.
 )";
 
 auto asr_decoded_result_chunk_docstring = R"(
@@ -76,6 +89,67 @@ auto asr_decoded_result_chunk_docstring = R"(
     :param end_ts   chunk end time in seconds
     :param text     chunk text
     :param token_ids token ids corresponding to the chunk text
+)";
+
+auto asr_streaming_config_docstring = R"(
+    ASRStreamingConfig
+
+    Parameters of an ASRStreamingSession.
+
+    :param chunk_size_sec: Duration of new audio required before read() runs a decode pass, and the unit of the
+                           chunk counts below. Must be > 0.
+    :type chunk_size_sec: float
+
+    :param window_max_chunk_num: Re-decode models: maximum audio window decoded per pass, in chunks.
+                                 0 = unbounded. Must be 0 or greater than both window_rollback_chunk_num and
+                                 warmup_pass_num.
+    :type window_max_chunk_num: int
+
+    :param window_rollback_chunk_num: Re-decode models: chunks of already decoded audio the window is trimmed back
+                                      to when it exceeds window_max_chunk_num.
+    :type window_rollback_chunk_num: int
+
+    :param warmup_pass_num: Re-decode models: the first warmup_pass_num decode passes never commit text; the pass
+                            right after also runs prefix-free. Must be less than window_max_chunk_num when the
+                            latter is nonzero.
+    :type warmup_pass_num: int
+
+    :param context_rollback_token_num: Re-decode models: tokens at the tail of each pass treated as unstable and
+                                       excluded from committed text.
+    :type context_rollback_token_num: int
+)";
+
+auto asr_streaming_result_docstring = R"(
+    Result of one decode pass of an ASRStreamingSession.
+
+    :param language: Detected or forced language.
+    :type language: str
+
+    :param committed_text: All stable text so far. Append-only across results.
+    :type committed_text: str
+
+    :param new_committed_text: Stable text added by this result.
+    :type new_committed_text: str
+
+    :param partial_text: Unstable tail that may change in the next result. Always empty for native streaming models.
+    :type partial_text: str
+
+    :param is_final: True for the last result after end().
+    :type is_final: bool
+
+    :param perf_metrics: Metrics of this decode pass.
+    :type perf_metrics: ASRPerfMetrics
+)";
+
+auto asr_streaming_session_docstring = R"(
+    Streaming transcription of one audio stream.
+
+    push() only buffers audio. read() returns the next result and runs the decode pass that produces it on the calling
+    thread. end() closes input; subsequent read() calls drain the remaining audio and the last result has
+    is_final == True. push()/end() may be called from one thread while read() is called from another.
+    The pipeline's concurrency slot is reserved by the first read() that runs a decode pass and released as soon as
+    the last decode pass (after end()) completes. read() raises if the pipeline cannot serve another concurrent
+    session at that point.
 )";
 
 auto asr_generation_config_docstring = R"(
@@ -136,6 +210,18 @@ auto asr_generation_config_docstring = R"(
                             For Qwen3-ASR, ASRPipeline must be constructed with a
                             pre-configured ASRForcedAligner.
     :type word_timestamps: bool
+
+    :param return_avg_logprob: If True, report Whisper's per-window average token log-probabilities in
+                               metadata[i]["avg_logprobs"]. EOT is included when generated; otherwise the sum is
+                               divided by the number of generated tokens plus one. Not supported for non-Whisper
+                               models, beam search, stop_strings, ignore_eos, or NPU.
+    :type return_avg_logprob: bool
+
+    :param return_no_speech_prob: If True, report in metadata[audio]["no_speech_probs"][window] the probability of
+                                  Whisper's no-speech token at the start-of-transcript position of each processing
+                                  window, before token suppression or timestamp rules. Supported by Whisper models
+                                  only, and not by the current NPU integration.
+    :type return_no_speech_prob: bool
 
     :param alignment_heads: Encoder attention alignment heads used for word-level timestamps prediction.
                             Each pair represents (layer_index, head_index).
@@ -275,6 +361,8 @@ void init_asr_pipeline(py::module_& m) {
         .def_readwrite("task", &ASRGenerationConfig::task)
         .def_readwrite("return_timestamps", &ASRGenerationConfig::return_timestamps)
         .def_readwrite("word_timestamps", &ASRGenerationConfig::word_timestamps)
+        .def_readwrite("return_avg_logprob", &ASRGenerationConfig::return_avg_logprob)
+        .def_readwrite("return_no_speech_prob", &ASRGenerationConfig::return_no_speech_prob)
         .def_readwrite("alignment_heads", &ASRGenerationConfig::alignment_heads)
         .def_readwrite("initial_prompt", &ASRGenerationConfig::initial_prompt)
         .def_readwrite("hotwords", &ASRGenerationConfig::hotwords)
@@ -310,6 +398,8 @@ void init_asr_pipeline(py::module_& m) {
              &ASRPerfMetrics::get_word_level_timestamps_processing_duration)
         .def("get_encode_inference_duration", &ASRPerfMetrics::get_encode_inference_duration)
         .def("get_decode_inference_duration", &ASRPerfMetrics::get_decode_inference_duration)
+        .def("__add__", &ASRPerfMetrics::operator+, py::arg("metrics"))
+        .def("__iadd__", &ASRPerfMetrics::operator+=, py::arg("right"))
         .def_readonly("asr_raw_metrics", &ASRPerfMetrics::asr_raw_metrics);
 
     py::class_<ASRDecodedResultChunk>(m, "ASRDecodedResultChunk", asr_decoded_result_chunk_docstring)
@@ -331,6 +421,18 @@ void init_asr_pipeline(py::module_& m) {
         .def_readonly("languages", &ASRDecodedResults::languages)
         .def_readonly("chunks", &ASRDecodedResults::chunks)
         .def_readonly("words", &ASRDecodedResults::words)
+        .def_property_readonly("metadata",
+                               [](const ASRDecodedResults& dr)
+                                   -> py::typing::Optional<py::typing::List<py::typing::Dict<py::str, py::object>>> {
+                                   if (!dr.metadata.has_value()) {
+                                       return py::none();
+                                   }
+                                   py::list metadata;
+                                   for (const auto& entry : dr.metadata.value()) {
+                                       metadata.append(pyutils::any_map_to_py_object(entry));
+                                   }
+                                   return metadata;
+                               })
         .def_readonly("perf_metrics", &ASRDecodedResults::perf_metrics)
         .def("__repr__", [](const ASRDecodedResults& dr) -> py::str {
             auto valid_utf8_strings = pyutils::handle_utf8((std::vector<std::string>)dr);
@@ -344,6 +446,65 @@ void init_asr_pipeline(py::module_& m) {
             res += py::str(std::to_string(dr.scores.back())) + py::str(": ") +
                    valid_utf8_strings[valid_utf8_strings.size() - 1];
             return res;
+        });
+
+    py::class_<ASRStreamingConfig>(m, "ASRStreamingConfig", asr_streaming_config_docstring)
+        .def(py::init<>())
+        .def_readwrite("chunk_size_sec", &ASRStreamingConfig::chunk_size_sec)
+        .def_readwrite("window_max_chunk_num", &ASRStreamingConfig::window_max_chunk_num)
+        .def_readwrite("window_rollback_chunk_num", &ASRStreamingConfig::window_rollback_chunk_num)
+        .def_readwrite("warmup_pass_num", &ASRStreamingConfig::warmup_pass_num)
+        .def_readwrite("context_rollback_token_num", &ASRStreamingConfig::context_rollback_token_num);
+
+    py::class_<ASRStreamingResult>(m, "ASRStreamingResult", asr_streaming_result_docstring)
+        .def(py::init<>())
+        .def_readwrite("language", &ASRStreamingResult::language)
+        .def_readwrite("committed_text", &ASRStreamingResult::committed_text)
+        .def_readwrite("new_committed_text", &ASRStreamingResult::new_committed_text)
+        .def_readwrite("partial_text", &ASRStreamingResult::partial_text)
+        .def_readwrite("is_final", &ASRStreamingResult::is_final)
+        .def_readwrite("perf_metrics", &ASRStreamingResult::perf_metrics)
+        .def("__repr__", [](const ASRStreamingResult& result) {
+            return py::str("ASRStreamingResult(language='" + result.language + "', committed_text='" +
+                           result.committed_text + "', new_committed_text='" + result.new_committed_text +
+                           "', partial_text='" + result.partial_text +
+                           "', is_final=" + (result.is_final ? "True" : "False") + ")");
+        });
+
+    py::class_<ASRStreamingSession>(m, "ASRStreamingSession", asr_streaming_session_docstring)
+        .def(py::init([](ASRPipeline& pipeline,
+                         const std::optional<ASRStreamingConfig>& streaming_config,
+                         const std::optional<ASRGenerationConfig>& generation_config) {
+                 return std::make_unique<ASRStreamingSession>(pipeline,
+                                                              streaming_config.value_or(ASRStreamingConfig{}),
+                                                              generation_config);
+             }),
+             py::arg("pipeline"),
+             py::arg("streaming_config") = py::none(),
+             py::arg("generation_config") = py::none())
+        .def("push",
+             [](ASRStreamingSession& session, const std::vector<float>& audio) {
+                 py::gil_scoped_release release;
+                 session.push(audio);
+             },
+             py::arg("audio"),
+             "Append mono 16 kHz float32 audio samples. Never runs inference.")
+        .def("end",
+             [](ASRStreamingSession& session) {
+                 py::gil_scoped_release release;
+                 session.end();
+             },
+             "Close input. read() then drains the remaining audio.")
+        .def("read",
+             [](ASRStreamingSession& session) {
+                 py::gil_scoped_release release;
+                 return session.read();
+             },
+             "Return the next result, or None if no decode pass is due or the final result was already returned. "
+             "Raises if this is the first read() to need a decode pass and the pipeline cannot serve another "
+             "concurrent session right now.")
+        .def("__repr__", [](const ASRStreamingSession&) {
+            return py::str("ASRStreamingSession()");
         });
 
     py::class_<ASRPipeline>(m, "ASRPipeline", "Automatic speech recognition pipeline")
@@ -365,6 +526,13 @@ void init_asr_pipeline(py::module_& m) {
             forced_aligner (ASRForcedAligner): Pre-constructed forced aligner instance.
                 Only supported for Qwen3-ASR. Required when requesting
                 generate(..., word_timestamps=True).
+            chunk_length_s (int): Maximum length in seconds of an audio chunk processed by one inference.
+                Longer audio is split into chunks and the results are merged. Only supported for SenseVoiceSmall.
+                By default CPU and GPU do not split audio and NPU uses 30 seconds.
+            mask_padding (bool): Whether the NPU model masks the padding of the audio. Defaults to True.
+                Only supported for SenseVoiceSmall on NPU. Set to False to lower latency (for example, with a 5 s
+                chunk the NPU inference latency is about 17% lower and the first token latency about 11% lower), but
+                audio much shorter than chunk_length_s can be transcribed less accurately.
         )")
 
         .def(
@@ -377,7 +545,7 @@ void init_asr_pipeline(py::module_& m) {
                 return call_asr_common_generate(pipe, audio_inputs, generation_config, streamer, kwargs);
             },
             py::arg("audio_inputs"),
-            "List of floats representing raw speech audio. "
+            "List of floats representing raw speech audio, or a list of such lists for a batch. "
             "Required to be normalized to near [-1, 1] range and have 16k Hz sampling rate.",
             py::arg("generation_config") = std::nullopt,
             "generation_config",
