@@ -18,14 +18,16 @@ public:
         const SchedulerConfig& scheduler_config,
         const std::string& device,
         const ov::AnyMap& properties,
-        const ov::genai::GenerationConfig& generation_config) :
+        const ov::genai::GenerationConfig& generation_config,
+        const ContinuousBatchingProperties& cb_properties = {}) :
     ContinuousBatchingImpl{ model,
                             tokenizer,
                             scheduler_config,
                             device,
                             properties,
                             generation_config,
-                            true } {};
+                            true,
+                            cb_properties } {};
 
     ContinuousBatchingForPromptLookupImpl(const std::shared_ptr<ov::Model>& model,
                                           std::shared_ptr<InputsEmbedder> inputs_embedder,
@@ -33,7 +35,8 @@ public:
                                           const SchedulerConfig& scheduler_config,
                                           const std::string& device,
                                           const ov::AnyMap& properties,
-                                          const ov::genai::GenerationConfig& generation_config)
+                                          const ov::genai::GenerationConfig& generation_config,
+                                          const ContinuousBatchingProperties& cb_properties = {})
         : ContinuousBatchingImpl{model,
                                  inputs_embedder,
                                  tokenizer,
@@ -41,7 +44,8 @@ public:
                                  device,
                                  properties,
                                  generation_config,
-                                 true} {};
+                                 true,
+                                 cb_properties} {};
 
     void generate_candidates_for_prompt_lookup() override;
 

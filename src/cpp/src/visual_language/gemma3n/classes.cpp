@@ -51,8 +51,9 @@ InputsEmbedderGemma3n::InputsEmbedderGemma3n(const VLMConfig& vlm_config,
                                              const VLMModelSource& source,
                                              const Tokenizer& tokenizer,
                                              const std::string& device,
-                                             const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
+                                             const ov::AnyMap device_config,
+                                             InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
     auto core = utils::singleton_core();
     auto model = source.read_model("text_embeddings_per_layer");
     const auto properties = utils::get_model_properties(device_config, "text_embeddings_per_layer", device);
@@ -66,12 +67,16 @@ InputsEmbedderGemma3n::InputsEmbedderGemma3n(const VLMConfig& vlm_config,
 }
 
 std::vector<ov::genai::EncodedImage> InputsEmbedderGemma3n::encode_images(const std::vector<ov::Tensor>& images) {
+    if (images.empty()) {
+        return {};
+    }
+    const auto& encoder = require_vision_encoder();
     std::vector<EncodedImage> embeds;
 
     std::vector<ov::Tensor> single_images = to_single_image_tensors(images);
     embeds.reserve(single_images.size());
     for (const ov::Tensor& image : single_images) {
-        embeds.emplace_back(m_vision_encoder->encode(image));
+        embeds.emplace_back(encoder->encode(image));
     }
 
     return embeds;
@@ -147,6 +152,10 @@ ov::Tensor InputsEmbedderGemma3n::get_inputs_embeds(const std::string& prompt,
         utils::merge_text_and_image_embeddings_llava(input_ids, text_embeds, image_embeds, image_token_id);
 
     return inputs_embeds;
+}
+
+void InputsEmbedderGemma3n::prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor&) {
+    m_lm_extra_inputs["per_layer_inputs"] = get_per_layer_embeddings(input_ids);
 }
 
 std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderGemma3n::get_position_ids(const size_t inputs_embeds_size,

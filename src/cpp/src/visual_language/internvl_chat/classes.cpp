@@ -222,9 +222,12 @@ InputsEmbedderInternVLChat::InputsEmbedderInternVLChat(const VLMConfig& vlm_conf
                                                        const VLMModelSource& source,
                                                        const Tokenizer& tokenizer,
                                                        const std::string& device,
-                                                       const ov::AnyMap device_config)
-    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config) {
-    static_cast<VisionEncoderInternVLChat&>(*m_vision_encoder).update_vision_config(m_vlm_config);
+                                                       const ov::AnyMap device_config,
+                                                       InputsEmbedder::ModalityFlags requested_modalities)
+    : IInputsEmbedder(vlm_config, source, tokenizer, device, device_config, requested_modalities) {
+    if (m_vision_encoder) {
+        static_cast<VisionEncoderInternVLChat&>(*m_vision_encoder).update_vision_config(m_vlm_config);
+    }
 }
 
 NormalizedPrompt InputsEmbedderInternVLChat::normalize_prompt(const std::string& prompt, size_t base_id, const std::vector<EncodedImage>& images) const {

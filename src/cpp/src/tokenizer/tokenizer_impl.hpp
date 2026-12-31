@@ -47,6 +47,7 @@ public:
     std::string m_pad_token = {};
     std::string m_bos_token = {};
     std::string m_eos_token = {};
+    std::string m_model_type = {};
     std::string m_chat_template = {};
     std::string m_original_chat_template = {};
     std::vector<std::string> m_vocab = {};

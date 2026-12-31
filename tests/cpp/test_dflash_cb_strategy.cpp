@@ -536,7 +536,7 @@ protected:
             m_sampler = std::make_shared<ov::genai::Sampler>();
             m_sampler->set_collect_draft_proposals(true);
             m_sampler->set_block_sampling(candidate_position_offset);
-            dflash_mode_enabled = true;
+            set_speculative_config(ov::genai::SpeculativeDecodingConfig::dflash(false, false));
             m_dflash_mask_token_id = MASK_TOKEN;
             m_dflash_candidate_position_offset = candidate_position_offset;
             ov::Core core;

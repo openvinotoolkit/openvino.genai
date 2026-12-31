@@ -268,7 +268,7 @@ StatefulGemma4MTPLLMPipeline::StatefulGemma4MTPLLMPipeline(const ModelDesc& targ
     if (assistant_desc.device.empty()) {
         assistant_desc.device = target_model_desc.device;
     }
-    if (assistant_desc.properties.empty() && assistant_desc.device == target_model_desc.device) {
+    if (assistant_desc.inherits_main_properties() && assistant_desc.device == target_model_desc.device) {
         assistant_desc.properties = target_model_desc.properties;
     }
     m_target = std::make_unique<Gemma4MTPTargetWrapper>(target_model_desc);

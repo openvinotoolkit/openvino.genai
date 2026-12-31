@@ -25,7 +25,8 @@ public:
                           const VLMModelSource& source,
                           const Tokenizer& tokenizer,
                           const std::string& device,
-                          const ov::AnyMap device_config);
+                          const ov::AnyMap device_config,
+                          InputsEmbedder::ModalityFlags requested_modalities = InputsEmbedder::ModalityFlag::ALL);
 
     ov::Tensor get_inputs_embeds(
         const std::string& prompt,
@@ -49,6 +50,8 @@ public:
     void finish_chat() override;
 
 protected:
+    void prepare_inputs_for_token_ids(const ov::Tensor& input_ids, const ov::Tensor& inputs_embeds) override;
+    void set_text_only_lm_extra_inputs(const ov::Tensor& input_ids, const ov::Tensor& text_embeds);
     // Cached input_ids from last get_encoded_input_ids() call within get_inputs_embeds().
     // Allows subclasses to access input_ids without re-tokenizing (which corrupts cache state).
     ov::Tensor m_last_input_ids;

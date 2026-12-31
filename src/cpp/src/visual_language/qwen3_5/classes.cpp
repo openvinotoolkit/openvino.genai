@@ -10,14 +10,9 @@ InputsEmbedderQwen3_5::InputsEmbedderQwen3_5(const VLMConfig& vlm_config,
                                              const VLMModelSource& source,
                                              const Tokenizer& tokenizer,
                                              const std::string& device,
-                                             const ov::AnyMap device_config)
-    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config) {
-    patch_chat_template();
-}
-
-void InputsEmbedderQwen3_5::patch_chat_template() {
-    set_chat_template_patcher(m_tokenizer, utils::patch_chat_template_undefined_tests);
-}
+                                             const ov::AnyMap device_config,
+                                             InputsEmbedder::ModalityFlags requested_modalities)
+    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 std::pair<ov::Tensor, int64_t> InputsEmbedderQwen3_5::create_position_ids(
     const ov::Tensor& input_ids_tensor,

@@ -95,8 +95,9 @@ InputsEmbedderQwen2_5_VL::InputsEmbedderQwen2_5_VL(const VLMConfig& vlm_config,
                                                    const VLMModelSource& source,
                                                    const Tokenizer& tokenizer,
                                                    const std::string& device,
-                                                   const ov::AnyMap device_config)
-    : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config) {}
+                                                   const ov::AnyMap device_config,
+                                                   InputsEmbedder::ModalityFlags requested_modalities)
+    : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config, requested_modalities) {}
 
 std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen2_5_VL::run_video_image_embeddings_merger(
     const std::vector<EncodedImage>& images, 
@@ -118,7 +119,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen2_5_VL::run_video_image_embe
 
     auto [window_index, cu_window_seqlens] = qwen2_5_vl_utils::get_window_index(
         reordered_vision_grid_thw,
-        m_vision_encoder->get_processor_config(),
+        get_processor_config(),
         m_vlm_config
     );
 

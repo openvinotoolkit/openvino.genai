@@ -13,17 +13,27 @@ template<class... Ts> struct overloaded : Ts... {using Ts::operator()...;};
 template<class... Ts> overloaded(Ts...) -> overloaded<Ts...>;
 
 GenerationHandle
+ContinuousBatchingPipeline::PromptLookupImpl::add_prepared_request(
+    uint64_t request_id,
+    const PreparedPrompt& prompt,
+    const ov::genai::GenerationConfig& sampling_params) {
+    OPENVINO_ASSERT(sampling_params.is_prompt_lookup(), "`max_ngram_size` && `num_assistant_tokens` should be specified for `prompt lookup decoding`");
+    return m_pipeline->add_prepared_request(request_id, prompt, sampling_params);
+}
+
+GenerationHandle
 ContinuousBatchingPipeline::PromptLookupImpl::add_request(uint64_t request_id,
                                                           const ov::Tensor& input_ids,
                                                           const ov::genai::GenerationConfig& sampling_params,
                                                           std::optional<ov::Tensor> prompt_ids,
                                                           std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs) {
-    OPENVINO_ASSERT(sampling_params.is_prompt_lookup(), "`max_ngram_size` && `num_assistant_tokens` should be specified for `prompt lookup decoding`");
-    return m_pipeline->add_request(request_id,
-                                   input_ids,
-                                   sampling_params,
-                                   prompt_ids,
-                                   lm_extra_inputs);
+    PreparedPrompt prepared;
+    prepared.inputs = input_ids;
+    prepared.prompt_ids = std::move(prompt_ids);
+    if (lm_extra_inputs.has_value()) {
+        prepared.lm_extra_inputs = std::move(*lm_extra_inputs);
+    }
+    return add_prepared_request(request_id, prepared, sampling_params);
 }
 
 GenerationHandle
@@ -96,17 +106,14 @@ void ContinuousBatchingPipeline::PromptLookupImpl::step() {
 }
 
 std::vector<EncodedGenerationResult>
-ContinuousBatchingPipeline::PromptLookupImpl::generate(const std::vector<ov::Tensor>& input_ids,
-                                                       const std::vector<GenerationConfig>& sampling_params,
-                                                       const StreamerVariant& streamer,
-                                                       const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids,
-                                                       const std::optional<std::vector<ov::Tensor>>& prompt_ids,
-                                                       const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list) {
+ContinuousBatchingPipeline::PromptLookupImpl::generate_prepared(const std::vector<PreparedPrompt>& prompts,
+                                                                const std::vector<GenerationConfig>& sampling_params,
+                                                                const StreamerVariant& streamer) {
     m_perf_metrics = PerfMetrics();
     m_perf_metrics.raw_metrics.m_inference_durations =  {{ MicroSeconds(0.0f) }};
 
     OPENVINO_ASSERT(!has_non_finished_requests(), "Generate cannot be called while ContinuousBatchingPipeline is already in running state. Use ContinuousBatchingPipeline::add_request");
-    OPENVINO_ASSERT(input_ids.size() == sampling_params.size());
+    OPENVINO_ASSERT(prompts.size() == sampling_params.size());
 
     ManualTimer generate_timer("speculative_decoding: generate()");
     generate_timer.start();
@@ -120,27 +127,19 @@ ContinuousBatchingPipeline::PromptLookupImpl::generate(const std::vector<ov::Ten
 
     const auto streamer_ptr = std::make_shared<ThreadedStreamerWrapper>(streamer, m_tokenizer);
 
-    OPENVINO_ASSERT(!streamer_ptr->has_callback() || input_ids.size() == 1 && (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial()),
+    OPENVINO_ASSERT(!streamer_ptr->has_callback() || prompts.size() == 1 && (sampling_params[0].is_greedy_decoding() || sampling_params[0].is_multinomial()),
         "Currently streaming is possible only with batch size=1 and only for greedy or multinomial decoding");
-    
-    if (lm_extra_inputs_list.has_value()) {
-        OPENVINO_ASSERT(lm_extra_inputs_list->size() == input_ids.size(), "lm_extra_inputs_list size must match input_ids size.");
-    }
 
     std::vector<GenerationHandle> generations;
     try {
-        for (size_t request_id = 0; request_id < input_ids.size(); ++request_id) {
-            OPENVINO_ASSERT(1 == input_ids[request_id].get_shape().at(0), "Use multiple tensors to pass a batch.");   
-            OPENVINO_ASSERT(sampling_params[request_id].is_prompt_lookup(), "`max_ngram_size` && `num_assistant_tokens` should be specified for `prompt lookup decoding`"); 
+        for (size_t request_id = 0; request_id < prompts.size(); ++request_id) {
+            OPENVINO_ASSERT(1 == prompts[request_id].inputs.get_shape().at(0), "Use multiple tensors to pass a batch.");
+            OPENVINO_ASSERT(sampling_params[request_id].is_prompt_lookup(), "`max_ngram_size` && `num_assistant_tokens` should be specified for `prompt lookup decoding`");
 
-            bool has_valid_pid = prompt_ids.has_value() && request_id < prompt_ids->size();
-            bool has_valid_lm_extra_inputs = lm_extra_inputs_list.has_value() && request_id < lm_extra_inputs_list->size();
-            generations.push_back(m_pipeline->add_request(
+            generations.push_back(m_pipeline->add_prepared_request(
                 request_id,
-                input_ids[request_id],
-                sampling_params[request_id],
-                has_valid_pid ? std::make_optional((*prompt_ids)[request_id]) : std::nullopt,
-                has_valid_lm_extra_inputs ? std::make_optional((*lm_extra_inputs_list)[request_id]) : std::nullopt
+                prompts[request_id],
+                sampling_params[request_id]
             ));
         }
     } catch (...) {
@@ -218,7 +217,7 @@ ContinuousBatchingPipeline::PromptLookupImpl::generate(const std::vector<ov::Ten
         results.push_back(std::move(result));
     }
 
-    OPENVINO_ASSERT(results.size() == input_ids.size());
+    OPENVINO_ASSERT(results.size() == prompts.size());
     generate_timer.end();
     return results;
 }
