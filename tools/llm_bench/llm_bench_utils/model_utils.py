@@ -122,6 +122,8 @@ def get_param_from_file(args, input_key):
                     log.info(f'Read prompts from {input_prompt}')
                     with open(input_prompt, 'r', encoding='utf-8') as f:
                         for line in f:
+                            if not line.strip():
+                                continue
                             data = json.loads(line)
                             data_list.append(data)
                             sources.append(input_prompt)
