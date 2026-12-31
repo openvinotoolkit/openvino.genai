@@ -392,6 +392,8 @@ public:
         const auto& plugin_properties = scheduled.first;
         auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
         embedder_properties.erase(ov::genai::prompt_lookup.name());
+        embedder_properties.erase(utils::DRAFT_MODEL_ARG_NAME);
+        const bool has_draft = plugin_properties.count(utils::DRAFT_MODEL_ARG_NAME) != 0;
         auto embedder = std::make_shared<InputsEmbedder>(model_source, tokenizer, device, embedder_properties);
         const auto paged = [&]() {
             return std::make_shared<VLMContinuousBatchingAdapter>(language_model,
@@ -403,7 +405,8 @@ public:
                                                                   plugin_properties,
                                                                   generation_config);
         };
-        if (utils::explicitly_requires_paged_attention(user_properties))
+        // Speculative decoding runs only on the paged attention backend.
+        if (utils::explicitly_requires_paged_attention(user_properties) || has_draft)
             return paged();
 #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
         if (attention_backend == PA_BACKEND) {

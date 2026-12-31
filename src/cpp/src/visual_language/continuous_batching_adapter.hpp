@@ -6,8 +6,11 @@
 #include "continuous_batching/pipeline_base.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "lora/helper.hpp"
+#include "model_desc.hpp"
 #include "openvino/genai/continuous_batching_pipeline.hpp"
 #include "prompt_lookup/prompt_lookup_impl.hpp"
+#include "speculative_decoding/continuous_batching/dflash_strategy.hpp"
+#include "speculative_decoding/dflash_model_transforms.hpp"
 #include "utils.hpp"
 #include "visual_language/chat_history_state.hpp"
 #include "visual_language/pipeline_base.hpp"
@@ -30,10 +33,31 @@ public:
                                  const GenerationConfig& generation_config)
         : m_vlm_config(config) {
         auto backend_properties = properties;
+        auto draft_model_desc = extract_draft_model_from_config(backend_properties);
         bool prompt_lookup_enabled = false;
         if (const auto it = backend_properties.find(ov::genai::prompt_lookup.name()); it != backend_properties.end()) {
             prompt_lookup_enabled = it->second.as<bool>();
             backend_properties.erase(it);
+        }
+        if (draft_model_desc.model) {
+            // Only DFlash drafts read the VLM's inputs_embeds stream.
+            const auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_desc.properties);
+            OPENVINO_ASSERT(dflash_rt_info.dflash_mode,
+                            "This VLM pipeline supports only DFlash draft models for speculative decoding.");
+            OPENVINO_ASSERT(!prompt_lookup_enabled,
+                            "Speculative decoding and prompt lookup decoding are mutually exclusive");
+            ModelDesc main_model_desc(language_model,
+                                      tokenizer,
+                                      embedder,
+                                      device,
+                                      backend_properties,
+                                      scheduler_config,
+                                      generation_config);
+            m_impl.m_impl = std::make_shared<ContinuousBatchingPipeline::DFlashDecodingImpl>(main_model_desc,
+                                                                                             draft_model_desc,
+                                                                                             dflash_rt_info);
+            set_attention_backend(PA_BACKEND);
+            return;
         }
         if (prompt_lookup_enabled) {
             // TODO(CVS-201701): Apply this Prompt Lookup + LoRA config handling to the other constructors.

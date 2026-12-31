@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -138,7 +139,7 @@ bool is_supported_gguf_language_projector(const std::string& architecture,
              architecture == "qwen3vlmoe") &&
             projector == "qwen3vl_merger") ||
            (architecture == "lfm3" && projector == "lfm3vl") ||
-           (architecture == "muse-glimmer" && projector == "muse-glimmer");
+           (architecture == "muse-glimmer" && (projector == "muse-glimmer" || projector == "muse-glimmer-1.5"));
 }
 
 namespace {
@@ -305,12 +306,19 @@ Configs gguf_configs(const std::string& architecture,
     }
     if (architecture == "muse-glimmer") {
         c.config["model_type"] = "muse_glimmer";
-        // GGUF collapses HF's two-frame patch kernel.
-        c.image["temporal_patch_size"] = 1;
-        // mtmd PROJECTOR_TYPE_MUSE_GLIMMER: set_limit_image_tokens(1, 4096); frames use the image limit.
+        const bool frame_pairs = projector == "muse-glimmer-1.5";
+        // 1.0 GGUF collapses HF's two-frame patch kernel; 1.5 keeps both temporal slabs.
+        c.image["temporal_patch_size"] = frame_pairs ? 2 : 1;
+        // mtmd PROJECTOR_TYPE_MUSE_GLIMMER(_1_5): set_limit_image_tokens(1, 4096).
         c.image["max_image_tokens"] = 4096;
         c.unsampled_video_from_image();
-        c.video["max_video_frame_tokens"] = 4096;
+        if (frame_pairs) {
+            // mtmd 1.5 video: 2x2 frame pooling, 256 tokens per frame pair.
+            c.video["pool_size"] = 2;
+            c.video["max_video_frame_tokens"] = 256;
+        } else {
+            c.video["max_video_frame_tokens"] = 4096;
+        }
         return c;
     }
     const bool qwen3vl = architecture == "qwen3vl" || architecture == "qwen3vlmoe";
@@ -405,8 +413,12 @@ void validate_gguf_multimodal_dimensions(const std::shared_ptr<ov::Model>& langu
 }
 
 GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language, ov::AnyMap& properties) {
-    OPENVINO_ASSERT(properties.count(utils::DRAFT_MODEL_ARG_NAME) == 0,
-                    "draft_model is not supported for GGUF VLMPipeline");
+    // The draft is resolved by the continuous batching backend, which supports DFlash drafts.
+    std::optional<ov::Any> draft_model;
+    if (const auto draft = properties.find(utils::DRAFT_MODEL_ARG_NAME); draft != properties.end()) {
+        draft_model = draft->second;
+        properties.erase(draft);
+    }
     const auto it = properties.find(mmproj_path.name());
     OPENVINO_ASSERT(it != properties.end(), "A language GGUF requires mmproj_path for VLMPipeline");
     std::string mmproj;
@@ -426,6 +438,8 @@ GGUFMultimodalModels read_gguf_multimodal(const std::filesystem::path& language,
     properties = std::move(gguf_properties.rest);
     utils::clear_false_prompt_lookup_from_config(properties);
     utils::validate_vlm_model_properties(properties);
+    if (draft_model)
+        properties[utils::DRAFT_MODEL_ARG_NAME] = *draft_model;
 
     namespace gguf = ov::frontend::gguf;
     GGUFMultimodalModels result;

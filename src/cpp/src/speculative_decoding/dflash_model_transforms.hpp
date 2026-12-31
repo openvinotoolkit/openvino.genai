@@ -94,6 +94,12 @@ void apply_dflash_gpu_compile_properties(const DFlashRTInfo& info,
 void read_markov_head(const std::filesystem::path& models_path, ov::AnyMap& properties);
 
 /**
+ * @brief Same as read_markov_head(models_path, properties) for a Markov head model that was already converted,
+ * such as the markov_head model of a GGUF DFlash-2 draft.
+ */
+void read_markov_head(const std::shared_ptr<ov::Model>& markov_head_model, ov::AnyMap& properties);
+
+/**
  * @brief Keeps one computation of the Markov head model and stores it in properties for
  * extract_dflash_info_from_config().
  *

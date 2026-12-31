@@ -46,32 +46,30 @@ std::pair<int, int> compute_image_size(const int image_width,
     const std::array<int, 2> width_candidates{static_cast<int>(std::floor(image_grid_width)),
                                               static_cast<int>(std::ceil(image_grid_width))};
 
-    std::vector<std::pair<int, int>> candidates;
+    // The closest aspect ratio wins; equally close grids prefer more tokens, as in llama.cpp mtmd.
+    const float source_ratio = static_cast<float>(image_height) / static_cast<float>(image_width);
+    std::pair<int, int> best{-1, -1};
+    float best_delta = 0.0f;
     for (const int grid_height : height_candidates) {
         for (const int grid_width : width_candidates) {
-            if (grid_height >= 1 && grid_width >= 1 && static_cast<size_t>(grid_height * grid_width) <= max_tokens) {
-                candidates.emplace_back(grid_height, grid_width);
+            if (grid_height < 1 || grid_width < 1 || static_cast<size_t>(grid_height * grid_width) > max_tokens) {
+                continue;
+            }
+            const float delta =
+                std::abs(static_cast<float>(grid_height) / static_cast<float>(grid_width) - source_ratio);
+            if (best.first < 0 || delta < best_delta ||
+                (delta == best_delta && grid_height * grid_width > best.first * best.second)) {
+                best = {grid_height, grid_width};
+                best_delta = delta;
             }
         }
     }
-    if (candidates.empty()) {
-        candidates.emplace_back(std::max(1, static_cast<int>(std::round(image_grid_height))),
-                                std::max(1, static_cast<int>(std::round(image_grid_width))));
+    if (best.first < 0) {
+        best = {std::max(1, static_cast<int>(std::round(image_grid_height))),
+                std::max(1, static_cast<int>(std::round(image_grid_width)))};
     }
 
-    const float source_ratio = static_cast<float>(image_height) / static_cast<float>(image_width);
-    const auto best = std::min_element(
-        candidates.cbegin(),
-        candidates.cend(),
-        [source_ratio](const std::pair<int, int>& lhs, const std::pair<int, int>& rhs) {
-            const float lhs_delta =
-                std::abs(static_cast<float>(lhs.first) / static_cast<float>(lhs.second) - source_ratio);
-            const float rhs_delta =
-                std::abs(static_cast<float>(rhs.first) / static_cast<float>(rhs.second) - source_ratio);
-            return lhs_delta < rhs_delta;
-        });
-
-    return {best->first * static_cast<int>(patch_hw), best->second * static_cast<int>(patch_hw)};
+    return {best.first * static_cast<int>(patch_hw), best.second * static_cast<int>(patch_hw)};
 }
 
 struct MuseGlimmerVisionInputs {
@@ -118,7 +116,8 @@ ov::Tensor flatten_temporal_patches(const std::vector<clip_image_f32>& frames,
 
 MuseGlimmerVisionInputs get_vision_inputs(const std::vector<ov::Tensor>& frames,
                                           const ov::genai::ProcessorConfig& config,
-                                          const size_t max_tokens) {
+                                          const size_t max_tokens,
+                                          const size_t pool_size) {
     OPENVINO_ASSERT(!frames.empty(), "Muse Glimmer vision input must contain at least one frame");
     OPENVINO_ASSERT(frames.size() == 1 || frames.size() == config.temporal_patch_size,
                     "Muse Glimmer vision input must contain one image or exactly ",
@@ -127,7 +126,8 @@ MuseGlimmerVisionInputs get_vision_inputs(const std::vector<ov::Tensor>& frames,
                     frames.size());
 
     clip_image_u8 input_image = tensor_to_clip_image_u8(frames.front());
-    const size_t patch_hw = config.patch_size * config.merge_size;
+    // Pooled video frames align to the pooled merge window.
+    const size_t patch_hw = config.patch_size * config.merge_size * pool_size;
     const auto [target_height, target_width] = compute_image_size(input_image.nx, input_image.ny, patch_hw, max_tokens);
     const size_t grid_height = static_cast<size_t>(target_height) / config.patch_size;
     const size_t grid_width = static_cast<size_t>(target_width) / config.patch_size;
@@ -207,12 +207,17 @@ void fill_video_metadata(ov::genai::VideoMetadata& metadata,
                     ", got ",
                     num_frames);
 
-    metadata.frames_indices.reserve(num_frames);
-    for (size_t idx = 0; idx < num_frames; ++idx) {
-        const double position =
-            static_cast<double>(idx) * static_cast<double>(total_num_frames - 1) / static_cast<double>(num_frames - 1);
-        metadata.frames_indices.push_back(static_cast<size_t>(position));
+    // torch.linspace(...).long() computes each half from its nearest endpoint in float32.
+    metadata.frames_indices.resize(num_frames);
+    const float last = static_cast<float>(total_num_frames - 1);
+    const float step = num_frames > 1 ? last / static_cast<float>(num_frames - 1) : 0.0f;
+    for (size_t idx = 0; idx + 1 < num_frames; ++idx) {
+        metadata.frames_indices[idx] =
+            idx < num_frames / 2
+                ? static_cast<size_t>(static_cast<float>(idx) * step)
+                : static_cast<size_t>(std::fma(-step, static_cast<float>(num_frames - 1 - idx), last));
     }
+    metadata.frames_indices.back() = total_num_frames - 1;
 }
 
 }  // namespace
@@ -221,19 +226,30 @@ namespace ov::genai {
 
 EncodedImage VisionEncoderMuseGlimmer::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
     const ProcessorConfig config = ProcessorConfig::from_any_map(config_map, m_processor_config);
-    return encode_with_config({image}, config, config.max_image_tokens);
+    return encode_with_config({image}, config, config.max_image_tokens, 1);
 }
 
 EncodedImage VisionEncoderMuseGlimmer::encode_with_config(const std::vector<ov::Tensor>& frames,
                                                           const ProcessorConfig& config,
-                                                          const size_t max_tokens) {
+                                                          const size_t max_tokens,
+                                                          const size_t pool_size) {
     CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
     ov::InferRequest& encoder = infer_request_guard.get();
 
-    MuseGlimmerVisionInputs inputs = get_vision_inputs(frames, config, max_tokens);
+    MuseGlimmerVisionInputs inputs = get_vision_inputs(frames, config, max_tokens, pool_size);
 
     encoder.set_tensor("pixel_values", inputs.pixel_values);
     encoder.set_tensor("image_grid_thw", inputs.image_grid_thw);
+    const auto& encoder_inputs = encoder.get_compiled_model().inputs();
+    const bool has_pool_input = std::any_of(encoder_inputs.cbegin(), encoder_inputs.cend(), [](const auto& input) {
+        return input.get_names().count("pool_size") != 0;
+    });
+    OPENVINO_ASSERT(has_pool_input || pool_size == 1, "Muse Glimmer vision encoder has no pool_size input");
+    if (has_pool_input) {
+        ov::Tensor pool(ov::element::i64, {1});
+        pool.data<int64_t>()[0] = static_cast<int64_t>(pool_size);
+        encoder.set_tensor("pool_size", pool);
+    }
     encoder.infer();
 
     const ov::Tensor& infer_output = encoder.get_output_tensor();
@@ -264,8 +280,10 @@ EncodedVideo VisionEncoderMuseGlimmer::encode_frames(const std::vector<ov::Tenso
     encoded_groups.reserve(frames.size() / temporal_patch_size);
     for (size_t begin = 0; begin < frames.size(); begin += temporal_patch_size) {
         const std::vector<ov::Tensor> group(frames.cbegin() + begin, frames.cbegin() + begin + temporal_patch_size);
-        encoded_groups.emplace_back(
-            encode_with_config(group, m_video_processor_config, m_video_processor_config.max_video_frame_tokens));
+        encoded_groups.emplace_back(encode_with_config(group,
+                                                       m_video_processor_config,
+                                                       m_video_processor_config.max_video_frame_tokens,
+                                                       m_video_processor_config.pool_size));
     }
 
     const ov::Shape& group_shape = encoded_groups.front().resized_source.get_shape();

@@ -216,6 +216,7 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
          }},
         {"gpt-4o", {gpt4o}},
         {"llama4", {gpt4o}},
+        {"inkling2", {gpt4o}},
     };
 
     if (regex_map.count(pre)) {

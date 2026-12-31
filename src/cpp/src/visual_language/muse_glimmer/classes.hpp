@@ -23,7 +23,8 @@ public:
 private:
     EncodedImage encode_with_config(const std::vector<ov::Tensor>& frames,
                                     const ProcessorConfig& config,
-                                    size_t max_tokens);
+                                    size_t max_tokens,
+                                    size_t pool_size);
 };
 
 class InputsEmbedderMuseGlimmer : public InputsEmbedder::IInputsEmbedder {

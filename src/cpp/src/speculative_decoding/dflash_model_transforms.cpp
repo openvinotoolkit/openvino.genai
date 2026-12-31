@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -24,6 +25,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/util/topk_base.hpp"
 #include "openvino/runtime/properties.hpp"
 
@@ -74,15 +76,31 @@ constexpr const char* DFLASH2_MARKOV_HEAD = "dflash2";
 // Below this K, the candidate scorer often misses the token the Markov head would pick, and acceptance drops.
 constexpr size_t MIN_RECOMMENDED_MARKOV_HEAD_TOP_K = 8;
 
+// [B,1,T,D]: a rank-4 hidden state with a unit axis 1.
+bool has_unit_axis1(const ov::PartialShape& shape) {
+    return shape.rank().is_static() && shape.rank().get_length() == 4 && shape[1].is_static() &&
+           shape[1].get_length() == 1;
+}
+
 void add_dflash_hidden_state_result(std::shared_ptr<ov::Model>& model,
                                     const std::vector<ov::Output<ov::Node>>& hidden_state_outputs) {
+    // The exported hidden states are [B,T,D].
+    std::vector<ov::Output<ov::Node>> sequence_outputs;
+    for (const auto& output : hidden_state_outputs) {
+        sequence_outputs.push_back(has_unit_axis1(output.get_partial_shape())
+                                       ? std::make_shared<ov::op::v0::Squeeze>(
+                                             output,
+                                             ov::op::v0::Constant::create(ov::element::i64, {1}, {1}))
+                                             ->output(0)
+                                       : output);
+    }
     ov::Output<ov::Node> output_to_operate;
-    if (hidden_state_outputs.size() > 1) {
-        auto concat = std::make_shared<ov::op::v0::Concat>(hidden_state_outputs, -1);
+    if (sequence_outputs.size() > 1) {
+        auto concat = std::make_shared<ov::op::v0::Concat>(sequence_outputs, -1);
         concat->set_friendly_name("dflash_hidden_states_concat");
         output_to_operate = concat->output(0);
     } else {
-        output_to_operate = hidden_state_outputs[0];
+        output_to_operate = sequence_outputs[0];
     }
 
     auto result = std::make_shared<ov::op::v0::Result>(output_to_operate);
@@ -92,11 +110,17 @@ void add_dflash_hidden_state_result(std::shared_ptr<ov::Model>& model,
     model->add_results({result});
 }
 
-bool is_rank3_hidden_output(const ov::Output<ov::Node>& output,
-                            std::optional<size_t> expected_hidden_size = std::nullopt) {
+// [B,T,D], or [B,1,T,D] with a unit axis 1, with a static hidden width D.
+bool is_sequence_hidden_output(const ov::Output<ov::Node>& output,
+                               std::optional<size_t> expected_hidden_size = std::nullopt) {
     const auto shape = output.get_partial_shape();
-    return shape.rank().is_static() && shape.rank().get_length() == 3 && shape[2].is_static() &&
-           (!expected_hidden_size || static_cast<size_t>(shape[2].get_length()) == *expected_hidden_size);
+    if (shape.rank().is_dynamic()) {
+        return false;
+    }
+    const auto rank = shape.rank().get_length();
+    const bool layout = rank == 3 || has_unit_axis1(shape);
+    return layout && shape[rank - 1].is_static() &&
+           (!expected_hidden_size || static_cast<size_t>(shape[rank - 1].get_length()) == *expected_hidden_size);
 }
 
 std::shared_ptr<ov::Node> resolve_unique_live_node(const std::vector<std::shared_ptr<ov::Node>>& live_nodes,
@@ -126,12 +150,12 @@ ov::Output<ov::Node> resolve_live_hidden_state_output(
                     output_index,
                     ".");
     const auto output = node->output(static_cast<size_t>(output_index));
-    OPENVINO_ASSERT(is_rank3_hidden_output(output, expected_hidden_size),
+    OPENVINO_ASSERT(is_sequence_hidden_output(output, expected_hidden_size),
                     "Hidden-state producer ",
                     producer,
                     " output ",
                     output_index,
-                    " must be rank-3 with a static hidden width",
+                    " must be [B,T,D] or [B,1,T,D] with a static hidden width",
                     expected_hidden_size ? " matching the retained hidden width." : ".");
     return output;
 }
@@ -340,7 +364,8 @@ std::optional<std::vector<DFlashHiddenStateLocator>> resolve_target_hidden_state
                             "].");
 
             const auto output = resolve_live_hidden_state_output(live_nodes, producer, output_index);
-            resolved.push_back({producer, output, static_cast<size_t>(output.get_partial_shape()[2].get_length())});
+            const auto shape = output.get_partial_shape();
+            resolved.push_back({producer, output, static_cast<size_t>(shape[shape.size() - 1].get_length())});
         }
     } catch (const nlohmann::json::exception& error) {
         OPENVINO_THROW("Malformed hidden-state annotation metadata: ", error.what());
@@ -672,7 +697,10 @@ void apply_dflash_gpu_compile_properties(const DFlashRTInfo& info,
     compile_properties[property_name] = std::max(requested_scale_factor, info.gpu_min_activations_scale_factor);
 }
 
-void read_markov_head(const std::filesystem::path& models_path, ov::AnyMap& properties) {
+namespace {
+
+// Consumes markov_head_top_k and keeps the selected computation of the head that load_head() returns.
+void read_markov_head(ov::AnyMap& properties, const std::function<std::shared_ptr<ov::Model>()>& load_head) {
     std::optional<int64_t> top_k;
     if (auto top_k_it = properties.find(MARKOV_HEAD_TOP_K); top_k_it != properties.end()) {
         top_k = top_k_it->second.as<int64_t>();
@@ -684,16 +712,29 @@ void read_markov_head(const std::filesystem::path& models_path, ov::AnyMap& prop
         OPENVINO_ASSERT(!top_k, MARKOV_HEAD_TOP_K, " applies only to drafts with a Markov head.");
         return;
     }
-    const auto markov_head_path = models_path / MARKOV_HEAD_MODEL_FILE_NAME;
-    OPENVINO_ASSERT(std::filesystem::exists(markov_head_path),
-                    "The draft in ",
-                    models_path,
-                    " has a Markov head, but ",
-                    MARKOV_HEAD_MODEL_FILE_NAME,
-                    " is not next to it. Re-export the draft with an optimum-intel version that exports it.");
-    select_markov_head_computation(utils::singleton_core().read_model(markov_head_path, {}, properties),
-                                   top_k,
-                                   properties);
+    select_markov_head_computation(load_head(), top_k, properties);
+}
+
+}  // namespace
+
+void read_markov_head(const std::filesystem::path& models_path, ov::AnyMap& properties) {
+    read_markov_head(properties, [&]() {
+        const auto markov_head_path = models_path / MARKOV_HEAD_MODEL_FILE_NAME;
+        OPENVINO_ASSERT(std::filesystem::exists(markov_head_path),
+                        "The draft in ",
+                        models_path,
+                        " has a Markov head, but ",
+                        MARKOV_HEAD_MODEL_FILE_NAME,
+                        " is not next to it. Re-export the draft with an optimum-intel version that exports it.");
+        return utils::singleton_core().read_model(markov_head_path, {}, properties);
+    });
+}
+
+void read_markov_head(const std::shared_ptr<ov::Model>& markov_head_model, ov::AnyMap& properties) {
+    read_markov_head(properties, [&]() {
+        OPENVINO_ASSERT(markov_head_model, "The draft has a Markov head, but no Markov head model was provided.");
+        return markov_head_model;
+    });
 }
 
 void select_markov_head_computation(const std::shared_ptr<ov::Model>& markov_head_model,
