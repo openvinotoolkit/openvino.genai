@@ -1223,6 +1223,59 @@ TEST_P(PreparedCacheAllocationFailure, ScratchEvictionPreparationPreservesRegist
     EXPECT_EQ(manager.num_free_blocks(), manager.get_total_block_count());
 }
 
+TEST_P(PreparedCacheAllocationFailure, PublishCompletedBlocksReplacementPreservesRegistryAcrossAllocationFailures) {
+    BlockManager manager(4, true, 4, GetParam());
+    const std::vector<int64_t> tokens = {1, 2, 3, 4};
+
+    auto producer = std::make_shared<SequenceGroup>(0, tokens, ov::genai::GenerationConfig{});
+    auto producer_seq = producer->get_sequences().front();
+    producer_seq->set_prefix_cache_policy(tokens.size());
+    producer->schedule_tokens(4);
+    manager.append_slots(producer);
+    producer->finish_iteration();
+    manager.publish_completed_blocks(producer_seq, 0, 4);
+    const auto stale_blocks = manager.get_block_tables(producer_seq->get_id());
+    manager.free_sequence(producer_seq->get_id());
+
+    auto active = std::make_shared<SequenceGroup>(1, tokens, ov::genai::GenerationConfig{});
+    auto active_seq = active->get_sequences().front();
+    active_seq->set_prefix_cache_policy(tokens.size());
+    active->schedule_tokens(4);
+    manager.append_slots(active);
+    active->finish_iteration();
+    const auto active_blocks = manager.get_block_tables(active_seq->get_id());
+
+    bool completed = false;
+    size_t failures = 0;
+    for (size_t allocation_index = 0; allocation_index < 256; ++allocation_index) {
+        SCOPED_TRACE(allocation_index);
+        try {
+            FailAllocation failure(allocation_index);
+            manager.publish_completed_blocks(active_seq, 0, 4);
+            completed = true;
+        } catch (const std::bad_alloc&) {
+            ++failures;
+        }
+        for (size_t layer = 0; layer < GetParam(); ++layer) {
+            EXPECT_EQ(active_blocks[layer].front()->has_published_hash(), completed);
+            EXPECT_EQ(stale_blocks[layer].front()->has_published_hash(), !completed);
+        }
+        if (completed) {
+            break;
+        }
+    }
+    EXPECT_TRUE(completed);
+    EXPECT_GT(failures, 0u);
+    manager.free_sequence(active_seq->get_id());
+    EXPECT_EQ(manager.num_free_blocks(), manager.get_total_block_count());
+
+    auto consumer = std::make_shared<SequenceGroup>(2, tokens, ov::genai::GenerationConfig{});
+    ASSERT_TRUE(manager.restore_cached_blocks(consumer));
+    EXPECT_EQ(manager.get_block_tables(consumer->get_sequences().front()->get_id()), active_blocks);
+    manager.free_sequence(consumer->get_sequences().front()->get_id());
+    EXPECT_EQ(manager.num_free_blocks(), manager.get_total_block_count());
+}
+
 INSTANTIATE_TEST_SUITE_P(Layers, PreparedCacheAllocationFailure, testing::Values(1u, 2u));
 
 }  // namespace
