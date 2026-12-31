@@ -53,6 +53,28 @@ def test_text2image_zero_raises_instead_of_crashing(image_generation_model, fiel
         pipe.generate("test prompt", width=64, height=64, **{"num_inference_steps": 2, field: 0})
 
 
+@pytest.mark.parametrize("image_generation_model", [SDXL_MODEL_ID], indirect=True)
+@pytest.mark.parametrize("subfolder", ["", "_2"])
+def test_clip_text_model_long_prompt_keeps_end_token(image_generation_model, subfolder):
+    text_encoder = ov_genai.CLIPTextModel(f"{image_generation_model}/text_encoder{subfolder}", "CPU")
+    tokenizer = ov_genai.Tokenizer(f"{image_generation_model}/tokenizer{subfolder}")
+    max_length = text_encoder.get_config().max_position_embeddings
+    # one token per word, plus start and end tokens
+    fitting_prompt = " ".join(["a"] * (max_length - 2))
+    assert tokenizer.encode(fitting_prompt).input_ids.shape[1] == max_length
+    assert tokenizer.encode(fitting_prompt + " a").input_ids.shape[1] > max_length
+
+    def encode(prompt):
+        # the same prompt is used as the negative one to cover both rows of the batch
+        text_encoder.infer(prompt, prompt, True)
+        return [text_encoder.get_output_tensor(idx).data.copy() for idx in (0, 1)]
+
+    expected = encode(fitting_prompt)
+    for extra_words in (1, 50):
+        for output, expected_output in zip(encode(fitting_prompt + " a" * extra_words), expected):
+            np.testing.assert_array_equal(output, expected_output)
+
+
 def get_random_image(height: int = 64, width: int = 64) -> ov.Tensor:
     image_data = np.random.randint(0, 255, (1, height, width, 3), dtype=np.uint8)
     return ov.Tensor(image_data)
