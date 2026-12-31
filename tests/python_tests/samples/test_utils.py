@@ -100,15 +100,17 @@ def run_js_chat(
                 else:
                     break
 
+        # Closing stdin ends the chat: the sample reads EOF and exits. proc.communicate() must not be used after
+        # that, Python < 3.13 flushes the closed stdin in it and raises "ValueError: I/O operation on closed file".
         proc.stdin.close()
 
         remaining_timeout = timeout - int(time.monotonic() - start_time)
         if remaining_timeout <= 0:
             raise subprocess.TimeoutExpired(command, timeout)
-        remaining_output, _ = proc.communicate(timeout=remaining_timeout)
+        return_code = proc.wait(timeout=remaining_timeout)
+        remaining_output = proc.stdout.read()
         if remaining_output:
             stdout_chunks.append(remaining_output)
-        return_code = proc.returncode
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
