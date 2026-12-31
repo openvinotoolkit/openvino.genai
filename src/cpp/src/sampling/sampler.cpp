@@ -1136,10 +1136,13 @@ create_n_forked_sequences(SequenceGroup::Ptr sequence_group,
         const auto forked_sequence = sequence_group->fork_sequence(sequence_to_fork);
         const auto forked_seq_id = forked_sequence->get_id();
         forked_seq_ids.push_back(forked_seq_id);
+        logit_processor.set_active_sequence(forked_seq_id, sequence_to_fork->get_id());
         append_sampled_token(sampled_tokens[i], forked_sequence, logit_processor);
         append_position_logprobs(PositionLogprobs{position_logprobs}, forked_sequence);
         pause_if_unconfident(sampled_tokens[i], forked_sequence, logit_processor);
     }
+    // The caller appends the first sampled token to the forked sequence.
+    logit_processor.set_active_sequence(sequence_to_fork->get_id());
     return forked_seq_ids;
 }
 
@@ -1399,6 +1402,7 @@ void Sampler::_sample_next_tokens(SequenceGroup::Ptr sequence_group,
 
             auto logit_vector = _get_logit_vector(sequence_group_logits, running_sequence_id, 0);
             PositionLogprobs position_logprobs = get_position_logprobs(logit_vector, sampling_params);
+            logit_processor.set_active_sequence(running_sequence->get_id());
             logit_processor.update_generated_ids(running_sequence->get_generated_ids(), generated_len);
             logit_processor.apply(logit_vector);
             std::optional<SamplingDistribution> distribution;
