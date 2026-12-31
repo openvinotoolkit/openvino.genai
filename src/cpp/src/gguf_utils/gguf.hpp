@@ -3,16 +3,16 @@
 
 #pragma once
 
-#include <assert.h>
-#include <stdio.h>
-
+#include <cassert>
 #include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 
 #include "openvino/openvino.hpp"
 #include "gguf_metadata.hpp"
@@ -26,15 +26,21 @@ using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
                             std::unordered_map<std::string, gguf_tensor_type>>;
 
 template <typename... Args>
-std::string format(std::string fmt, Args... args) {
-    size_t bufferSize = 1000;
-    char* buffer = new char[bufferSize];
-    int n = sprintf(buffer, fmt.c_str(), args...);
-    OPENVINO_ASSERT(n >= 0 && n < (int)bufferSize - 1);
-
-    std::string fmtStr(buffer);
-    delete[] buffer;
-    return fmtStr;
+std::string format(const std::string& fmt, Args... args) {
+    auto run_snprintf = [&](char* dst, size_t cap) -> int {
+        if constexpr (sizeof...(Args) == 0) {
+            return std::snprintf(dst, cap, fmt.c_str(), 0);
+        } else {
+            return std::snprintf(dst, cap, fmt.c_str(), args...);
+        }
+    };
+    int size_s = run_snprintf(nullptr, 0);
+    OPENVINO_ASSERT(size_s >= 0, "Error during string formatting.");
+    auto size = static_cast<size_t>(size_s);
+    std::vector<char> buffer(size + 1);
+    int written = run_snprintf(buffer.data(), buffer.size());
+    OPENVINO_ASSERT(written >= 0 && static_cast<size_t>(written) == size, "Error during string formatting.");
+    return std::string(buffer.data(), size);
 }
 
 ov::Shape get_shape(const gguf_tensor& tensor);
