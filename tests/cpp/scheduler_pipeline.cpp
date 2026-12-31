@@ -139,11 +139,14 @@ class CBNotificationOrderingTest : public testing::Test, public ContinuousBatchi
 protected:
     class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
     public:
-        explicit PipelineTestInstance(size_t max_num_batched_tokens = 8) {
+        explicit PipelineTestInstance(size_t max_num_batched_tokens = 8,
+                                      size_t num_kv_blocks = 8,
+                                      bool dynamic_split_fuse = true) {
             SchedulerConfig scheduler_config;
-            scheduler_config.num_kv_blocks = 8;
+            scheduler_config.num_kv_blocks = num_kv_blocks;
             scheduler_config.max_num_batched_tokens = max_num_batched_tokens;
             scheduler_config.max_num_seqs = 1;
+            scheduler_config.dynamic_split_fuse = dynamic_split_fuse;
             m_scheduler = std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, 4, 1), scheduler_config);
             m_sampler = std::make_shared<Sampler>();
 
@@ -188,6 +191,10 @@ protected:
 
         void fail_at_candidate_commit() {
             m_candidate_failure = std::make_exception_ptr(std::runtime_error("injected candidate commit failure"));
+        }
+
+        void set_initial_hidden_state(uint64_t request_id, const ov::Tensor& hidden_state) {
+            m_model_runner->set_initial_hidden_state(request_id, hidden_state);
         }
 
         bool output_was_visible_at_candidate_commit() const {
@@ -403,6 +410,37 @@ TEST_F(CBNotificationOrderingTest, CandidateFailurePublishesNoGeneratedOutputAnd
         }
         expect_same_exception(reader_failure, pipeline.get_candidate_failure());
     }
+}
+
+TEST_F(CBNotificationOrderingTest, OutOfMemoryEvictionReleasesInitialHiddenState) {
+    struct TrackingAllocator {
+        std::shared_ptr<bool> deallocated = std::make_shared<bool>(false);
+        void* allocate(const size_t bytes, const size_t alignment) {
+            return ::operator new(bytes, std::align_val_t{alignment});
+        }
+        void deallocate(void* handle, const size_t bytes, const size_t alignment) noexcept {
+            *deallocated = true;
+            ::operator delete(handle, bytes, std::align_val_t{alignment});
+        }
+        bool is_equal(const TrackingAllocator& other) const {
+            return deallocated == other.deallocated;
+        }
+    };
+
+    PipelineTestInstance pipeline(/*max_num_batched_tokens=*/8, /*num_kv_blocks=*/1, /*dynamic_split_fuse=*/false);
+    GenerationConfig config = utils::get_greedy_config();
+    config.max_new_tokens = 2;
+    GenerationHandle handle = pipeline.add_test_request(0, {1, 2, 3, 4, 5}, config);
+
+    TrackingAllocator allocator;
+    pipeline.set_initial_hidden_state(0, ov::Tensor(ov::element::f32, {2, 1, 4}, ov::Allocator{allocator}));
+    ASSERT_FALSE(*allocator.deallocated);
+
+    pipeline.step();
+
+    EXPECT_EQ(handle->get_status(), GenerationStatus::IGNORED);
+    EXPECT_TRUE(*allocator.deallocated);
+    EXPECT_FALSE(pipeline.has_non_finished_requests());
 }
 
 TEST_F(CBLinearAttentionFailureGateTest,

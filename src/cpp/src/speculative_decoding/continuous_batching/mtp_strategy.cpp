@@ -141,6 +141,8 @@ void ContinuousBatchingPipeline::MtpDecodingImpl::enable_mtp_hidden_state_pairin
                     "Internal error: expected MTP pipelines to be ContinuousBatchingForMtpDecodingImpl.");
     main_mtp_pipeline->set_hidden_state_export_needed(true);
     draft_mtp_pipeline->set_hidden_state_export_needed(true);
+    main_mtp_pipeline->keep_exported_hidden_states_on_device_for(*draft_mtp_pipeline);
+    draft_mtp_pipeline->keep_exported_hidden_states_on_device_for(*draft_mtp_pipeline);
     draft_mtp_pipeline->set_hidden_state_import_needed(true);
     draft_mtp_pipeline->set_hidden_state_internal_needed(true);
     draft_mtp_pipeline->set_mtp_draft_positions_needed(true);
