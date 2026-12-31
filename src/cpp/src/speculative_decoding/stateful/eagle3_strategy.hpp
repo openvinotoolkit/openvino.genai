@@ -88,6 +88,10 @@ public:
         return m_device;
     }
 
+    size_t max_total_len() const {
+        return m_max_total_len;
+    }
+
     /// @brief Element type of the `eagle_tree_mask` model input from the compiled model.
     ov::element::Type eagle_tree_mask_type() const {
         return m_eagle_tree_mask_type;
@@ -254,6 +258,7 @@ protected:
     mutable ov::InferRequest m_request;
     ov::genai::utils::KVAxesPosition m_kv_axes_pos;
     size_t m_max_prompt_len = 0;
+    size_t m_max_total_len = 0;
 
     ov::element::Type m_eagle_tree_mask_type;
     ov::element::Type m_hidden_output_type;
