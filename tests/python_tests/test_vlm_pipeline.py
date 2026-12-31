@@ -154,6 +154,7 @@ MODEL_QWEN4_MOE = "optimum-intel-internal-testing/tiny-random-qwen4-moe"
 MODEL_MINICPMV4_6 = "optimum-intel-internal-testing/tiny-random-minicpmv4_6"
 MODEL_DEEPSEEK_OCR2 = "optimum-intel-internal-testing/tiny-random-deepseek-ocr-2"
 MODEL_MOLMO2 = "optimum-intel-internal-testing/tiny-random-molmo2"
+MODEL_MINICPMV4 = "optimum-intel-internal-testing/tiny-random-minicpm-v-4"
 
 VIDEO_MODEL_IDS: list[str] = []
 if is_transformers_version("<", "5.0"):
@@ -181,8 +182,8 @@ else:
         MODEL_QWEN4_MOE,
     ]
 # Models genai-cli exports natively: genai-cli provides the transformers version each of them needs (molmo2
-# remote code requires 4.57.x), so they are tested with any installed transformers.
-GENAI_CLI_NATIVE_MODEL_IDS = [MODEL_MOLMO2]
+# remote code requires 4.57.x, MiniCPM-V-4 remote code 4.51.x), so they are tested with any installed transformers.
+GENAI_CLI_NATIVE_MODEL_IDS = [MODEL_MOLMO2, MODEL_MINICPMV4]
 VIDEO_MODEL_IDS.append(MODEL_MOLMO2)
 
 AUDIO_INPUT_SUPPORTED_MODELS = [
@@ -220,6 +221,9 @@ MODEL_IDS += [model_id for model_id in GENAI_CLI_NATIVE_MODEL_IDS if model_id no
 # optimum-intel cannot export these models yet, so there is no optimum-intel reference to compare with.
 OPTIMUM_INTEL_UNSUPPORTED_MODEL_IDS = {
     MODEL_MOLMO2,  # huggingface/optimum-intel#1950
+    # The MiniCPM-V-4 remote code needs transformers 4.51.x, which genai-cli pins for the export only; the
+    # transformers reference is compared in tests/python_tests/genai_cli/test_inference.py.
+    MODEL_MINICPMV4,
 }
 
 ADD_REQUEST_MODEL_IDS = [
@@ -256,6 +260,7 @@ IMAGE_TAG_GENERATOR_BY_MODEL: dict[str, Callable[[int], str]] = {
     "optimum-intel-internal-testing/tiny-random-gemma4-31B": lambda idx: "<|image|>",
     "optimum-intel-internal-testing/tiny-random-muse-glimmer": lambda idx: "<|image|>",
     MODEL_MOLMO2: lambda idx: "<|image|>",
+    MODEL_MINICPMV4: lambda idx: "<image>./</image>\n",
     "qnguyen3/nanoLLaVA": lambda idx: "<image>\n",
     MODEL_MINICPMV4_6: lambda idx: "<|image_pad|>",
     VIDEOCHAT_FLASH_QWEN_MODEL_ID: lambda idx: f"<|image_{idx + 1}|>\n",
@@ -1710,6 +1715,43 @@ def test_perf_metrics(
     assert len(vlm_raw_metrics.per_image_slice_counts) > 0
     assert all(count > 0 for count in vlm_raw_metrics.per_image_slice_counts)
     assert perf_metrics.get_total_image_slice_count() == sum(vlm_raw_metrics.per_image_slice_counts)
+
+
+@pytest.mark.parametrize(
+    "ov_pipe_model",
+    [("optimum-intel-internal-testing/tiny-random-mistral3", backend) for backend in ATTENTION_BACKEND],
+    ids=lambda p: f"{p[0]}/{p[1]}",
+    indirect=["ov_pipe_model"],
+)
+def test_perf_metrics_accumulation(ov_pipe_model: VlmModelInfo, cat_tensor: openvino.Tensor):
+    ov_pipe = ov_pipe_model.pipeline
+    config = GenerationConfig(max_new_tokens=DEFAULT_MAX_NEW_TOKENS)
+    first = ov_pipe.generate(PROMPTS[0], images=[cat_tensor], generation_config=config).perf_metrics
+    second = ov_pipe.generate(PROMPTS[0], images=[cat_tensor, cat_tensor], generation_config=config).perf_metrics
+
+    raw_metrics_names = (
+        "prepare_embeddings_durations",
+        "vision_encoding_durations",
+        "text_embedding_durations",
+        "per_image_slice_counts",
+    )
+    expected = {
+        name: getattr(first.vlm_raw_metrics, name) + getattr(second.vlm_raw_metrics, name) for name in raw_metrics_names
+    }
+    expected_slice_count = first.get_total_image_slice_count() + second.get_total_image_slice_count()
+
+    accumulated = first + second
+    accumulated_in_place = first
+    accumulated_in_place += second
+
+    for metrics in (accumulated, accumulated_in_place):
+        assert type(metrics) is type(second)
+        assert len(metrics.raw_metrics.generate_durations) == 2
+        for name in raw_metrics_names:
+            assert getattr(metrics.vlm_raw_metrics, name) == expected[name]
+        prepare_embeddings_durations = np.array(expected["prepare_embeddings_durations"]) / 1000
+        assert np.allclose(metrics.get_prepare_embeddings_duration().mean, np.mean(prepare_embeddings_durations))
+        assert metrics.get_total_image_slice_count() == expected_slice_count
 
 
 @pytest.mark.transformers_dependent(
@@ -3577,6 +3619,105 @@ def test_vlm_continuous_batching_generate_vs_add_request_for_videochat(
         assert (
             output.finish_reason == GenerationFinishReason.STOP or output.finish_reason == GenerationFinishReason.LENGTH
         )
+
+
+@pytest.mark.parametrize(
+    "properties",
+    [{}, {"repetition_penalty": 1.1}, {"no_repeat_ngram_size": 2}],
+    ids=["default", "repetition_penalty", "no_repeat_ngram_size"],
+)
+def test_vlm_continuous_batching_echo_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    properties: dict,
+):
+    config = GenerationConfig(max_new_tokens=2, echo=True, logprobs=1, top_logprobs=1, **properties)
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    output = handle.read_all()[0]
+    assert len(output.generated_ids) == len(output.generated_log_probs) == len(output.top_logprobs)
+    # VideoChat-Flash has no tokens for video embeddings: their positions are negative ids without a log probability.
+    assert any(token < 0 for token in output.generated_ids)
+    for token, log_prob, top in list(zip(output.generated_ids, output.generated_log_probs, output.top_logprobs))[1:]:
+        assert top.logprobs.size == 1
+        if token < 0:
+            assert log_prob == 1.0
+        else:
+            assert log_prob <= top.logprobs[0] <= 0.0
+
+
+@pytest.mark.parametrize("ngram_ban", [{}, {"no_repeat_ngram_size": 1}], ids=["unset", "1"])
+def test_vlm_continuous_batching_beam_search_ngram_ban_for_videochat(
+    ov_continuous_batching_pipe_videochat: ContinuousBatchingPipeline,
+    synthetic_video_32x32_tensor: openvino.Tensor,
+    ngram_ban: dict,
+):
+    max_new_tokens = 4
+    config = GenerationConfig(max_new_tokens=max_new_tokens, num_beams=2, echo=True, **ngram_ban)
+    # Without the ban the model starts with ".OUT" and repeats it.
+    handle = ov_continuous_batching_pipe_videochat.add_request(
+        0, "describe this video.OUT", images=[], videos=[synthetic_video_32x32_tensor], generation_config=config
+    )
+    while handle.get_status() != GenerationStatus.FINISHED:
+        ov_continuous_batching_pipe_videochat.step()
+    for output in handle.read_all():
+        assert output.finish_reason == GenerationFinishReason.LENGTH
+        prompt, generated = output.generated_ids[:-max_new_tokens], output.generated_ids[-max_new_tokens:]
+        # The ban must skip the negative ids of the video embeddings in the prompt.
+        assert any(token < 0 for token in prompt)
+        assert (len(set(generated)) == max_new_tokens) == bool(ngram_ban)
+        assert set(generated).isdisjoint(prompt) == bool(ngram_ban)
+
+
+# The tokens tiny-random-qwen2vl generates for each prompt depend on the prompt tokens.
+PROMPT_DEPENDENT_GENERATION = [
+    # A repetition penalty below 1 favours the prompt tokens.
+    pytest.param(PROMPTS[0], {"repetition_penalty": 0.5}, id="repetition_penalty"),
+    # The model starts its answer about the cat image with "∈" unless the 1-gram ban finds it in the prompt.
+    pytest.param("∈", {"no_repeat_ngram_size": 1}, id="no_repeat_ngram_size"),
+]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_keeps_generated_tokens(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    max_new_tokens = 8
+    generated = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=max_new_tokens, echo=echo, **properties)
+        handle = ov_continuous_batching_pipe_qwen2vl.add_request(
+            0, prompt, images=[cat_tensor], generation_config=config
+        )
+        while handle.get_status() != GenerationStatus.FINISHED:
+            ov_continuous_batching_pipe_qwen2vl.step()
+        generated.append(handle.read_all()[0].generated_ids[-max_new_tokens:])
+    assert generated[0] == generated[1]
+
+
+@pytest.mark.parametrize("prompt,properties", PROMPT_DEPENDENT_GENERATION)
+def test_vlm_continuous_batching_echo_with_chat_history(
+    ov_continuous_batching_pipe_qwen2vl: ContinuousBatchingPipeline,
+    cat_tensor: openvino.Tensor,
+    prompt: str,
+    properties: dict,
+):
+    history = ChatHistory([{"role": "user", "content": prompt}])
+    texts = []
+    for echo in [False, True]:
+        config = GenerationConfig(max_new_tokens=8, echo=echo, **properties)
+        results = ov_continuous_batching_pipe_qwen2vl.generate(
+            [history], images=[[cat_tensor]], generation_config=[config]
+        )
+        texts.append(results[0].texts[0])
+    assert len(texts[1]) > len(texts[0])
+    assert texts[1].endswith(texts[0])
 
 
 def test_vlm_pipeline_add_extension(cat_tensor, tmp_path: Path) -> None:

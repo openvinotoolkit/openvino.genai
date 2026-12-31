@@ -1006,6 +1006,15 @@ ov::genai::ChatHistory unwrap_chat_history(const Napi::Env& env, const Napi::Val
     return chat_history_wrap->get_value();
 }
 
+std::shared_ptr<ov::genai::ChatHistory> unwrap_shared_chat_history(const Napi::Env& env, const Napi::Value& value) {
+    if (!is_chat_history(env, value)) {
+        return nullptr;
+    }
+    const auto chat_history_wrap = Napi::ObjectWrap<ChatHistoryWrap>::Unwrap(value.As<Napi::Object>());
+    OPENVINO_ASSERT(chat_history_wrap != nullptr, "Failed to unwrap native ChatHistory instance.");
+    return chat_history_wrap->get_shared_value();
+}
+
 template <>
 ov::genai::StringInputs js_to_cpp<ov::genai::StringInputs>(const Napi::Env& env, const Napi::Value& value) {
     if (value.IsString()) {

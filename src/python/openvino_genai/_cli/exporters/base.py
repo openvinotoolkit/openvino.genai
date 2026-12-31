@@ -21,6 +21,15 @@ class NativeExporter:
         self.args = args
 
     @classmethod
+    def supports_config(cls, config: dict) -> bool:
+        """Whether the exporter implements the checkpoint described by ``config`` (config.json as plain JSON).
+
+        A model type can cover checkpoints with different architectures; genai-cli exports the ones the exporter does
+        not implement through optimum-intel.
+        """
+        return True
+
+    @classmethod
     def validate_args(cls, args: Namespace) -> None:
         """Raises ValueError for options this exporter does not support. Runs before any overlay is created."""
         if args.task not in ("auto", *cls.TASKS):

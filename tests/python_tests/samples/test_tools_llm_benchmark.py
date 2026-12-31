@@ -1699,7 +1699,8 @@ class TestBenchmarkLLM:
         result = run_sample(benchmark_py_command)
         assert f"prompt nums: {num_samples}," in result.stdout
         # The logged input has the question and the image from the dataset
-        assert f"Input text: {{'prompt': '{VLM_DATASET_QUESTION}', 'media': <PIL." in result.stdout
+        assert f"Input text: {VLM_DATASET_QUESTION}" in result.stdout
+        assert "Input media: image=<dataset image>" in result.stdout
 
     @pytest.mark.samples
     @pytest.mark.parametrize(

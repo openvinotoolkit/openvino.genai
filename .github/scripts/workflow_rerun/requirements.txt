@@ -7,8 +7,8 @@ packaging==26.4
 psycopg2-binary==2.9.13
 pycparser==3.12
 PyGithub==2.11.0
-PyJWT==2.15.0
+PyJWT==2.15.1
 PyNaCl==1.6.2
 requests==2.34.2
 typing_extensions==4.16.0
-urllib3==2.8.0
+urllib3==2.8.1

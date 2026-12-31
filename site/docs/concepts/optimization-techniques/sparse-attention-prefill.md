@@ -33,7 +33,7 @@ These retained blocks are the blocks in the chronological beginning of the promp
 The sizes of the retained areas can be adjusted using the `SparseAttentionConfig.num_retained_start_tokens_in_cache` and `SparseAttentionConfig.num_retained_recent_tokens_in_cache`.
 
 
-![Tri-shape sparse prefill illustrated](./../../../static/img/trishape.svg)
+![Tri-shape sparse prefill illustrated](/img/trishape.svg)
 
 The picture above illustrates the tri-shape algorithm in more detail. For simplicity, it is presumed that the prompt takes up 8 full KV cache blocks and is filled within 5 chunks. The `.num_retained_start_tokens_in_cache` and `.num_retained_recent_tokens_in_cache` are both set to 1 HW-dependent block size in tokens.
 
@@ -60,7 +60,7 @@ cb_config = SchedulerConfig(
 
 The importance estimation procedure consists of two stages. In the first stage, using stride-based reshaping, the query and key tensors are permuted along antidiagonal patterns, with the stride value determined by the `SparseAttentionConfig.xattention_stride` parameter. The reshaped tensors are then used to compute a coarse estimate of the attention mass per block, with the block size defined by `SparseAttentionConfig.xattention_block_size`. The attention values within each block are summed to produce an importance score that represents the approximate total attention mass associated with that block. In the second stage, for each query block, the corresponding key blocks are sorted in descending order of their estimated attention mass. The algorithm then identifies the minimal subset of blocks whose cumulative antidiagonal attention exceeds the predefined threshold `SparseAttentionConfig.xattention_threshold`. The block selection process always retains the diagonal blocks - corresponding to the most recently processed query positions, as well as the least recent KV cache block.
 
-![XAttention sparse prefill illustrated](./../../../static/img/xattention.svg)
+![XAttention sparse prefill illustrated](/img/xattention.svg)
 
 The picture above illustrates the XAttention algorithm in more detail. For simplicity, it is presumed that the prompt occupies 8 full KV cache blocks and is processed within 5 chunks. The `xattention_block_size` corresponds to one HW-dependent block of tokens.
 

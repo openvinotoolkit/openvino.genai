@@ -59,6 +59,9 @@ struct PositionLogprobs {
     std::vector<float> token_ids;
 };
 
+// The results for the token that logits predict. logits are the model output and log_sum_exp is their log(Σ exp(logit_i)).
+PositionLogprobs get_position_logprobs(const Logits& logits, float log_sum_exp, const GenerationConfig& sampling_params);
+
 struct SamplerOutput {
     struct AcceptanceResult {
         size_t accepted_depth = 0;
@@ -257,6 +260,12 @@ public:
     Sampler(Sampler&& rhs) = delete;
     Sampler(size_t num_threads = 1): m_thread_pool(num_threads) {};
     explicit Sampler(const Tokenizer & tokenizer, size_t num_threads = 1) : m_tokenizer(tokenizer), m_thread_pool(num_threads) {};
+
+    static bool uses_explicit_acceptance(const SequenceGroup& group) {
+        const auto& params = group.get_sampling_parameters();
+        return (params.is_greedy_decoding() || params.is_multinomial()) &&
+               params.num_return_sequences == 1 && group.num_total_seqs() == 1;
+    }
 
     SamplerOutput sample(const std::vector<SequenceGroup::Ptr>& sequence_groups,
                          ov::Tensor logits,
