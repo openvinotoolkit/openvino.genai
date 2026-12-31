@@ -89,6 +89,8 @@ KVCrush enhances the standard H2O/SnapKV eviction by selecting the most represen
 3. **Distance Calculation**: Measure Hamming distance between block patterns and the anchor point
 4. **Representative Selection**: Select blocks to best represent context diversity
 
+Representative selection uses a block-indexed eligibility bitmap instead of scanning the eviction list for every block. Tiny candidate sets retain direct lookup to avoid bitmap allocation. Filtering takes linear time in the number of blocks and eligibility entries; distance sorting and uniformly spaced selection remain unchanged.
+
 ### Configuration
 Setup KVCrush config parameters and pass it  to ```CacheEvictionConfig```. Sample code to allocate KVCrush a budget of 2 blocks and use MEAN anchor mode is following.
 ```cpp

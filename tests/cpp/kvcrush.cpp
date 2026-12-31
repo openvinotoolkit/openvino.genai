@@ -329,6 +329,24 @@ TEST_F(KVCrushAlgorithmTest, GetRepresentativeBlocksParameterizedTest) {
             {2, 3},
             5,
             {2, 3}
+        },
+        {
+            {{3, 0}, {0, 1}, {2, 2}, {1, 3}},
+            {3, 1, 3, 0},
+            3,
+            {1, 3, 0}
+        },
+        {
+            {{3, 0}, {0, 1}, {2, 2}, {1, 3}},
+            {1000000, 3, 1, 1},
+            2,
+            {1, 3}
+        },
+        {
+            {{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {7, 7}, {8, 8}},
+            {1000000, 8, 0, 5, 8},
+            3,
+            {0, 5, 8}
         }
     };
 
@@ -355,6 +373,29 @@ TEST_F(KVCrushAlgorithmTest, GetRepresentativeBlocksParameterizedTest) {
                 << ::testing::PrintToString(tc.keep_clus_eligible);
         }
     }
+}
+
+TEST_F(KVCrushAlgorithmTest, GetRepresentativeBlocksLargeSparseEligibilityTest) {
+    const size_t num_blocks = 4096;
+    std::vector<std::pair<size_t, size_t>> distances;
+    std::vector<size_t> eligible;
+    for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+        distances.emplace_back(num_blocks - block_idx, block_idx);
+        if (block_idx % 3 == 0) {
+            eligible.push_back(block_idx);
+        }
+    }
+    std::reverse(eligible.begin(), eligible.end());
+    const size_t step = eligible.size() / m_kvcrush_config.budget;
+    std::vector<size_t> expected;
+    for (size_t i = 0; i < m_kvcrush_config.budget; ++i) {
+        expected.push_back(eligible[i * step]);
+    }
+    eligible.push_back(eligible.front());
+    eligible.push_back(num_blocks * 1000);
+
+    EXPECT_EQ(m_kvcrush_algo.get_representative_blocks_kvcrush(num_blocks * m_block_size, distances, eligible),
+              expected);
 }
 
 }  // namespace ov::genai::tests
