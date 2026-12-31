@@ -341,16 +341,8 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     // Every request carries its full prompt, so the embedder keeps no tokens from earlier calls.
     m_inputs_embedder->get_cache_state().reset_state();
 
-    // Cache-state size is captured pre-embedding so the new prompt-ids slice can be sent
-    // downstream for speech when needed.
-    auto prepare_prompt_ids = [&](const std::string& prompt, const GenerationConfig& params) -> size_t {
-        if (params.is_prompt_lookup()) {
-            original_prompt_ids_list.push_back(m_inputs_embedder->encode_prompt(prompt));
-        }
-        return m_inputs_embedder->get_cache_state().get_state().size();
-    };
-
-    auto extract_audio_prompt_ids = [&](const GenerationConfig& /*params*/, size_t cache_size_before) {
+    // Keeps the token ids that get_inputs_embeds() added to the cache state for one prompt.
+    auto extract_prompt_ids = [&](size_t cache_size_before) {
         const auto& cache_ids = m_inputs_embedder->get_cache_state().get_state();
         const size_t new_tokens = cache_ids.size() - cache_size_before;
         ov::Tensor prompt_ids_tensor(ov::element::i64, {1, new_tokens});
@@ -388,7 +380,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
         m_inputs_embedder->set_prompt_formatting(
             sampling_params[i].apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
 
-        size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[i]);
+        const size_t cache_size_before = m_inputs_embedder->get_cache_state().get_state().size();
 
         prepare_inputs_embedder(sampling_params[i]);
         input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
@@ -404,7 +396,7 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
             {}
         ));
 
-        extract_audio_prompt_ids(sampling_params[i], cache_size_before);
+        extract_prompt_ids(cache_size_before);
 
         position_ids_list.push_back(m_inputs_embedder->get_position_ids(input_embeds_list[i].get_shape()[1], 0));
 
