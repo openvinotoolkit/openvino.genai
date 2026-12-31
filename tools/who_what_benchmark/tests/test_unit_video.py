@@ -22,6 +22,7 @@ def _configure_evaluator(evaluator, test_data):
     evaluator.decode_noise_scale = 0.7
     evaluator.is_genai = False
     evaluator.empty_adapters = False
+    evaluator.resolution = None
 
 
 def test_text2video_missing_optional_columns_use_defaults(monkeypatch, tmp_path):
@@ -45,7 +46,7 @@ def test_text2video_missing_optional_columns_use_defaults(monkeypatch, tmp_path)
 
     assert result[["negative_prompt", "width", "height", "guidance_scale"]].to_dict("records") == [
         {
-            "negative_prompt": "",
+            "negative_prompt": Text2VideoEvaluator.DEF_NEGATIVE_PROMPT,
             "width": Text2VideoEvaluator.DEF_WIDTH,
             "height": Text2VideoEvaluator.DEF_HEIGHT,
             "guidance_scale": Text2VideoEvaluator.DEF_GUIDANCE_SCALE,
@@ -63,7 +64,7 @@ def test_text2video_missing_optional_columns_use_defaults(monkeypatch, tmp_path)
     ]
     assert actual_generation_values == [
         (
-            "",
+            Text2VideoEvaluator.DEF_NEGATIVE_PROMPT,
             Text2VideoEvaluator.DEF_WIDTH,
             Text2VideoEvaluator.DEF_HEIGHT,
             Text2VideoEvaluator.DEF_GUIDANCE_SCALE,
