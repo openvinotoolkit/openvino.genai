@@ -45,6 +45,9 @@ protected:
     StreamingStatus run_callback_if_needed(const std::string& text);
 
     void compute_decoded_length_for_position(size_t cache_position);
+
+private:
+    StreamingStatus flush(const std::string& text);
 };
 
 class OPENVINO_GENAI_EXPORTS TextParserStreamer : public TextStreamer {
