@@ -159,8 +159,11 @@ std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEn
 
 ov::frontend::gguf::ModelMap convert_gguf_with_frontend(ov::frontend::FrontEnd& frontend,
                                                         const std::string& model_path,
-                                                        const ov::frontend::gguf::GenAIAdaptOptions& options) {
-    auto converted_model = frontend.convert(frontend.load(model_path));
+                                                        const ov::frontend::gguf::GenAIAdaptOptions& options,
+                                                        const ov::frontend::gguf::LoadOptions& load_options) {
+    const auto input_model = load_options.include_mtp_draft ? frontend.load(model_path, load_options)
+                                                            : frontend.load(model_path);
+    auto converted_model = frontend.convert(input_model);
     OPENVINO_ASSERT(!converted_model->has_rt_info("gguf_mmproj"),
                     "GGUF file '",
                     model_path,
