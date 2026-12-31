@@ -92,6 +92,7 @@
 - 'tests/python_tests/samples/test_chat_sample.py'
 - 'tests/python_tests/samples/test_encrypted_model_causal_lm.py'
 - 'tests/python_tests/samples/test_greedy_causal_lm.py'
+- 'tests/python_tests/samples/test_guarded_causal_lm.py'
 - 'tests/python_tests/samples/test_lora.py'
 - 'tests/python_tests/samples/test_multinomial_causal_lm.py'
 - 'tests/python_tests/samples/test_prompt_lookup_decoding_lm.py'
@@ -153,6 +154,12 @@
 - 'samples/cpp/classification/**/*'
 - 'samples/python/classification/**/*'
 - 'tests/python_tests/samples/test_minicpm_ocr_jev_sample.py'
+
+'category: guard':
+- 'src/cpp/include/openvino/genai/guard/**/*'
+- 'src/cpp/src/guard/**/*'
+- 'src/python/py_guard.cpp'
+- 'tests/python_tests/test_guard.py'
 
 'category: structured output generation':
 - 'src/cpp/src/sampling/structured_output/*'

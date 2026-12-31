@@ -39,6 +39,7 @@ void init_chat_history(py::module_& m);
 void init_tokenizer(py::module_& m);
 void init_streamers(py::module_& m);
 void init_parsers(py::module_& m);
+void init_guard(py::module_& m);
 void init_generation_config(py::module_& m);
 void init_video_metadata(py::module_& m);
 
@@ -81,6 +82,7 @@ auto decoded_results_docstring = R"(
     metrics:    performance metrics with tpot, ttft, etc. of type ov::genai::PerfMetrics.
     extended_perf_metrics: performance pipeline specifics metrics,
                            applicable for pipelines with implemented extended metrics: SpeculativeDecoding Pipeline.
+    guard:      verdicts of GenerationConfig.guard, if it is set.
 )";
 
 auto encoded_results_docstring = R"(
@@ -99,6 +101,7 @@ auto encoded_results_docstring = R"(
     top_logprobs: GenerationConfig.top_logprobs results: top_logprobs[i][j] belongs to tokens[i][j].
     token_id_logprobs: GenerationConfig.logprob_token_ids results: token_id_logprobs[i][j][k] is the
                        log-probability of logprob_token_ids[k] at the position of tokens[i][j].
+    guard: verdicts of GenerationConfig.guard, if it is set.
 )";
 
 auto token_logprobs_docstring = R"(
@@ -126,6 +129,10 @@ PYBIND11_MODULE(py_openvino_genai, m) {
 
     init_perf_metrics(m);
     init_common_enums(m);
+    // Guard bindings reference ChatHistory and Tokenizer, and the results below reference GuardReport.
+    init_chat_history(m);
+    init_tokenizer(m);
+    init_guard(m);
 
     py::class_<DecodedResults>(m, "DecodedResults", decoded_results_docstring)
         .def(py::init<>())
@@ -141,6 +148,7 @@ PYBIND11_MODULE(py_openvino_genai, m) {
         .def_readonly("perf_metrics", &DecodedResults::perf_metrics)
         .def_readonly("finish_reasons", &DecodedResults::finish_reasons)
         .def_readonly("extended_perf_metrics", &DecodedResults::extended_perf_metrics)
+        .def_readonly("guard", &DecodedResults::guard)
         .def("__str__", [](const DecodedResults &dr) -> py::str {
             auto valid_utf8_strings = pyutils::handle_utf8((std::vector<std::string>)dr);
             py::str res;
@@ -169,14 +177,13 @@ PYBIND11_MODULE(py_openvino_genai, m) {
         .def_readonly("finish_reasons", &EncodedResults::finish_reasons)
         .def_readonly("extended_perf_metrics", &EncodedResults::extended_perf_metrics)
         .def_readonly("top_logprobs", &EncodedResults::top_logprobs)
-        .def_readonly("token_id_logprobs", &EncodedResults::token_id_logprobs);
+        .def_readonly("token_id_logprobs", &EncodedResults::token_id_logprobs)
+        .def_readonly("guard", &EncodedResults::guard);
 
     init_lora_adapter(m);
     init_les_predictor(m);
     init_parsers(m);
     init_generation_config(m);
-    init_chat_history(m);
-    init_tokenizer(m);
     init_streamers(m);
     init_video_metadata(m);
 

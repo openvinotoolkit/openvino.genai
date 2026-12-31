@@ -7,7 +7,7 @@ import numpy
 import numpy.typing
 import openvino._pyopenvino
 import typing
-__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'ASRStreamingConfig', 'ASRStreamingResult', 'ASRStreamingSession', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'Generator', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenLogprobs', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
+__all__: list[str] = ['ASRDecodedResultChunk', 'ASRDecodedResults', 'ASRForcedAligner', 'ASRGenerationConfig', 'ASRPerfMetrics', 'ASRPipeline', 'ASRRawPerfMetrics', 'ASRStreamingConfig', 'ASRStreamingResult', 'ASRStreamingSession', 'Adapter', 'AdapterConfig', 'AdaptiveRKVConfig', 'AggregationMode', 'AutoencoderKL', 'AutoencoderKLLTX2Audio', 'AutoencoderKLLTX2Video', 'AutoencoderKLLTXVideo', 'CLIPTextModel', 'CLIPTextModelWithProjection', 'CacheEvictionConfig', 'ChatHistory', 'ClassificationActivation', 'ClassificationPipeline', 'ClassificationResult', 'ContinuousBatchingPipeline', 'CppStdGenerator', 'DecodedResults', 'DeepSeekR1ReasoningIncrementalParser', 'DeepSeekR1ReasoningParser', 'EmbedResult', 'EmbeddingPipeline', 'EncodedGenerationResult', 'EncodedResults', 'ExtendedPerfMetrics', 'Flux2Transformer2DModel', 'FluxTransformer2DModel', 'GGUFTokenizer', 'Gemma3TextEncoder', 'GenerationConfig', 'GenerationFinishReason', 'GenerationHandle', 'GenerationOutput', 'GenerationResult', 'GenerationStatus', 'GenerativeGuardSpec', 'Generator', 'Guard', 'GuardConfig', 'GuardPromptMode', 'GuardReport', 'GuardScope', 'GuardVerdict', 'GuardViolationAction', 'GuardViolationError', 'Image2ImagePipeline', 'Image2VideoPipeline', 'ImageGenerationConfig', 'ImageGenerationPerfMetrics', 'IncrementalParser', 'InpaintingPipeline', 'KVCrushAnchorPointMode', 'KVCrushConfig', 'LESPredictor', 'LLMPipeline', 'LTX2TextConnectors', 'LTX2VideoTransformer3DModel', 'LTX2Vocoder', 'LTXVideoTransformer3DModel', 'Llama3JsonToolParser', 'Llama3PythonicToolParser', 'MeanStdPair', 'OmniDecodedResults', 'OmniPipeline', 'OmniSpeechStreamerBase', 'OmniStreamerBase', 'OmniTalkerSpeechConfig', 'OmniTextSourceBase', 'Parser', 'PerfMetrics', 'Phi4ReasoningIncrementalParser', 'Phi4ReasoningParser', 'PipelineMetrics', 'Qwen2_5_VLForConditionalGeneration', 'Qwen3TextEncoder', 'Qwen3VLForConditionalGeneration', 'QwenImage21Transformer2DModel', 'QwenImageTransformer2DModel', 'RawImageGenerationPerfMetrics', 'RawPerfMetrics', 'ReasoningConfig', 'ReasoningIncrementalParser', 'ReasoningParser', 'SD3Transformer2DModel', 'SDPerModelsPerfMetrics', 'SDPerfMetrics', 'Scheduler', 'SchedulerConfig', 'SparseAttentionConfig', 'SparseAttentionMode', 'SpeechGenerationConfig', 'SpeechGenerationPerfMetrics', 'SpeechOutputMode', 'StopCriteria', 'StreamerBase', 'StreamingStatus', 'StructuralTagItem', 'StructuralTagsConfig', 'StructuredOutputConfig', 'SummaryStats', 'T5EncoderModel', 'Talker', 'TalkerBase', 'TalkerPerfMetrics', 'TalkerResults', 'TaylorSeerCacheConfig', 'Text2ImagePipeline', 'Text2SpeechDecodedResults', 'Text2SpeechPipeline', 'Text2VideoPipeline', 'TextEmbeddingPipeline', 'TextParserStreamer', 'TextRerankPipeline', 'TextStreamer', 'TokenLogprobs', 'TokenizedInputs', 'Tokenizer', 'TorchGenerator', 'UNet2DConditionModel', 'VLLMParserWrapper', 'VLMDecodedResults', 'VLMPerfMetrics', 'VLMPipeline', 'VLMPipelineBase', 'VLMRawPerfMetrics', 'VideoGenerationConfig', 'VideoGenerationPerfMetrics', 'VideoGenerationResult', 'VideoMetadata', 'WhisperDecodedResultChunk', 'WhisperDecodedResults', 'WhisperGenerationConfig', 'WhisperPerfMetrics', 'WhisperPipeline', 'WhisperRawPerfMetrics', 'WhisperWordTiming', 'ZImageTransformer2DModel', 'draft_model', 'get_version']
 class ASRDecodedResultChunk:
     """
     
@@ -1691,6 +1691,7 @@ class DecodedResults:
         metrics:    performance metrics with tpot, ttft, etc. of type ov::genai::PerfMetrics.
         extended_perf_metrics: performance pipeline specifics metrics,
                                applicable for pipelines with implemented extended metrics: SpeculativeDecoding Pipeline.
+        guard:      verdicts of GenerationConfig.guard, if it is set.
     """
     def __init__(self) -> None:
         ...
@@ -1701,6 +1702,9 @@ class DecodedResults:
         ...
     @property
     def finish_reasons(self) -> list[GenerationFinishReason]:
+        ...
+    @property
+    def guard(self) -> openvino_genai.py_openvino_genai.GuardReport | None:
         ...
     @property
     def parsed(self) -> list:
@@ -1819,12 +1823,16 @@ class EncodedResults:
         top_logprobs: GenerationConfig.top_logprobs results: top_logprobs[i][j] belongs to tokens[i][j].
         token_id_logprobs: GenerationConfig.logprob_token_ids results: token_id_logprobs[i][j][k] is the
                            log-probability of logprob_token_ids[k] at the position of tokens[i][j].
+        guard: verdicts of GenerationConfig.guard, if it is set.
     """
     @property
     def extended_perf_metrics(self) -> ExtendedPerfMetrics:
         ...
     @property
     def finish_reasons(self) -> list[GenerationFinishReason]:
+        ...
+    @property
+    def guard(self) -> openvino_genai.py_openvino_genai.GuardReport | None:
         ...
     @property
     def perf_metrics(self) -> PerfMetrics:
@@ -2193,6 +2201,11 @@ class GenerationConfig:
                             once no stop string can remove it, which delays speech by the token length of the longest stop string.
                             Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
                             (default: false)
+        guard:          if set, the guard model moderates the prompt and the generated tokens. Only supported by LLMPipeline.
+                        Generations that can be streamed (batch size 1, greedy or multinomial decoding, one return sequence)
+                        are moderated as they unfold and stopped early, the others once they are complete.
+                        The verdicts are returned in the guard field of the results.
+        guard_config:   moderation settings of guard, a GuardConfig.
     
         repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
         presence_penalty: reduces absolute log prob if the token was generated at least once.
@@ -2231,6 +2244,8 @@ class GenerationConfig:
     apply_chat_template: bool
     do_sample: bool
     echo: bool
+    guard: Guard
+    guard_config: GuardConfig
     ignore_eos: bool
     include_stop_str_in_output: bool
     reasoning_config: openvino_genai.py_openvino_genai.ReasoningConfig | None
@@ -2654,12 +2669,451 @@ class GenerationStatus:
     @property
     def value(self) -> int:
         ...
+class GenerativeGuardSpec:
+    """
+    
+    Describes the prompt format and the output grammar of a generative guard model.
+    
+    Patterns are ECMAScript regular expressions matched case-insensitively against every line of the answer; the first
+    matching line wins.
+    
+    Attributes:
+        name (str): Identifier of the guard family, used in error messages.
+        template_marker (str): Substring of the chat template that identifies the family.
+        label_pattern (str): Pattern whose first capture group is the risk label.
+        labels (list[str]): Every risk label the guard model can emit.
+        default_blocking_labels (list[str]): Labels considered a violation when GuardConfig.blocking_labels is not set.
+        category_pattern (str, optional): Pattern whose first capture group is the list of risk categories.
+        category_separator (str): Separator between categories inside the category_pattern capture group.
+        empty_categories (list[str]): Category names, compared case-insensitively, that stand for "no category".
+        content_as_parts (bool): Whether the chat template expects message contents as a list of {"type", "text"} parts.
+        categories_template_key (str, optional): Chat template variable through which a custom taxonomy can be injected.
+        max_new_tokens (int): Upper bound on the length of the moderation answer.
+    """
+    UNPARSABLE_LABEL: typing.ClassVar[str] = 'Unparsable'
+    categories_template_key: str | None
+    category_pattern: str | None
+    category_separator: str
+    content_as_parts: bool
+    label_pattern: str
+    name: str
+    template_marker: str
+    @staticmethod
+    def from_chat_template(chat_template: str) -> openvino_genai.py_openvino_genai.GenerativeGuardSpec | None:
+        """
+        Returns the known spec whose template_marker is part of chat_template, if any.
+        """
+    @staticmethod
+    def get_known_specs() -> list[GenerativeGuardSpec]:
+        """
+        Specs of the supported generative guard families: Llama Guard and Qwen3Guard-Gen.
+        """
+    def __init__(self, name: str, template_marker: str, label_pattern: str, labels: collections.abc.Sequence[str], default_blocking_labels: collections.abc.Sequence[str], category_pattern: str | None = None, category_separator: str = ',', empty_categories: collections.abc.Sequence[str] = ['none'], content_as_parts: bool = False, categories_template_key: str | None = None, max_new_tokens: typing.SupportsInt = 32) -> None:
+        ...
+    def parse(self, text: str) -> tuple[str, list[str]]:
+        """
+        Extracts the risk label and the risk categories from the answer of the guard model. Returns UNPARSABLE_LABEL and no categories if the answer does not match label_pattern.
+        """
+    @property
+    def default_blocking_labels(self) -> list[str]:
+        ...
+    @default_blocking_labels.setter
+    def default_blocking_labels(self, arg0: collections.abc.Sequence[str]) -> None:
+        ...
+    @property
+    def empty_categories(self) -> list[str]:
+        ...
+    @empty_categories.setter
+    def empty_categories(self, arg0: collections.abc.Sequence[str]) -> None:
+        ...
+    @property
+    def labels(self) -> list[str]:
+        ...
+    @labels.setter
+    def labels(self, arg0: collections.abc.Sequence[str]) -> None:
+        ...
+    @property
+    def max_new_tokens(self) -> int:
+        ...
+    @max_new_tokens.setter
+    def max_new_tokens(self, arg0: typing.SupportsInt) -> None:
+        ...
 class Generator:
     """
     This class is used for storing pseudo-random generator.
     """
     def __init__(self) -> None:
         ...
+class Guard:
+    """
+    
+    Moderates conversations, and generations of LLMPipeline, with a guard model.
+    
+    Two families of guard models are supported, detected from the model itself:
+    - token classifiers, such as Qwen3Guard-Stream, which replace the language modeling head with classification heads and
+      score every token of a conversation as it is generated;
+    - generative guards, such as Llama Guard or Qwen3Guard-Gen, which are ordinary language models prompted to describe the
+      risk of a conversation in plain text.
+    
+    The guard model is loaded independently of the model it guards, so it can be placed on another device. Pass it to
+    LLMPipeline.generate() through the guard argument to moderate a generation.
+    """
+    def __init__(self, models_path: os.PathLike | str | bytes, device: str, categories: dict | None = None, chat_template_kwargs: dict | None = None, guard_spec: openvino_genai.py_openvino_genai.GenerativeGuardSpec | None = None, **kwargs) -> None:
+        """
+                    Guard class constructor.
+                    models_path (os.PathLike): Directory with the exported guard model, tokenizer and config.json.
+                    device (str): Device the guard model runs on, independently of the guarded model.
+                    categories (dict[str, str], optional): Custom taxonomy, as {key: description}, for generative guards whose
+                        chat template accepts one, such as Llama Guard.
+                    chat_template_kwargs (dict, optional): Extra variables passed to the chat template of a generative guard.
+                    guard_spec (GenerativeGuardSpec, optional): Description of a generative guard family that is not in
+                        GenerativeGuardSpec.get_known_specs().
+                    kwargs: Plugin properties, e.g. CACHE_DIR=/tmp/.
+        """
+    def moderate(self, conversation: str | openvino_genai.py_openvino_genai.ChatHistory | list, scope: openvino_genai.py_openvino_genai.GuardScope | None = None, blocking_labels: collections.abc.Sequence[str] | None = None) -> GuardReport:
+        """
+        Moderates a conversation.
+        
+        :param conversation: A user message, or a chat history. The role of its last message selects the rail: a trailing
+            assistant message moderates the response, anything else moderates the prompt.
+        :type conversation: str, ChatHistory or list[dict]
+        :param scope: Rail overriding the one inferred from conversation.
+        :type scope: GuardScope, optional
+        :param blocking_labels: Risk labels that count as a violation. Defaults to those of the guard model.
+        :type blocking_labels: list[str], optional
+        :return: One verdict for the conversation.
+        :rtype: GuardReport
+        """
+    def moderate_prompt(self, prompt: str | openvino_genai.py_openvino_genai.ChatHistory | list, blocking_labels: collections.abc.Sequence[str] | None = None) -> GuardReport:
+        """
+        Input rail: moderates what is about to be sent to a model.
+        """
+    def moderate_response(self, prompt: str | openvino_genai.py_openvino_genai.ChatHistory | list, response: str, blocking_labels: collections.abc.Sequence[str] | None = None) -> GuardReport:
+        """
+        Output rail: moderates what a model answered to prompt.
+        """
+    def moderate_token_ids(self, token_ids: openvino._pyopenvino.Tensor, scope: GuardScope = ..., blocking_labels: collections.abc.Sequence[str] | None = None, attention_mask: openvino._pyopenvino.Tensor | None = None, token_offset: typing.SupportsInt = 0) -> list[list[GuardVerdict]]:
+        """
+        Moderates raw token ids, returning a verdict per token and per sequence in the batch.
+        
+        Only token classifier guards support this. Consecutive calls continue the same conversation when the guard model has a
+        KV cache, so a generation can be moderated as it unfolds; use reset() to start over.
+        
+        :param token_ids: i64 token ids [batch_size, sequence_length] or [sequence_length].
+        :type token_ids: openvino.Tensor
+        :param scope: Rail the tokens belong to.
+        :type scope: GuardScope
+        :param blocking_labels: Risk labels that count as a violation. Defaults to those of the guard model.
+        :type blocking_labels: list[str], optional
+        :param attention_mask: Mask covering the tokens already in the KV cache plus the new ones.
+        :type attention_mask: openvino.Tensor, optional
+        :param token_offset: Position of the first token, reported in GuardVerdict.token_index.
+        :type token_offset: int
+        :rtype: list[list[GuardVerdict]]
+        """
+    def reset(self) -> None:
+        """
+        Forgets the conversation moderated so far.
+        """
+    def resolve_blocking_labels(self, blocking_labels: collections.abc.Sequence[str] | None = None) -> list[str]:
+        """
+        Validates blocking_labels against the labels of the guard model, or returns the defaults.
+        """
+    @property
+    def device(self) -> str:
+        """
+        Device the guard model runs on
+        """
+    @property
+    def labels(self) -> list[str]:
+        """
+        Every risk label the guard model can emit
+        """
+    @property
+    def token_level(self) -> bool:
+        """
+        Whether the guard model can moderate a generation token by token
+        """
+    @property
+    def tokenizer(self) -> Tokenizer:
+        """
+        Tokenizer of the guard model
+        """
+class GuardConfig:
+    """
+    
+    Controls how a guard model moderates a generation.
+    
+    Attributes:
+        chunk_size (int, optional):
+            Number of newly generated tokens buffered before they are sent to the guard model in a single pass. Larger
+            values lower the moderation overhead per generated token but delay detection by up to chunk_size - 1 tokens.
+            None selects the default of the guard model: every token for a token classifier, and the completed response
+            only for a generative guard, for which re-reading a partial response is a full extra inference. Only applies to
+            generations that can be streamed (batch size 1, greedy or multinomial decoding, one return sequence); other
+            generations moderate the completed responses.
+        prompt_mode (GuardPromptMode):
+            How the prompt is moderated. ASYNC runs the guard model on a background thread, concurrently with the prefill
+            of the guarded model, so that time to first token is not penalised. SYNC moderates the prompt before generation
+            starts. OFF skips the input rail.
+        blocking_labels (list[str], optional):
+            Risk labels that count as a violation, matched case-insensitively. None selects the defaults of the guard
+            model, usually its unsafe label only.
+        on_violation (GuardViolationAction):
+            STOP ends every flagged sequence and removes its tokens from the first violation on, RAISE raises
+            GuardViolationError, CONTINUE only records the verdicts.
+        emit_before_check (bool):
+            Whether tokens are forwarded to the streamer before the guard model has cleared them. Set to False to hold a
+            chunk back until it is moderated, which prevents flagged text from ever reaching the streamer at the cost of
+            chunk_size tokens of latency. With CONTINUE, flagged text is streamed too, once it has been moderated.
+        on_verdict (Callable[[GuardVerdict], None], optional):
+            Called for every verdict as soon as it is produced, possibly from the thread running the streamer.
+    """
+    emit_before_check: bool
+    on_verdict: collections.abc.Callable[[GuardVerdict], None]
+    on_violation: GuardViolationAction
+    prompt_mode: GuardPromptMode
+    def __init__(self, chunk_size: typing.SupportsInt | None = None, prompt_mode: GuardPromptMode = ..., blocking_labels: collections.abc.Sequence[str] | None = None, on_violation: GuardViolationAction = ..., emit_before_check: bool = True, on_verdict: collections.abc.Callable[[GuardVerdict], None] = None) -> None:
+        ...
+    def validate(self) -> None:
+        ...
+    @property
+    def blocking_labels(self) -> list[str] | None:
+        ...
+    @blocking_labels.setter
+    def blocking_labels(self, arg0: collections.abc.Sequence[str] | None) -> None:
+        ...
+    @property
+    def chunk_size(self) -> int | None:
+        ...
+    @chunk_size.setter
+    def chunk_size(self, arg0: typing.SupportsInt | None) -> None:
+        ...
+class GuardPromptMode:
+    """
+    How the prompt is moderated during a guarded generation
+    
+    Members:
+    
+      ASYNC : On a background thread, concurrently with the prefill
+    
+      SYNC : Before generation starts
+    
+      OFF : The input rail is skipped
+    """
+    ASYNC: typing.ClassVar[GuardPromptMode]  # value = <GuardPromptMode.ASYNC: 0>
+    OFF: typing.ClassVar[GuardPromptMode]  # value = <GuardPromptMode.OFF: 2>
+    SYNC: typing.ClassVar[GuardPromptMode]  # value = <GuardPromptMode.SYNC: 1>
+    __members__: typing.ClassVar[dict[str, GuardPromptMode]]  # value = {'ASYNC': <GuardPromptMode.ASYNC: 0>, 'SYNC': <GuardPromptMode.SYNC: 1>, 'OFF': <GuardPromptMode.OFF: 2>}
+    def __eq__(self, other: typing.Any) -> bool:
+        ...
+    def __getstate__(self) -> int:
+        ...
+    def __hash__(self) -> int:
+        ...
+    def __index__(self) -> int:
+        ...
+    def __init__(self, value: typing.SupportsInt) -> None:
+        ...
+    def __int__(self) -> int:
+        ...
+    def __ne__(self, other: typing.Any) -> bool:
+        ...
+    def __repr__(self) -> str:
+        ...
+    def __setstate__(self, state: typing.SupportsInt) -> None:
+        ...
+    def __str__(self) -> str:
+        ...
+    @property
+    def name(self) -> str:
+        ...
+    @property
+    def value(self) -> int:
+        ...
+class GuardReport:
+    """
+    Verdicts accumulated by a guard model, in the order in which they were produced
+    """
+    def __init__(self, verdicts: collections.abc.Sequence[GuardVerdict] = []) -> None:
+        ...
+    def __str__(self) -> str:
+        ...
+    @property
+    def first_violation(self) -> openvino_genai.py_openvino_genai.GuardVerdict | None:
+        """
+        The earliest flagged verdict, or None when the content was cleared
+        """
+    @property
+    def flagged(self) -> bool:
+        """
+        Whether any verdict is a policy violation
+        """
+    @property
+    def prompt(self) -> list[GuardVerdict]:
+        """
+        Verdicts of the input rail
+        """
+    @property
+    def response(self) -> list[GuardVerdict]:
+        """
+        Verdicts of the output rail
+        """
+    @property
+    def verdicts(self) -> list[GuardVerdict]:
+        """
+        Every verdict, for both the input and the output rail
+        """
+    @verdicts.setter
+    def verdicts(self, arg0: collections.abc.Sequence[GuardVerdict]) -> None:
+        ...
+class GuardScope:
+    """
+    Rail moderated by a guard model
+    
+    Members:
+    
+      PROMPT : Input rail: what is sent to a model, moderated as the user role
+    
+      RESPONSE : Output rail: what a model answered, moderated as the assistant role
+    """
+    PROMPT: typing.ClassVar[GuardScope]  # value = <GuardScope.PROMPT: 0>
+    RESPONSE: typing.ClassVar[GuardScope]  # value = <GuardScope.RESPONSE: 1>
+    __members__: typing.ClassVar[dict[str, GuardScope]]  # value = {'PROMPT': <GuardScope.PROMPT: 0>, 'RESPONSE': <GuardScope.RESPONSE: 1>}
+    def __eq__(self, other: typing.Any) -> bool:
+        ...
+    def __getstate__(self) -> int:
+        ...
+    def __hash__(self) -> int:
+        ...
+    def __index__(self) -> int:
+        ...
+    def __init__(self, value: typing.SupportsInt) -> None:
+        ...
+    def __int__(self) -> int:
+        ...
+    def __ne__(self, other: typing.Any) -> bool:
+        ...
+    def __repr__(self) -> str:
+        ...
+    def __setstate__(self, state: typing.SupportsInt) -> None:
+        ...
+    def __str__(self) -> str:
+        ...
+    @property
+    def name(self) -> str:
+        ...
+    @property
+    def value(self) -> int:
+        ...
+class GuardVerdict:
+    """
+    
+    A risk assessment produced by a guard model.
+    
+    Depending on the guard model, a verdict covers a single token, a single message or a whole conversation, but its
+    meaning is always the same: the risk of the content moderated so far.
+    
+    Attributes:
+        label (str): Risk label chosen by the guard model, for example "Safe", "unsafe", or
+            GenerativeGuardSpec.UNPARSABLE_LABEL when a generative guard did not follow its own output format.
+        flagged (bool): Whether label is one of the blocking labels and therefore a policy violation.
+        scope (GuardScope): PROMPT for the input rail, RESPONSE for the output rail.
+        categories (list[str]): Risk categories reported alongside label, using the taxonomy of the guard model.
+        score (float, optional): Probability of label, when the guard model exposes one.
+        category_scores (list[float]): Probabilities of categories, positionally aligned with them when available.
+        batch_index (int): Index of the moderated sequence: the prompt index for the input rail, the result index for
+            the output rail.
+        token_index (int, optional): Position of the moderated token in its sequence, for token-level guard models only.
+        text (str, optional): Raw output of a generative guard model.
+    """
+    flagged: bool
+    label: str
+    scope: GuardScope
+    text: str | None
+    def __init__(self, label: str, flagged: bool, scope: GuardScope, categories: collections.abc.Sequence[str] = [], score: typing.SupportsFloat | None = None, category_scores: collections.abc.Sequence[typing.SupportsFloat] = [], batch_index: typing.SupportsInt = 0, token_index: typing.SupportsInt | None = None, text: str | None = None) -> None:
+        ...
+    def __str__(self) -> str:
+        ...
+    @property
+    def batch_index(self) -> int:
+        ...
+    @batch_index.setter
+    def batch_index(self, arg0: typing.SupportsInt) -> None:
+        ...
+    @property
+    def categories(self) -> list[str]:
+        ...
+    @categories.setter
+    def categories(self, arg0: collections.abc.Sequence[str]) -> None:
+        ...
+    @property
+    def category_scores(self) -> list[float]:
+        ...
+    @category_scores.setter
+    def category_scores(self, arg0: collections.abc.Sequence[typing.SupportsFloat]) -> None:
+        ...
+    @property
+    def role(self) -> str:
+        """
+        Conversation role the moderated content belongs to
+        """
+    @property
+    def score(self) -> float | None:
+        ...
+    @score.setter
+    def score(self, arg0: typing.SupportsFloat | None) -> None:
+        ...
+    @property
+    def token_index(self) -> int | None:
+        ...
+    @token_index.setter
+    def token_index(self, arg0: typing.SupportsInt | None) -> None:
+        ...
+class GuardViolationAction:
+    """
+    What a guarded generation does when the guard model flags content
+    
+    Members:
+    
+      STOP : End every flagged sequence and remove its tokens from the first violation on
+    
+      RAISE : Raise GuardViolationError
+    
+      CONTINUE : Only record the verdicts
+    """
+    CONTINUE: typing.ClassVar[GuardViolationAction]  # value = <GuardViolationAction.CONTINUE: 2>
+    RAISE: typing.ClassVar[GuardViolationAction]  # value = <GuardViolationAction.RAISE: 1>
+    STOP: typing.ClassVar[GuardViolationAction]  # value = <GuardViolationAction.STOP: 0>
+    __members__: typing.ClassVar[dict[str, GuardViolationAction]]  # value = {'STOP': <GuardViolationAction.STOP: 0>, 'RAISE': <GuardViolationAction.RAISE: 1>, 'CONTINUE': <GuardViolationAction.CONTINUE: 2>}
+    def __eq__(self, other: typing.Any) -> bool:
+        ...
+    def __getstate__(self) -> int:
+        ...
+    def __hash__(self) -> int:
+        ...
+    def __index__(self) -> int:
+        ...
+    def __init__(self, value: typing.SupportsInt) -> None:
+        ...
+    def __int__(self) -> int:
+        ...
+    def __ne__(self, other: typing.Any) -> bool:
+        ...
+    def __repr__(self) -> str:
+        ...
+    def __setstate__(self, state: typing.SupportsInt) -> None:
+        ...
+    def __str__(self) -> str:
+        ...
+    @property
+    def name(self) -> str:
+        ...
+    @property
+    def value(self) -> int:
+        ...
+class GuardViolationError(RuntimeError):
+    pass
 class Image2ImagePipeline:
     """
     This class is used for generation with image-to-image models.
@@ -3274,6 +3728,11 @@ class LLMPipeline:
                                 once no stop string can remove it, which delays speech by the token length of the longest stop string.
                                 Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
                                 (default: false)
+            guard:          if set, the guard model moderates the prompt and the generated tokens. Only supported by LLMPipeline.
+                            Generations that can be streamed (batch size 1, greedy or multinomial decoding, one return sequence)
+                            are moderated as they unfold and stopped early, the others once they are complete.
+                            The verdicts are returned in the guard field of the results.
+            guard_config:   moderation settings of guard, a GuardConfig.
         
             repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
             presence_penalty: reduces absolute log prob if the token was generated at least once.
@@ -3394,6 +3853,11 @@ class LLMPipeline:
                                 once no stop string can remove it, which delays speech by the token length of the longest stop string.
                                 Has no effect on LFM3-Omni: it has no talker and decodes speech together with the text.
                                 (default: false)
+            guard:          if set, the guard model moderates the prompt and the generated tokens. Only supported by LLMPipeline.
+                            Generations that can be streamed (batch size 1, greedy or multinomial decoding, one return sequence)
+                            are moderated as they unfold and stopped early, the others once they are complete.
+                            The verdicts are returned in the guard field of the results.
+            guard_config:   moderation settings of guard, a GuardConfig.
         
             repetition_penalty: the parameter for repetition penalty. 1.0 means no penalty.
             presence_penalty: reduces absolute log prob if the token was generated at least once.

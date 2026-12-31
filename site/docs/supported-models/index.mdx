@@ -288,6 +288,20 @@ Classification models require `--task text-classification` during the conversion
 MiniCPM-OCR-Jev requires `transformers>=5.14` for the export with `optimum-cli`.
 :::
 
+## Guard Models
+
+Guard models moderate `LLMPipeline` generations, see [Content Moderation with Guard Models](/docs/guides/content-moderation).
+
+| Architecture | Kind | Example HuggingFace Models | Export Task |
+| ------------ | ---- | -------------------------- | ----------- |
+| `LlamaForCausalLM` (Llama Guard 3) | Generative | [`meta-llama/Llama-Guard-3-1B`](https://huggingface.co/meta-llama/Llama-Guard-3-1B), [`meta-llama/Llama-Guard-3-8B`](https://huggingface.co/meta-llama/Llama-Guard-3-8B) | default |
+| `Qwen3ForCausalLM` (Qwen3Guard-Gen) | Generative | [`Qwen/Qwen3Guard-Gen-0.6B`](https://huggingface.co/Qwen/Qwen3Guard-Gen-0.6B) | default |
+| `Qwen3ForGuardModel` (Qwen3Guard-Stream) | Token classifier | [`Qwen/Qwen3Guard-Stream-0.6B`](https://huggingface.co/Qwen/Qwen3Guard-Stream-0.6B) | `token-classification-with-past` |
+
+:::warning Guard Models Notes
+Qwen3Guard-Stream requires `--trust-remote-code` and `transformers<5` for the export with `optimum-cli`.
+:::
+
 ___
 
 :::info Hugging Face Notes

@@ -70,6 +70,19 @@ from .py_openvino_genai import (
     draft_model,
 )
 
+# Guard
+from .py_openvino_genai import (
+    GenerativeGuardSpec,
+    Guard,
+    GuardConfig,
+    GuardPromptMode,
+    GuardReport,
+    GuardScope,
+    GuardVerdict,
+    GuardViolationAction,
+    GuardViolationError,
+)
+
 # LoRA
 from .py_openvino_genai import Adapter, AdapterConfig
 

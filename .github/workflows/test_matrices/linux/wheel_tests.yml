@@ -242,6 +242,16 @@
   components:
     - classification
 
+- name: Guard
+  cmd: |-
+    # Qwen3Guard-Stream remote code requires transformers<5, and its token-classification-with-past export is not upstream yet.
+    python -m pip install transformers==4.57.6
+    python -m pip install --no-deps "optimum-intel @ git+https://github.com/p-wysoki/optimum-intel.git@13a1a1c9a5503ffb2222b04af745d27840cd0702"
+    python -m pytest -v ./tests/python_tests/test_guard.py
+  timeout: 60
+  components:
+    - guard
+
 - name: LLM bench unit tests
   cmd: |-
     python -m pytest -v ./tools/llm_bench/tests

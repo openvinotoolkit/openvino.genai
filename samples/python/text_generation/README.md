@@ -353,6 +353,17 @@ This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Expert
   The predictor must be trained for the model. It predicts as many experts per token as the model router selects, from the current and the previous token.
   The sample passes the predictor file path (str or `pathlib.Path`) as `les_predictor`; a `LESPredictor(predictor_path)` object works as well.
 
+### 15. Guarded Causal LM (`guarded_causal_lm`)
+- **Description:**
+This sample moderates a generation with a guard model passed to `LLMPipeline.generate()` through `guard`. The guard model runs independently of the guarded model and can be placed on another device. Both guard families are supported: generative guards such as `meta-llama/Llama-Guard-3-1B` or `Qwen/Qwen3Guard-Gen-0.6B`, and token classifiers such as `Qwen/Qwen3Guard-Stream-0.6B`, which must share the tokenizer of the guarded model. The response is moderated every 4 tokens; generation stops at the first violation, the flagged tokens are removed, and the verdicts are printed.
+
+  Export a generative guard with `optimum-cli export openvino --model meta-llama/Llama-Guard-3-1B Llama-Guard-3-1B`, and a token classifier with `optimum-cli export openvino --model Qwen/Qwen3Guard-Stream-0.6B --task token-classification-with-past --trust-remote-code Qwen3Guard-Stream-0.6B`.
+- **Main Feature:** Content moderation of the prompt and the generated tokens
+- **Run Command:**
+  ```bash
+  python guarded_causal_lm.py model_dir guard_model_dir prompt [guard_device]
+  ```
+
 ## Troubleshooting
 
 ### Unicode characters encoding error on Windows

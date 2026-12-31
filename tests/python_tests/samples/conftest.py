@@ -56,6 +56,10 @@ MODELS: Dict[str, Dict[str, Any]] = {
         "convert_args": ["--trust-remote-code"],
     },
     "Qwen2-0.5B-Instruct": {"name": "Qwen/Qwen2-0.5B-Instruct", "convert_args": ["--trust-remote-code"]},
+    "tiny-random-llama-guard": {
+        "name": "p-wysoki1/tiny-random-llama-guard",
+        "convert_args": ["--task", "text-generation-with-past"],
+    },
     "Qwen2-0.5B-Instruct-GGUF": {
         "name": "Qwen/Qwen2-0.5B-Instruct-GGUF",
         "gguf_filename": "qwen2-0_5b-instruct-q4_0.gguf",

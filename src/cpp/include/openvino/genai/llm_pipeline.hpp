@@ -48,6 +48,7 @@ using StringInputs = std::variant<std::string, std::vector<std::string>>;
 * @param top_logprobs GenerationConfig::top_logprobs results: top_logprobs[i][j] belongs to tokens[i][j].
 * @param token_id_logprobs GenerationConfig::logprob_token_ids results: token_id_logprobs[i][j][k] is the
 *        log-probability of logprob_token_ids[k] at the position of tokens[i][j].
+* @param guard verdicts of GenerationConfig::guard, if it is set.
 */
 class EncodedResults {
 public:
@@ -58,6 +59,7 @@ public:
     std::shared_ptr<ExtendedPerfMetrics> extended_perf_metrics;
     std::vector<std::vector<TokenLogprobs>> top_logprobs;
     std::vector<std::vector<std::vector<float>>> token_id_logprobs;
+    std::optional<GuardReport> guard;
 };
 
 /**
@@ -72,6 +74,7 @@ public:
 *        Applicable for pipelines with implemented extended metrics: SpeculativeDecoding Pipeline.
 *        To get metrics, it should be cast to corresponding class for extended perf metrics from pipeline.
 *        Cast to SDPerModelsPerfMetrics for SpeculativeDecoding.
+* @param guard verdicts of GenerationConfig::guard, if it is set.
 */
 class DecodedResults {
 public:
@@ -81,6 +84,7 @@ public:
     PerfMetrics perf_metrics;
     std::shared_ptr<ExtendedPerfMetrics> extended_perf_metrics;
     std::vector<JsonContainer> parsed;
+    std::optional<GuardReport> guard;
 
     // @brief Convert DecodedResults to a string.
     operator std::string() const {

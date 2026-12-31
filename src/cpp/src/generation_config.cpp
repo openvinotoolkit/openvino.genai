@@ -186,6 +186,14 @@ void GenerationConfig::update_generation_config(const ov::AnyMap& properties) {
     read_anymap_param(properties, "reasoning_config", reasoning_config);
     read_anymap_param(properties, "parsers", parsers);
 
+    // Guard
+    if (auto it = properties.find(ov::genai::guard.name()); it != properties.end()) {
+        guard = it->second.empty() ? nullptr : it->second.as<std::shared_ptr<Guard>>();
+    }
+    if (auto it = properties.find(ov::genai::guard_config.name()); it != properties.end()) {
+        guard_config = it->second.empty() ? GuardConfig{} : it->second.as<GuardConfig>();
+    }
+
     // CDPruner
     read_anymap_param(properties, "pruning_ratio", pruning_ratio);
     read_anymap_param(properties, "relevance_weight", relevance_weight);
@@ -315,6 +323,9 @@ bool GenerationConfig::is_prompt_lookup() const {
 
 void GenerationConfig::validate() const {
     OPENVINO_ASSERT(num_return_sequences > 0, "num_return_sequences must be greater than 0");
+
+    // LLMPipeline::generate() takes the guard off the config before the pipelines validate it.
+    OPENVINO_ASSERT(!guard, "'guard' is only supported by LLMPipeline::generate()");
 
     // Stop conditions
 
