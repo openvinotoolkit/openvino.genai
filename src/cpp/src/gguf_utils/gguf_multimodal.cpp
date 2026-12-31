@@ -324,6 +324,7 @@ Configs gguf_configs(const std::string& architecture,
         c.config["vision_config"]["deepstack_visual_indexes"] =
             std::vector<size_t>(static_cast<size_t>(shape[0].get_length()), 0);
     }
+    OPENVINO_ASSERT(patch > 0, "GGUF Qwen3-VL and Qwen3.5 patch size must be positive");
     const auto side = meta.integer("clip.vision.image_size") / patch;
     c.config["vision_config"]["num_position_embeddings"] = side * side;
     c.image["temporal_patch_size"] = 2;
