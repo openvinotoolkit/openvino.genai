@@ -78,6 +78,16 @@ prompts = [
         ("qwen2", ":e", [":e"]),
         ("qwen2", "a\u0301", ["a", "\u00cc", "\u0123"]),
         ("qwen2", "1234", ["1", "2", "3", "4"]),
+        ("llama-bpe", " \na", ["\u0120\u010a", "a"]),
+        ("llama-bpe", " (s)", ["\u0120(", "s", ")"]),
+        ("llama-bpe", ":e", [":e"]),
+        ("llama-bpe", "a\u0301", ["a", "\u00cc", "\u0123"]),
+        ("llama-bpe", "1234", ["123", "4"]),
+        ("llama-bpe", "a't", ["a", "'t"]),
+        ("lfm2", " (s)", ["\u0120(", "s", ")"]),
+        ("lfm2", "1234", ["123", "4"]),
+        ("dbrx", " (s)", ["\u0120(", "s", ")"]),
+        ("dbrx", "1234", ["123", "4"]),
         ("smollm", " \na", ["\u0120", "\u010a", "a"]),
         ("smollm", " (s)", ["\u0120(", "s", ")"]),
         ("smollm", ":e", [":", "e"]),
@@ -88,6 +98,7 @@ prompts = [
         ("default", ":e", [":", "e"]),
         ("default", "a\u0301", ["a", "\u00cc", "\u0123"]),
         ("default", "1234", ["123", "4"]),
+        ("default", "a't", ["a", "'", "t"]),
     ],
 )
 def test_gguf_pre_tokenization(tmp_path, pre_type, text, expected_tokens):
@@ -100,14 +111,16 @@ def test_gguf_pre_tokenization(tmp_path, pre_type, text, expected_tokens):
         for codepoint in range(begin, end)
     ]
     vocab = ["<eos>"] + sorted(byte_alphabet)
-    vocab += ["\u0120\u010a", "\u0120(", ":e", "a\u00cc", "a\u00cc\u0123", "12", "123", "1234"]
+    vocab += ["\u0120\u010a", "\u0120(", ":e", "a\u00cc", "a\u00cc\u0123", "12", "123", "1234", "'t"]
     model_path = tmp_path / "tokenizer.gguf"
     writer = gguf.GGUFWriter(model_path, "gpt2")
     writer.add_tokenizer_model("gpt2")
     writer.add_tokenizer_pre(pre_type)
     writer.add_token_list(vocab)
     writer.add_token_types([3] + [1] * (len(vocab) - 1))
-    writer.add_token_merges(["\u0120 \u010a", "\u0120 (", ": e", "a \u00cc", "a\u00cc \u0123", "1 2", "12 3", "123 4"])
+    writer.add_token_merges(
+        ["\u0120 \u010a", "\u0120 (", ": e", "a \u00cc", "a\u00cc \u0123", "1 2", "12 3", "123 4", "' t"]
+    )
     writer.add_eos_token_id(0)
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
