@@ -243,7 +243,7 @@ EncodedImage VisionEncoderGemma4::encode_with_config(const ov::Tensor& image, co
     clip_image_f32 float_image = clip_image_preprocess(ctx, resized_image);
 
     // 5. Extract patches in the format expected by the exported vision embeddings model.
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
     const size_t patch_dim = get_static_pixel_values_patch_dim(encoder);
     const PatchExtractionConfig patch_config = get_patch_extraction_config(config, patch_dim);

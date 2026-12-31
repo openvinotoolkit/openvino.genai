@@ -866,11 +866,11 @@ void VisionEncoderVideoChatFlashQwen::initialize_vision_encoder_queue(
     auto compiled_model = utils::singleton_core().compile_model(
         model, device, utils::get_model_properties(properties, "vision_embeddings", device));
     ov::genai::utils::print_compiled_model_properties(compiled_model, "VLM vision embeddings model");
-    m_ireq_queue_vision_encoder = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+    set_vision_encoder_queue(std::make_unique<CircularBufferQueue<ov::InferRequest>>(
         compiled_model.get_property(ov::optimal_number_of_infer_requests),
         [&compiled_model]() -> ov::InferRequest {
             return compiled_model.create_infer_request();
-        });
+        }));
 }
 
 void VisionEncoderVideoChatFlashQwen::initialize_vision_projection_queue(ov::CompiledModel& compiled_model) {
@@ -1010,7 +1010,7 @@ EncodedVideo VisionEncoderVideoChatFlashQwen::encode_video(const ov::Tensor& vid
     // preprocess InferRequest can be safely returned to the pool now.
     preprocess_guard.reset();
 
-    CircularBufferQueueElementGuard<ov::InferRequest> vision_guard(m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> vision_guard(get_vision_encoder_queue());
     CircularBufferQueueElementGuard<ov::InferRequest> merge_guard(m_ireq_queue_merge_model.get());
     CircularBufferQueueElementGuard<ov::InferRequest> projection_guard(m_ireq_queue_vision_projection.get());
 

@@ -145,7 +145,7 @@ EncodedImage VisionEncoderMiniCPMV4_6::encode(const ov::Tensor& image, const ov:
     OPENVINO_ASSERT(patch_size > 0 && scale_resolution > 0 &&
                         config.window_kernel_size > 0 && config.merge_kernel_size > 0,
                     "MiniCPM vision patch size, resolution and merge kernels must be positive");
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
     const auto encoder_inputs = encoder.get_compiled_model().inputs();
     const bool has_window_index = std::any_of(encoder_inputs.begin(), encoder_inputs.end(), [](const auto& input) {

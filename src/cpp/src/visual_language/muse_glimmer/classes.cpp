@@ -227,7 +227,7 @@ EncodedImage VisionEncoderMuseGlimmer::encode(const ov::Tensor& image, const ov:
 EncodedImage VisionEncoderMuseGlimmer::encode_with_config(const std::vector<ov::Tensor>& frames,
                                                           const ProcessorConfig& config,
                                                           const size_t max_tokens) {
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
 
     MuseGlimmerVisionInputs inputs = get_vision_inputs(frames, config, max_tokens);

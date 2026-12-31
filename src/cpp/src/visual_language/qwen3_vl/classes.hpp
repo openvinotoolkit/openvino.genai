@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <mutex>
 
 #include "visual_language/inputs_embedder.hpp"
 #include "visual_language/qwen2vl/classes.hpp"
@@ -48,12 +49,14 @@ public:
 
     void finish_chat() override;
 
+    bool is_vision_pos_compiled() const;
+
 protected:
     // Cached input_ids from last get_encoded_input_ids() call within get_inputs_embeds().
     // Allows subclasses to access input_ids without re-tokenizing (which corrupts cache state).
     ov::Tensor m_last_input_ids;
 
-    std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ireq_queue_vision_embeddings_pos;
+    CircularBufferQueue<ov::InferRequest>* get_vision_pos_queue();
     // By default the vision_embeddings_pos model is patched to perform the weighted sum on the
     // device (faster, deterministic on GPU). Setting the VISION_POS_EMBEDS=CPP environment
     // variable disables the patch and falls back to a C++ weighted sum on the host.
@@ -103,6 +106,17 @@ protected:
         const std::vector<size_t>& videos_sequence,
         const size_t video_id,
         const std::vector<std::pair<std::size_t, std::size_t>>& history_vision_count) const override;
+
+private:
+    mutable std::mutex m_vision_pos_mutex;
+    std::unique_ptr<CircularBufferQueue<ov::InferRequest>> m_ireq_queue_vision_embeddings_pos;
+    std::unique_ptr<VLMModelSource> m_deferred_pos_source;
+    std::string m_vision_pos_device;
+    ov::AnyMap m_vision_pos_properties;
+
+    void compile_vision_pos(const VLMModelSource& source,
+                            const std::string& device,
+                            const ov::AnyMap& pos_properties);
 };
 
 /// @brief Populates video metadata (frame sampling indices) in encoded_video struct.

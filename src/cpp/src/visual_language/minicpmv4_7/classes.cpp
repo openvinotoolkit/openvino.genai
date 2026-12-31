@@ -397,7 +397,7 @@ ov::Tensor VisionEncoderMiniCPMv4_7::encode_crops(
         total_tokens += calc_crop_token_count(crop_size, downsample_factor);
     }
 
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
 
     // Encode crops one at a time - copy encoder output into the concatenated feature tensor

@@ -768,7 +768,7 @@ std::string normalize_prompt(
 }  // namespace phi_utils
 
 EncodedImage VisionEncoderPhi3V::encode(const ov::Tensor& image, const ov::AnyMap& config_map) {
-    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->m_ireq_queue_vision_encoder.get());
+    CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(this->get_vision_encoder_queue());
     ov::InferRequest& encoder = infer_request_guard.get();
     ProcessorConfig config = ProcessorConfig::from_any_map(config_map, m_processor_config);
 
@@ -818,14 +818,18 @@ VisionEncoderPhi3V::VisionEncoderPhi3V(const VLMModelSource& source,
     : VisionEncoder(source, device, properties),
       use_ov_vision_preprocess(can_use_ov_vision_preprocess()) {
     if (use_ov_vision_preprocess) {
-        auto vision_encoder_model = source.read_model("vision_embeddings");
-        auto model = patch_image_preprocess_into_vision_encoder_model(vision_encoder_model, m_processor_config);
-        auto compiled_model = utils::singleton_core().compile_model(
-            model, device, utils::get_model_properties(properties, "vision_embeddings", device));
-        m_ireq_queue_vision_encoder = std::make_unique<CircularBufferQueue<ov::InferRequest>>(
-            compiled_model.get_property(ov::optimal_number_of_infer_requests),
-            [&compiled_model]() -> ov::InferRequest {
-                return compiled_model.create_infer_request();
+        auto model_properties = utils::get_model_properties(properties, "vision_embeddings", device);
+        init_vision_encoder(
+            source,
+            [this, device, model_properties = std::move(model_properties)](const VLMModelSource& model_source) {
+                auto vision_encoder_model = model_source.read_model("vision_embeddings");
+                auto model = patch_image_preprocess_into_vision_encoder_model(vision_encoder_model, m_processor_config);
+                auto compiled_model = utils::singleton_core().compile_model(model, device, model_properties);
+                return std::make_unique<CircularBufferQueue<ov::InferRequest>>(
+                    compiled_model.get_property(ov::optimal_number_of_infer_requests),
+                    [&compiled_model]() -> ov::InferRequest {
+                        return compiled_model.create_infer_request();
+                    });
             });
     }
 
