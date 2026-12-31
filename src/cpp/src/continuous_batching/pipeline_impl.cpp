@@ -22,6 +22,7 @@
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "lora/helper.hpp"
+#include "npu_paged_kernel.hpp"
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "utils.hpp"
@@ -89,6 +90,9 @@ overloaded(Ts...) -> overloaded<Ts...>;
 
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config) {
+    if (utils::is_npu_paged_kernel(model)) {
+        return;  // the model already has the paged-attention interface
+    }
     const bool need_per_layer_kv_cache_control = scheduler_config.use_cache_eviction;
     const bool allow_cache_rotation = scheduler_config.cache_eviction_config.apply_rotation;
     const bool allow_xattention = scheduler_config.use_sparse_attention &&
@@ -230,8 +234,11 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     };
     const size_t hidden_state_bytes_per_token =
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
-    auto cache_orchestrator =
-        CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+    auto cache_orchestrator = CacheOrchestrator::create(infer_request,
+                                                        normalized_config,
+                                                        get_available_memory,
+                                                        hidden_state_bytes_per_token,
+                                                        utils::is_npu_paged_kernel(model));
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {
@@ -294,6 +301,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                        /* is_aggregate_attention_scores = */ false,
                                                        is_use_xattention,
                                                        /* is_use_adaptive_rkv = */ false);
+    }
+    if (utils::is_npu_paged_kernel(model)) {
+        m_model_runner->use_static_inputs();
     }
 
     if (hidden_state_bytes_per_token > 0) {

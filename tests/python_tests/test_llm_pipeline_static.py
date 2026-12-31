@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from openvino_genai import (
+    ContinuousBatchingPipeline,
     GenerationConfig,
     GenerationFinishReason,
     Tokenizer,
@@ -11,6 +12,7 @@ from openvino_genai import (
     TokenizedInputs,
     StreamingStatus,
     SchedulerConfig,
+    VLMPipeline,
     draft_model,
 )
 from pathlib import Path
@@ -19,6 +21,7 @@ import openvino as ov
 import numpy as np
 import pytest
 import platform
+import shutil
 import sys
 import logging
 
@@ -563,6 +566,92 @@ def test_npuw_pa_rejects_conflicting_properties(
         }
     with pytest.raises(RuntimeError, match=message):
         LLMPipeline(llm_model.models_path, "NPU", **properties)
+
+
+# A refusal happens before the NPU compiles the model, so a model without a kernel is enough.
+def save_npu_paged_kernel_model(
+    models_path: Path,
+    out: Path,
+    version: int | None,
+    sampled_tokens_indices: bool = True,
+    model_file: str = "openvino_model.xml",
+):
+    for file in Path(models_path).iterdir():
+        if file.name.startswith(("openvino_tokenizer", "openvino_detokenizer", "tokenizer", "config", "generation")):
+            shutil.copy(file, out / file.name)
+    parameters = []
+    for name in ("input_ids", "sampled_tokens_indices") if sampled_tokens_indices else ("input_ids",):
+        parameter = ov.opset13.parameter(ov.PartialShape([1]), ov.Type.i64, name=name)
+        parameter.output(0).set_names({name})
+        parameters.append(parameter)
+    logits = ov.opset13.constant(np.zeros((1, 1, 16), np.float32)).output(0)
+    logits.set_names({"logits"})
+    model = ov.Model([ov.opset13.result(logits, name="logits")], parameters, "npu_paged_kernel")
+    model.set_rt_info(False, ["npu_paged_kernel", "prefix_caching"])
+    if version is not None:
+        model.set_rt_info(version, ["npu_paged_kernel", "version"])
+    ov.serialize(model, out / model_file)
+
+
+def sparse_attention_config() -> SchedulerConfig:
+    config = SchedulerConfig()
+    config.enable_prefix_caching = False
+    config.use_sparse_attention = True
+    return config
+
+
+@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
+@pytest.mark.parametrize(
+    "version, sampled_tokens_indices, properties, message",
+    [
+        pytest.param(None, True, {"NPU_USE_NPUW": "NO"}, "interface version 0", id="no_version"),
+        pytest.param(2, True, {"NPU_USE_NPUW": "NO"}, "interface version 2", id="other_version"),
+        pytest.param(1, False, {"NPU_USE_NPUW": "NO"}, "no sampled_tokens_indices", id="all_logits"),
+        pytest.param(1, True, {}, "set NPU_USE_NPUW=NO", id="npuw_not_off"),
+        pytest.param(
+            1, True, {"NPU_USE_NPUW": "NO", "ATTENTION_BACKEND": "SDPA"}, "'SDPA' is not supported", id="sdpa"
+        ),
+        pytest.param(
+            1,
+            True,
+            {"NPU_USE_NPUW": "NO", "scheduler_config": sparse_attention_config()},
+            "only enable_prefix_caching",
+            id="sparse_attention",
+        ),
+        pytest.param(
+            1,
+            True,
+            {"NPU_USE_NPUW": "NO", "prompt_lookup": True},
+            "Speculative decoding is not supported",
+            id="prompt_lookup",
+        ),
+    ],
+)
+def test_npu_paged_kernel_refusals(
+    llm_model: OVConvertedModelSchema,
+    tmp_path: Path,
+    version: int | None,
+    sampled_tokens_indices: bool,
+    properties: dict,
+    message: str,
+):
+    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, version, sampled_tokens_indices)
+    with pytest.raises(RuntimeError, match=message):
+        LLMPipeline(tmp_path, "NPU", **properties)
+
+
+@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
+def test_npu_paged_kernel_vlm_refusal(llm_model: OVConvertedModelSchema, tmp_path: Path):
+    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, 2, model_file="openvino_language_model.xml")
+    with pytest.raises(RuntimeError, match="interface version 2"):
+        VLMPipeline(tmp_path, "NPU", NPU_USE_NPUW="NO")
+
+
+@pytest.mark.parametrize("llm_model", MODELS_LIST, indirect=True)
+def test_npu_paged_kernel_is_refused_by_continuous_batching_pipeline(llm_model: OVConvertedModelSchema, tmp_path: Path):
+    save_npu_paged_kernel_model(llm_model.models_path, tmp_path, 1)
+    with pytest.raises(RuntimeError, match="supported by LLMPipeline and VLMPipeline only"):
+        ContinuousBatchingPipeline(tmp_path, SchedulerConfig(), "NPU")
 
 
 # A CPU main model with an NPU draft model stays on stateful speculative decoding with an explicit
