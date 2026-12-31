@@ -191,7 +191,7 @@ def get_json_config(config):
         raise ValueError("Config must be a non-empty string or path to a JSON file.")
     json_config = {}
     if Path(config).is_file():
-        with open(config, "r") as f:
+        with open(config, "r", encoding="utf-8") as f:
             try:
                 json_config = json.load(f)
             except json.JSONDecodeError:
