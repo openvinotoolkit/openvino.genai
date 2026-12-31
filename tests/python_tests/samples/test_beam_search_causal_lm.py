@@ -71,7 +71,6 @@ class TestBeamSearchCausalLM:
 
     @pytest.mark.llm
     @pytest.mark.samples
-    @pytest.mark.transformers_lower_v5(reason="Accuracy drop with llama architecture, CVS-185791")
     @pytest.mark.parametrize("convert_model",
         [
             "SmolLM2-135M",
@@ -119,6 +118,7 @@ class TestBeamSearchCausalLM:
         if model.get("gguf_filename", None):
             return
         
+        import torch
         import transformers
         tokenizer = transformers.AutoTokenizer.from_pretrained(model['name'], local_files_only=True)
         for prompt in sample_args:
@@ -139,9 +139,9 @@ class TestBeamSearchCausalLM:
             }
             if is_transformers_version(">=", "4.51"):
                 generate_args.update(group_beam_search_generate_kwargs())
-            for beam in transformers.LlamaForCausalLM.from_pretrained(model["name"], local_files_only=True).generate(
-                **tokenized, **generate_args
-            ):
+            for beam in transformers.LlamaForCausalLM.from_pretrained(
+                model["name"], local_files_only=True, dtype=torch.float32
+            ).generate(**tokenized, **generate_args):
                 ref = ": " + tokenizer.decode(beam[tokenized["input_ids"].numel() :], skip_special_tokens=True)
                 logger.info(f'Checking for "{ref=}"')
                 
