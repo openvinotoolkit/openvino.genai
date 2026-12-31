@@ -1,7 +1,13 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from whowhatbench import wwb
 from whowhatbench.text_evaluator import TextEvaluator
 
 
@@ -41,3 +47,21 @@ def test_text_evaluator_batch_generation_path(monkeypatch):
     assert evaluator.gt_data["prompts"].tolist() == prompts
     assert model.calls[0][1] == [config, config]
     assert evaluator.gt_data["answers"].tolist() == ["answer1", "answer2", "answer1", "answer2"]
+
+
+@pytest.mark.parametrize("cli_flags, expect_adapters", [([], False), (["--empty_adapters"], True)])
+def test_cli_empty_adapters_reaches_text_generation(monkeypatch, tmp_path, cli_flags, expect_adapters):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["wwb", "--base-model", "model", "--genai", "--short-prompt", "--num-samples", "1", *cli_flags]
+    )
+    monkeypatch.setattr(wwb, "load_tokenizer", lambda args: SimpleNamespace(chat_template=None))
+    monkeypatch.setattr("whowhatbench.text_evaluator.TextSimilarity", Mock())
+    model = Mock()
+    model.generate.return_value = SimpleNamespace(texts=["answer"])
+    args = wwb.parse_args()
+    args.generation_config_extra = {}
+
+    wwb.create_evaluator(model, args)
+
+    assert ("adapters" in model.generate.call_args.kwargs) is expect_adapters
