@@ -30,6 +30,7 @@ set (SAMPLE_LIST
     les_greedy_causal_lm
     multinomial_causal_lm
     prompt_lookup_decoding_lm
+    custom_drafter_lm
     speculative_decoding_lm)
 
 foreach(sample IN LISTS SAMPLE_LIST)

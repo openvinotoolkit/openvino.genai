@@ -308,6 +308,21 @@ This sample demonstrates lookahead expert scheduling (LES) for Mixture-of-Expert
   The predictor must be trained for the model. It predicts as many experts per token as the model router selects, from the current and the previous token.
   The sample passes the predictor file path as `ov::genai::les_predictor(predictor_path)`; a `LESPredictor(predictor_path)` object works as well.
 
+### 12. Speculative Decoding with a Custom Drafter (`custom_drafter_lm`)
+- **Description:**
+  This sample shows how to plug your own drafting logic into speculative decoding. A drafter is a class derived from `ov::genai::Drafter`: at every step it proposes a tree of candidate tokens, the main model verifies the whole tree in one inference (tree attention) and keeps the longest branch that matches its greedy choice, plus its own next token.
+
+  The sample drafter does prompt lookup: it finds earlier occurrences of the latest n-gram and proposes their continuations, one branch per occurrence. A drafter can also run its own models: `accept()` receives the main model's `last_hidden_state` rows for the prompt and the accepted tokens when the main model has that output.
+
+  `config.num_assistant_tokens` limits the tree size of every step (at most `max_draft_tokens()`, which is the default); `0` disables drafting.
+- **Main Feature:** Speculative decoding with a user-defined, tree-shaped draft.
+- **Run Command:**
+  ```bash
+  ./custom_drafter_lm <MODEL_DIR> "<PROMPT>"
+  ```
+- **Notes:**
+  Custom drafters are supported with the main model on NPU, greedy decoding and batch size 1. See [Speculative Decoding with a Custom Drafter](https://openvinotoolkit.github.io/openvino.genai/docs/use-cases/text-generation/#speculative-decoding-with-a-custom-drafter-npu) for the method reference.
+
 ## Troubleshooting
 
 ### Unicode characters encoding error on Windows
