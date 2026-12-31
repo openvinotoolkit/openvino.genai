@@ -57,14 +57,28 @@ LTX2TextConnectors LTX2TextConnectors::clone() {
     return cloned;
 }
 
-LTX2TextConnectors& LTX2TextConnectors::reshape(const int batch_size) {
+LTX2TextConnectors& LTX2TextConnectors::reshape(const int batch_size, const int64_t seq_len) {
     OPENVINO_ASSERT(m_model, "Model has been already compiled. Cannot reshape already compiled model");
+    OPENVINO_ASSERT(seq_len == -1 || seq_len > 0, "'seq_len' must be -1 or a positive value, got ", seq_len);
 
     std::map<std::string, ov::PartialShape> name_to_shape;
     for (auto&& input : m_model->inputs()) {
         std::string input_name = input.get_any_name();
         name_to_shape[input_name] = input.get_partial_shape();
-        name_to_shape[input_name][0] = batch_size;
+        auto& shape = name_to_shape[input_name];
+        shape[0] = batch_size;
+        if (seq_len == -1) {
+            continue;
+        }
+        if (input_name == "text_encoder_hidden_states" || input_name == "attention_mask") {
+            // [B, S, F] and [B, S]
+            shape[1] = seq_len;
+        } else if (std::any_of(m_connector_ropes.begin(), m_connector_ropes.end(), [&](const ConnectorRope& rope) {
+                       return input_name == rope.name + "_rotary_cos" || input_name == rope.name + "_rotary_sin";
+                   })) {
+            // "split" RoPE is [B, H, S, D] and "interleaved" [B, S, D]
+            shape[shape.size() == 4 ? 2 : 1] = seq_len;
+        }
     }
 
     m_model->reshape(name_to_shape);
