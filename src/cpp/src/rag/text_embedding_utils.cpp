@@ -162,10 +162,10 @@ std::shared_ptr<ov::Model> create_post_model(std::shared_ptr<ov::Model> model,
     auto output_node = model->outputs()[0];
     auto output_shape = output_node.get_partial_shape();
     auto input_param = std::make_shared<ov::op::v0::Parameter>(output_node.get_element_type(),
-                                                               ov::PartialShape{1, -1, output_shape[2]});
+                                                               ov::PartialShape{-1, -1, output_shape[2]});
     set_node_name(input_param, "embedding_hidden_state");
 
-    auto attention_mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto attention_mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
     set_node_name(attention_mask, "attention_mask");
 
     auto post_output = create_post_ops(input_param, attention_mask, config);
