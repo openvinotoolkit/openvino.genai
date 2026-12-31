@@ -1157,6 +1157,32 @@ def test_perf_metrics(
 
 
 @pytest.mark.parametrize("llm_model", ["optimum-intel-internal-testing/tiny-random-gemma2"], indirect=True)
+@pytest.mark.parametrize("encode_inputs", [False, True])
+def test_perf_metrics_batch_input_tokens(llm_model: OVConvertedModelSchema, encode_inputs: bool) -> None:
+    scheduler_config = ov_genai.SchedulerConfig()
+    scheduler_config.enable_prefix_caching = True
+    ov_pipe = create_ov_pipeline(llm_model.models_path, PipelineType.PAGED_ATTENTION, scheduler_config=scheduler_config)
+    config = ov_genai.GenerationConfig(max_new_tokens=2, apply_chat_template=False)
+
+    # Both prompts are longer than a KV cache block to get prefix cache hits for each of them.
+    prompts = ["table is made of " * 10, "The Sun is yellow because " * 20]
+    tokenizer = ov_pipe.get_tokenizer()
+    prompt_lens = [tokenizer.encode(prompt).input_ids.shape[1] for prompt in prompts]
+    assert prompt_lens[0] != prompt_lens[1]
+    inputs = tokenizer.encode(prompts) if encode_inputs else prompts
+
+    perf_metrics = ov_pipe.generate(inputs, config).perf_metrics
+    assert perf_metrics.get_num_input_tokens() == sum(prompt_lens)
+    assert perf_metrics.get_num_prefix_cache_hit_tokens() == 0
+
+    cache_hits = [ov_pipe.generate([p], config).perf_metrics.get_num_prefix_cache_hit_tokens() for p in prompts]
+    assert min(cache_hits) > 0
+    perf_metrics = ov_pipe.generate(inputs, config).perf_metrics
+    assert perf_metrics.get_num_input_tokens() == sum(prompt_lens)
+    assert perf_metrics.get_num_prefix_cache_hit_tokens() == sum(cache_hits)
+
+
+@pytest.mark.parametrize("llm_model", ["optimum-intel-internal-testing/tiny-random-gemma2"], indirect=True)
 @pytest.mark.parametrize("generation_config,prompt", PERF_METRICS_STRUCTURED_OUTPUT_TEST_CASES)
 def test_perf_metrics_with_structured_output(
     ov_pipe: ov_genai.LLMPipeline,
