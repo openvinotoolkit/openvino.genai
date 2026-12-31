@@ -57,6 +57,8 @@ class TestBenchmarkVLM:
             num_iter,
             "-H",
             image_height,
+            "-N",
+            "0",
             "-W",
             image_width,
         ]
@@ -75,6 +77,8 @@ class TestBenchmarkVLM:
             num_iter,
             "--image_height",
             image_height,
+            "-N",
+            "0",
             "--image_width",
             image_width,
         ]
@@ -82,41 +86,39 @@ class TestBenchmarkVLM:
 
     @pytest.mark.vlm
     @pytest.mark.samples
+    @pytest.mark.parametrize("language", ["python", "cpp"])
     @pytest.mark.parametrize(
-        "download_test_content",
-        [pytest.param("images/image.png")],
-        indirect=["download_test_content"],
+        "args, error, cpp_error",
+        [
+            (["--num_iter", "0"], "--num_iter: must be positive", None),
+            (["--num_iter", "-1"], "--num_iter: must be positive", "failed to parse"),
+            (["--num_warmup", "-1"], "--num_warmup: must be non-negative", "failed to parse"),
+            (["--max_new_tokens", "0"], "--max_new_tokens: must be positive", None),
+            (["--max_new_tokens", "-1"], "--max_new_tokens: must be positive", "failed to parse"),
+            (["--num_assistant_tokens", "-1"], "--num_assistant_tokens: must be non-negative", "failed to parse"),
+            (["--image_height", "0", "--image_width", "224"], "--image_height: must be positive", None),
+            (["--image_height", "-1", "--image_width", "224"], "--image_height: must be positive", None),
+            (["--image_height", "224", "--image_width", "0"], "--image_width: must be positive", None),
+            (["--image_height", "224", "--image_width", "-1"], "--image_width: must be positive", None),
+            (["--image_height", "0", "--image_width", "0"], "--image_height: must be positive", None),
+            (["--image_height", "224"], "image_height and image_width must be provided together", None),
+            (["--image_width", "224"], "image_height and image_width must be provided together", None),
+            (["--pruning_ratio", "101"], "pruning_ratio must be between 0 and 100", None),
+        ],
     )
-    def test_sample_benchmark_vlm_invalid_resize(self, download_test_content):
-        # Validation of invalid resize dimensions causes the C++ and Python sample subprocess to fail
-        # before any model is loaded, so this test observes CalledProcessError.
-        benchmark_sample = SAMPLES_CPP_DIR / "benchmark_vlm"
-        benchmark_script = SAMPLES_PY_DIR / "visual_language_chat/benchmark_vlm.py"
+    def test_sample_benchmark_vlm_invalid_cli(self, language, args, error, cpp_error):
+        if language == "python":
+            command = [sys.executable, SAMPLES_PY_DIR / "visual_language_chat/benchmark_vlm.py"]
+        else:
+            command = [SAMPLES_CPP_DIR / "benchmark_vlm"]
 
-        invalid_sizes = [(-1, 224), (224, -1), (0, 224), (224, 0), (0, 0), (None, 224), (224, None)]
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            run_sample([*command, "-m", "unused_model", *args])
 
-        for height, width in invalid_sizes:
-            cpp_command = [benchmark_sample, "-m", "fake_model", "-i", download_test_content]
-            py_command = [
-                sys.executable,
-                benchmark_script,
-                "-m",
-                "fake_model",
-                "-i",
-                "fake_image.jpg",
-            ]
-
-            if height is not None:
-                cpp_command.extend(["-H", str(height)])
-                py_command.extend(["--image_height", str(height)])
-
-            if width is not None:
-                cpp_command.extend(["-W", str(width)])
-                py_command.extend(["--image_width", str(width)])
-
-            for command in [cpp_command, py_command]:
-                with pytest.raises(subprocess.CalledProcessError):
-                    run_sample(command)
+        if language == "python":
+            assert exc_info.value.returncode == 2
+        expected_error = (cpp_error or error) if language == "cpp" else error
+        assert expected_error in exc_info.value.output
 
     @pytest.mark.vlm
     @pytest.mark.samples

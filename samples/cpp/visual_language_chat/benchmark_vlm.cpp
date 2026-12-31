@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 
 #include "load_image.hpp"
 #include <openvino/genai/speculative_decoding/perf_metrics.hpp>
@@ -48,6 +49,38 @@ int main(int argc, char* argv[]) try {
         return EXIT_SUCCESS;
     }
 
+    // cxxopts rejects negative values for unsigned options.
+    const auto num_warmup = result["num_warmup"].as<size_t>();
+    const auto num_iter = result["num_iter"].as<size_t>();
+    const auto max_new_tokens = result["max_new_tokens"].as<size_t>();
+    if (num_iter == 0) {
+        throw std::invalid_argument("--num_iter: must be positive");
+    }
+    if (max_new_tokens == 0) {
+        throw std::invalid_argument("--max_new_tokens: must be positive");
+    }
+    if (result.count("pruning_ratio") && result["pruning_ratio"].as<size_t>() > 100) {
+        throw std::invalid_argument("--pruning_ratio must be between 0 and 100");
+    }
+
+    const bool has_image_height = result.count("image_height") != 0;
+    const bool has_image_width = result.count("image_width") != 0;
+    if (has_image_height != has_image_width) {
+        throw std::invalid_argument("image_height and image_width must be provided together.");
+    }
+    std::optional<utils::ImageSize> image_size;
+    if (has_image_height) {
+        const auto image_height = result["image_height"].as<int32_t>();
+        const auto image_width = result["image_width"].as<int32_t>();
+        if (image_height <= 0) {
+            throw std::invalid_argument("--image_height: must be positive");
+        }
+        if (image_width <= 0) {
+            throw std::invalid_argument("--image_width: must be positive");
+        }
+        image_size = utils::ImageSize{image_width, image_height};
+    }
+
     std::string prompt;
     if (result.count("prompt") && result.count("prompt_file")) {
         std::cout << "Prompt and prompt file should not exist together!" << std::endl;
@@ -81,18 +114,6 @@ int main(int argc, char* argv[]) try {
         return EXIT_FAILURE;
     }
 
-    size_t num_warmup = result["num_warmup"].as<size_t>();
-    size_t num_iter = result["num_iter"].as<size_t>();
-
-    if (result.count("image_height") != result.count("image_width")) {
-        std::cout << "image_height and image_width must be provided together!" << std::endl;
-        return EXIT_FAILURE;
-    }
-    const std::optional<utils::ImageSize> image_size = 
-        (result.count("image_width") && result.count("image_height"))
-        ? std::optional<utils::ImageSize>{utils::ImageSize{result["image_width"].as<int32_t>(), result["image_height"].as<int32_t>()}}
-        : std::nullopt;
-    
     std::vector<ov::Tensor> images = utils::load_images(image_path, image_size);
 
     ov::genai::GenerationConfig config;
@@ -102,7 +123,7 @@ int main(int argc, char* argv[]) try {
     if (result.count("relevance_weight")) {
         config.relevance_weight = result["relevance_weight"].as<float>();
     }
-    config.max_new_tokens = result["max_new_tokens"].as<size_t>();
+    config.max_new_tokens = max_new_tokens;
     config.ignore_eos = true;
 
     ov::AnyMap properties;
