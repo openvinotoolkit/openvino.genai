@@ -46,6 +46,7 @@
 - 'src/cpp/src/lm_encoding.cpp'
 - 'src/python/py_vlm_pipeline.cpp'
 - 'tests/python_tests/test_vlm_pipeline.py'
+- 'tests/python_tests/test_vlm_chat_failure.py'
 
 'category: omni':
 - 'src/cpp/include/openvino/genai/omni/**/*'
@@ -56,6 +57,10 @@
 - 'tests/python_tests/test_omni_pipeline.py'
 - 'tests/python_tests/test_lfm3_omni.py'
 - 'tests/python_tests/test_omni_speech_streaming.py'
+- 'tests/python_tests/test_omni_streamer_hook.py'
+- 'tests/python_tests/test_qwen3_omni_pa_talker.py'
+- 'tests/cpp/omni_streamer_step_hook.cpp'
+- 'tests/cpp/qwen3_omni_talker_step_hook.cpp'
 - 'samples/cpp/omni/**/*'
 - 'samples/python/omni/**/*'
 
@@ -202,6 +207,8 @@
 - 'tests/python_tests/test_kokoro_pipeline.py'
 - 'tests/python_tests/test_qwen3_tts_pipeline.py'
 - 'tests/python_tests/deps/kokoro/**/*'
+- 'tests/python_tests/test_qwen3_tts_pa.py'
+- 'tests/cpp/qwen3_tts_step_hook.cpp'
 
 'category: Speech generation samples':
 - 'samples/c/speech_generation/**/*'
@@ -213,10 +220,20 @@
 'category: speculative decoding':
 - 'src/cpp/src/speculative_decoding/**/*'
 - 'tests/cpp/speculative_decoding.cpp'
+- 'tests/cpp/dflash_hook.cpp'
+- 'tests/cpp/draft_pipeline_hook.cpp'
+- 'tests/cpp/eagle3_hook.cpp'
+- 'tests/cpp/fast_draft_hook.cpp'
+- 'tests/cpp/mtp_hook.cpp'
+- 'tests/cpp/shared_kv_assistant_hook.cpp'
 - 'tests/python_tests/test_stateful_speculative_decoding.py'
+- 'tests/python_tests/test_eagle3_tree_tiny.py'
+- 'tests/python_tests/test_gemma4_mtp_cb.py'
 
 'category: prompt lookup':
 - 'src/cpp/src/prompt_lookup/**/*'
+- 'tests/cpp/prompt_lookup_hook.cpp'
+- 'tests/python_tests/test_prompt_lookup.py'
 
 'category: continuous batching':
 - 'src/cpp/include/openvino/genai/cache_eviction.hpp'
@@ -228,6 +245,7 @@
 - 'tools/continuous_batching/**/*'
 - 'tools/cacheviz/**/*'
 - 'tests/python_tests/test_continuous_batching.py'
+- 'tests/python_tests/test_prompt_lookup.py'
 - 'tests/python_tests/test_sparse_prefill.py'
 - 'tests/python_tests/test_kv_cache_eviction/**/*'
 - 'tests/cpp/data/**/*'
@@ -237,6 +255,10 @@
 - 'tests/cpp/cache_eviction.cpp'
 - 'tests/cpp/cache_manager.cpp'
 - 'tests/cpp/scheduler*'
+- 'tests/cpp/la_prefix_rewind.cpp'
+- 'tests/cpp/paged_kv_view.cpp'
+- 'tests/cpp/speculation_hook*'
+- 'tests/cpp/step_hook.cpp'
 - 'tests/python_tests/data/long_prompts.txt'
 - 'tests/python_tests/data/short_prompts.txt'
 - 'tests/python_tests/data/test_dataset.py'

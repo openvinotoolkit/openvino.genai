@@ -4,18 +4,29 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "continuous_batching/cache/block_manager.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
+#include "speculative_decoding/continuous_batching/draft_pipeline_hook.hpp"
+#include "speculative_decoding/continuous_batching/mtp_draft_pipeline.hpp"
 #include "speculative_decoding/continuous_batching/pipeline_impl.hpp"
 #include "speculative_decoding/continuous_batching/mtp_strategy.hpp"
-#include "prompt_lookup/continuous_batching_for_prompt_lookup.hpp"
+#include "prompt_lookup/prompt_lookup_hook.hpp"
 
 namespace {
 
@@ -202,6 +213,50 @@ public:
     MOCK_METHOD(size_t, get_num_allocated_blocks, (), (const, override));
 };
 
+// Every logits row of the hook-path main model is one-hot on this token.
+constexpr int64_t HOOK_MAIN_TOKEN = 7;
+// The 8 KV blocks of 4 tokens hold the one short request of the hook-path test.
+constexpr size_t HOOK_NUM_KV_BLOCKS = 8;
+const std::vector<int64_t> HOOK_PROMPT = {1, 2, 3, 4};
+const std::string DRAFT_FAILURE = "draft failure";
+
+// The model ignores its inputs. It has 8 rows, one per batched token, because the sampler slices rows unchecked.
+// with_last_hidden_state adds the output an MTP main exports to its draft.
+ov::InferRequest compile_one_hot_model(int64_t token, bool with_last_hidden_state = false) {
+    ov::ParameterVector parameters;
+    const auto add_input = [&parameters](const std::string& name,
+                                         const ov::element::Type& type,
+                                         const ov::PartialShape& shape) {
+        auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        parameter->output(0).get_tensor().set_names({name});
+        parameters.push_back(parameter);
+    };
+    add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+
+    constexpr size_t num_rows = 8;
+    constexpr size_t vocab_size = 8;
+    std::vector<float> rows(num_rows * vocab_size, 0.0f);
+    for (size_t row = 0; row < num_rows; ++row) {
+        rows[row * vocab_size + static_cast<size_t>(token)] = 1.0f;
+    }
+    const auto logits = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_rows, 1, vocab_size}, rows);
+    logits->output(0).get_tensor().set_names({"logits"});
+    ov::OutputVector outputs{logits};
+    if (with_last_hidden_state) {
+        const auto hidden = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{num_rows, 1, 2}, {1.0f});
+        hidden->output(0).get_tensor().set_names({"last_hidden_state"});
+        outputs.push_back(hidden);
+    }
+    const auto model = std::make_shared<ov::Model>(outputs, parameters);
+    return ov::Core().compile_model(model, "CPU").create_infer_request();
+}
+
 class PreparedCacheAllocationFailure : public testing::TestWithParam<size_t>,
                                        public ov::genai::ContinuousBatchingPipeline {
 protected:
@@ -218,6 +273,14 @@ protected:
         }
     };
 
+    // The protected default constructor leaves validation mode off, and a speculation hook needs it on.
+    class ValidationModePipeline : public ContinuousBatchingImpl {
+    public:
+        ValidationModePipeline() {
+            m_is_validation_mode_enabled = true;
+        }
+    };
+
     class DraftPipeline : public ContinuousBatchingForSpeculativeDecodingImpl {
     public:
         DraftPipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler, const SequenceGroup::Ptr& group) {
@@ -227,19 +290,56 @@ protected:
         }
     };
 
-    class FailurePropagationStrategy : public SpeculativeDecodingImpl {
+    // A core main in validation mode; prepare_proposals runs only after a main forward, so it needs a model.
+    class HookMainPipeline : public ContinuousBatchingImpl {
     public:
-        FailurePropagationStrategy(const std::shared_ptr<DraftPipeline>& main,
-                                   const std::shared_ptr<DraftPipeline>& draft,
-                                   uint64_t request_id,
-                                   const ov::genai::GenerationHandle& draft_handle) {
-            m_main_pipeline = main;
-            m_draft_pipeline = draft;
-            m_draft_generations.emplace(request_id, draft_handle);
+        explicit HookMainPipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
+            m_scheduler = scheduler;
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+            m_is_validation_mode_enabled = true;
+            // add_request() copies the default stop tokens, and the default eos -1 is not a valid one.
+            m_generation_config.set_eos_token_id(0);
+            m_model_runner = std::make_shared<ov::genai::ModelRunner>(compile_one_hot_model(HOOK_MAIN_TOKEN), 4, 1);
         }
 
-        size_t draft_handle_count() const {
-            return m_draft_generations.size();
+        size_t request_count() {
+            std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+            return m_requests.size() + m_awaiting_requests.size();
+        }
+    };
+
+    // No model runner: the failed draft throws at step() entry, before any forward.
+    class HookDraftPipeline : public ContinuousBatchingForSpeculativeDecodingImpl {
+    public:
+        explicit HookDraftPipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
+            m_scheduler = scheduler;
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+            m_generation_config.set_eos_token_id(0);
+        }
+    };
+
+    class FailurePropagationStrategy : public SpeculativeDecodingImpl {
+    public:
+        FailurePropagationStrategy(std::shared_ptr<ContinuousBatchingImpl> main,
+                                   std::shared_ptr<ContinuousBatchingForSpeculativeDecodingImpl> draft,
+                                   std::exception_ptr draft_failure)
+            : SpeculativeDecodingImpl({std::move(main), draft}, make_callbacks(draft.get(), draft_failure), false) {}
+
+        bool has_draft(uint64_t request_id) {
+            return m_draft_hook->has_draft_request(request_id);
+        }
+
+    private:
+        // The draft fails while it holds the pulled copy, so the draft forward of this main step raises the error.
+        // The raw pointer is safe: the hook owns both the draft and this callback.
+        static DraftPipelineHook::Callbacks make_callbacks(ContinuousBatchingForSpeculativeDecodingImpl* draft,
+                                                           std::exception_ptr draft_failure) {
+            DraftPipelineHook::Callbacks callbacks;
+            callbacks.after_draft_sync = [draft, draft_failure](const SequenceGroup::Ptr&,
+                                                                const ov::genai::SpeculationStepResult&) {
+                draft->fail_pipeline(draft_failure);
+            };
+            return callbacks;
         }
     };
 
@@ -254,10 +354,24 @@ protected:
         }
     };
 
+    // The MTP main with injected awaiting requests and no model.
+    class MtpMainPipeline : public MtpDecodingImpl::MainPipeline {
+    public:
+        MtpMainPipeline(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler,
+                        const std::vector<SequenceGroup::Ptr>& groups) {
+            m_scheduler = scheduler;
+            m_awaiting_requests = groups;
+        }
+    };
+
+    // The MTP draft; its add_request() turns the shifted embeddings back into token ids.
     class MtpAdmissionChild : public MtpPipeline {
     public:
         explicit MtpAdmissionChild(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler)
-            : MtpPipeline(scheduler, {}) {}
+            : MtpPipeline(scheduler, {}) {
+            // The hook finishes the pulled draft copy through finish_request(), which clears its sampler state.
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+        }
 
         ov::genai::GenerationHandle add_request(
             uint64_t request_id,
@@ -265,47 +379,100 @@ protected:
             const ov::genai::GenerationConfig& config,
             std::optional<ov::Tensor> prompt_ids = std::nullopt,
             std::optional<std::unordered_map<std::string, ov::Tensor>> extra_inputs = std::nullopt) override {
-            ov::Tensor tokens(ov::element::i64, {1, embeddings.get_shape()[1]});
-            const size_t hidden_size = embeddings.get_shape()[2];
-            for (size_t token = 0; token < tokens.get_size(); ++token) {
-                tokens.data<int64_t>()[token] =
-                    static_cast<int64_t>(embeddings.data<const float>()[token * hidden_size]);
-            }
-            return ContinuousBatchingImpl::add_request(request_id, tokens, config);
+            return ContinuousBatchingImpl::add_request(request_id, embeddings_to_tokens(embeddings), config);
         }
 
-        size_t awaiting_count() const {
-            return m_awaiting_requests.size();
+        bool is_awaiting(uint64_t request_id) {
+            return find_awaiting_request(request_id) != nullptr;
         }
 
+        const std::vector<SequenceGroup::Ptr>& running() const {
+            return m_requests;
+        }
+
+        // The draft copy is awaiting before the hook aligns it and running after.
         size_t processed(uint64_t request_id) const {
-            for (const auto& group : m_awaiting_requests) {
-                if (group->get_request_id() == request_id) {
-                    return group->get_num_processed_tokens();
+            for (const auto* groups : {&m_awaiting_requests, &m_requests}) {
+                for (const auto& group : *groups) {
+                    if (group->get_request_id() == request_id) {
+                        return group->get_num_processed_tokens();
+                    }
                 }
             }
             return 0;
         }
     };
 
+    // The MTP main: a core pipeline in validation mode; the model runner only lets the hook switch hidden states on.
+    class MtpAdmissionMain : public MtpDecodingImpl::MainPipeline {
+    public:
+        explicit MtpAdmissionMain(const std::shared_ptr<ov::genai::ContinuousBatchingScheduler>& scheduler) {
+            m_scheduler = scheduler;
+            m_sampler = std::make_shared<ov::genai::Sampler>();
+            m_is_validation_mode_enabled = true;
+            m_generation_config.set_eos_token_id(0);
+            m_model_runner = std::make_shared<ov::genai::ModelRunner>(compile_one_hot_model(HOOK_MAIN_TOKEN, true), 4, 1);
+        }
+
+        ov::genai::GenerationHandle add_request(
+            uint64_t request_id,
+            const ov::Tensor& embeddings,
+            const ov::genai::GenerationConfig& config,
+            std::optional<ov::Tensor> prompt_ids = std::nullopt,
+            std::optional<std::unordered_map<std::string, ov::Tensor>> extra_inputs = std::nullopt) override {
+            return ContinuousBatchingImpl::add_request(request_id, embeddings_to_tokens(embeddings), config);
+        }
+
+        // The pull of one request as the core does it: the hook reports the prefix under the awaiting lock, then
+        // main rewinds to it. The request stays awaiting, so discard_awaiting_request() can release it.
+        size_t pull(uint64_t request_id) {
+            std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+            const SequenceGroup::Ptr request = find_awaiting(request_id);
+            OPENVINO_ASSERT(request, "Request ", request_id, " is not awaiting in the main pipeline");
+            const size_t prefix = m_speculation_hook->on_request_added(request);
+            _rewind_awaiting_request_prefix(request, prefix);
+            return prefix;
+        }
+
+        bool is_awaiting(uint64_t request_id) {
+            std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+            return find_awaiting(request_id) != nullptr;
+        }
+
+        size_t processed(uint64_t request_id) {
+            std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+            const SequenceGroup::Ptr request = find_awaiting(request_id);
+            return request ? request->get_num_processed_tokens() : 0;
+        }
+
+    private:
+        SequenceGroup::Ptr find_awaiting(uint64_t request_id) const {
+            for (const auto& group : m_awaiting_requests) {
+                if (group->get_request_id() == request_id) {
+                    return group;
+                }
+            }
+            return nullptr;
+        }
+    };
+
     class MtpAdmissionStrategy : public MtpDecodingImpl {
     public:
-        MtpAdmissionStrategy(const std::shared_ptr<MtpAdmissionChild>& main,
+        MtpAdmissionStrategy(const std::shared_ptr<MtpAdmissionMain>& main,
                              const std::shared_ptr<MtpAdmissionChild>& draft)
-            : main_child(main),
-              draft_child(draft) {
-            m_main_pipeline = main;
-            m_draft_pipeline = draft;
+            : MtpDecodingImpl(main, draft),
+              main_child(main),
+              draft_child(draft) {}
+
+        bool has_draft(uint64_t request_id) {
+            return m_draft_hook->has_draft_request(request_id);
         }
 
-        size_t draft_handle_count() const {
-            return m_draft_generations.size();
-        }
-
-        void discard(uint64_t request_id) {
-            main_child->discard_awaiting_request(request_id);
-            draft_child->discard_awaiting_request(request_id);
-            m_draft_generations.erase(request_id);
+        // Ends the request as removal does: the hook finishes the draft copy, then the awaiting main is discarded.
+        void release(uint64_t request_id) {
+            std::lock_guard<std::mutex> lock{m_step_mutex};
+            m_draft_hook->on_request_removed(request_id, ov::genai::GenerationStatus::FINISHED);
+            discard_request(request_id);
         }
 
         bool failed_after_main_restore = false;
@@ -317,15 +484,24 @@ protected:
                 MtpDecodingImpl::align_request_pair_processed_prefix(request_id);
             } catch (...) {
                 failed_after_main_restore |= main_child->processed(request_id) > 0;
-                failed_with_both_queued |= main_child->awaiting_count() == 2 && draft_child->awaiting_count() == 2;
+                failed_with_both_queued |= main_child->is_awaiting(request_id) && draft_child->is_awaiting(request_id);
                 throw;
             }
         }
 
     private:
-        std::shared_ptr<MtpAdmissionChild> main_child;
+        std::shared_ptr<MtpAdmissionMain> main_child;
         std::shared_ptr<MtpAdmissionChild> draft_child;
     };
+
+    static ov::Tensor embeddings_to_tokens(const ov::Tensor& embeddings) {
+        ov::Tensor tokens(ov::element::i64, {1, embeddings.get_shape()[1]});
+        const size_t hidden_size = embeddings.get_shape()[2];
+        for (size_t token = 0; token < tokens.get_size(); ++token) {
+            tokens.data<int64_t>()[token] = static_cast<int64_t>(embeddings.data<const float>()[token * hidden_size]);
+        }
+        return tokens;
+    }
 
     std::shared_ptr<CacheOrchestrator> make_orchestrator() {
         auto orchestrator = std::make_shared<CacheOrchestrator>();
@@ -340,6 +516,17 @@ protected:
                                                type == CacheType::LINEAR_ATTENTION_CACHE ? 1 : 0),
                 GetParam() > 1);
         }
+        return orchestrator;
+    }
+
+    // KV only: a linear-attention cache would make the main commit LA state the fake model has no inputs for.
+    // It ignores GetParam() and has 1 layer, matching ModelRunner(..., 4, 1).
+    static std::shared_ptr<CacheOrchestrator> make_kv_orchestrator() {
+        auto orchestrator = std::make_shared<CacheOrchestrator>();
+        orchestrator->register_cache_type(CacheType::KV_CACHE,
+                                          std::make_unique<testing::NiceMock<RowOnlyCacheManager>>(),
+                                          std::make_unique<BlockManager>(HOOK_NUM_KV_BLOCKS, false, 4, 1),
+                                          false);
         return orchestrator;
     }
 
@@ -361,8 +548,10 @@ protected:
 };
 
 TEST_P(PreparedCacheAllocationFailure, EmbeddingPrefixVerificationRequiresStrategySupport) {
-    std::unique_ptr<ContinuousBatchingImpl> lookup = std::make_unique<ContinuousBatchingForPromptLookupImpl>();
-    EXPECT_TRUE(lookup->supports_embedding_prefix_verification());
+    ValidationModePipeline lookup;
+    EXPECT_FALSE(lookup.supports_embedding_prefix_verification());
+    lookup.set_speculation_hook(std::make_shared<ov::genai::PromptLookupHook>());
+    EXPECT_TRUE(lookup.supports_embedding_prefix_verification());
     ContinuousBatchingForMtpDecodingImpl mtp;
     EXPECT_TRUE(mtp.supports_embedding_prefix_verification());
     ContinuousBatchingForSpeculativeDecodingImpl independent_draft;
@@ -370,65 +559,73 @@ TEST_P(PreparedCacheAllocationFailure, EmbeddingPrefixVerificationRequiresStrate
 }
 
 TEST_P(PreparedCacheAllocationFailure, DraftFailurePropagatesToMainPipeline) {
-    auto main_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_orchestrator(), ov::genai::SchedulerConfig{});
-    auto draft_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_orchestrator(), ov::genai::SchedulerConfig{});
-    auto main_group = make_group(0);
-    auto draft_group = make_group(0);
-    auto main_pipeline = std::make_shared<DraftPipeline>(main_scheduler, main_group);
-    auto draft_pipeline = std::make_shared<DraftPipeline>(draft_scheduler, draft_group);
-    auto main_handle = std::make_shared<ov::genai::GenerationHandleImpl>(main_group->get_generation_stream(),
-                                                                         main_group->get_sampling_parameters());
-    auto draft_handle = std::make_shared<ov::genai::GenerationHandleImpl>(draft_group->get_generation_stream(),
-                                                                          draft_group->get_sampling_parameters());
-    FailurePropagationStrategy strategy(main_pipeline, draft_pipeline, 0, draft_handle);
+    ov::genai::SchedulerConfig config;
+    config.num_kv_blocks = HOOK_NUM_KV_BLOCKS;
+    config.max_num_batched_tokens = 8;
+    config.max_num_seqs = 4;
+    auto main_scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_kv_orchestrator(), config);
+    auto draft_scheduler =
+        std::make_shared<ov::genai::ContinuousBatchingScheduler>(make_kv_orchestrator(), config, true, 1, false);
+    auto main_pipeline = std::make_shared<HookMainPipeline>(main_scheduler);
+    auto draft_pipeline = std::make_shared<HookDraftPipeline>(draft_scheduler);
+    FailurePropagationStrategy strategy(main_pipeline,
+                                        draft_pipeline,
+                                        std::make_exception_ptr(std::logic_error(DRAFT_FAILURE)));
+    ov::genai::GenerationConfig generation_config;
+    generation_config.max_new_tokens = 4;
+    generation_config.num_assistant_tokens = 2;
+    ov::Tensor input_ids(ov::element::i64, ov::Shape{HOOK_PROMPT.size()});
+    std::copy(HOOK_PROMPT.begin(), HOOK_PROMPT.end(), input_ids.data<int64_t>());
+    auto main_handle = strategy.add_request(0, input_ids, generation_config);
 
-    draft_pipeline->fail_pipeline(std::make_exception_ptr(std::logic_error("draft failure")));
-
+    // The first throw comes from the draft forward inside the main step, the second from the main's sticky failure.
     for (size_t attempt = 0; attempt < 2; ++attempt) {
-        EXPECT_THROW(
-            try { strategy.step(); } catch (const std::logic_error& error) {
-                EXPECT_STREQ(error.what(), "draft failure");
-                throw;
-            },
-            std::logic_error);
+        EXPECT_THAT([&] { strategy.step(); },
+                    testing::ThrowsMessage<std::logic_error>(testing::StrEq(DRAFT_FAILURE)));
     }
     EXPECT_EQ(main_handle->get_status(), ov::genai::GenerationStatus::FAILED);
     EXPECT_TRUE(main_handle->can_read());
     for (size_t attempt = 0; attempt < 2; ++attempt) {
-        EXPECT_THROW(
-            try { main_handle->read(); } catch (const std::logic_error& error) {
-                EXPECT_STREQ(error.what(), "draft failure");
-                throw;
-            },
-            std::logic_error);
+        EXPECT_THAT([&] { main_handle->read(); },
+                    testing::ThrowsMessage<std::logic_error>(testing::StrEq(DRAFT_FAILURE)));
     }
-    EXPECT_EQ(strategy.draft_handle_count(), 0u);
-    EXPECT_TRUE(main_pipeline->is_requests_empty());
+    EXPECT_FALSE(strategy.has_draft(0));
+    EXPECT_EQ(main_pipeline->request_count(), 0u);
     EXPECT_TRUE(draft_pipeline->is_requests_empty());
 }
 
 TEST_P(PreparedCacheAllocationFailure, MtpAdmissionRollbackReleasesOnlyFailedRequest) {
-    auto orchestrator = make_orchestrator();
-    auto scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(orchestrator, ov::genai::SchedulerConfig{});
-    auto failed = make_group(0);
-    auto neighbor = make_group(1);
-    for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
-        auto& manager = orchestrator->get_block_manager(type);
-        allocate_live(manager, failed);
-        allocate_live(manager, neighbor);
-    }
-    MtpPipeline pipeline(scheduler, {failed, neighbor});
-    pipeline.discard_awaiting_request(0);
-    EXPECT_EQ(pipeline.get_awaiting_requests(), std::vector<SequenceGroup::Ptr>{neighbor});
-    for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
-        auto& manager = orchestrator->get_block_manager(type);
-        EXPECT_EQ(manager.num_free_blocks(), 23u);
-    }
-    pipeline.discard_awaiting_request(0);
-    pipeline.discard_awaiting_request(1);
-    EXPECT_TRUE(pipeline.get_awaiting_requests().empty());
-    for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
-        EXPECT_EQ(orchestrator->get_block_manager(type).num_free_blocks(), 24u);
+    // A failed MTP admission discards the awaiting request from the core main and from the draft.
+    for (const bool is_main : {true, false}) {
+        SCOPED_TRACE(is_main ? "main" : "draft");
+        auto orchestrator = make_orchestrator();
+        auto scheduler =
+            std::make_shared<ov::genai::ContinuousBatchingScheduler>(orchestrator, ov::genai::SchedulerConfig{});
+        auto failed = make_group(0);
+        auto neighbor = make_group(1);
+        for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
+            auto& manager = orchestrator->get_block_manager(type);
+            allocate_live(manager, failed);
+            allocate_live(manager, neighbor);
+        }
+        std::shared_ptr<ContinuousBatchingImpl> pipeline;
+        if (is_main) {
+            pipeline = std::make_shared<MtpMainPipeline>(scheduler, std::vector<SequenceGroup::Ptr>{failed, neighbor});
+        } else {
+            pipeline = std::make_shared<MtpPipeline>(scheduler, std::vector<SequenceGroup::Ptr>{failed, neighbor});
+        }
+        pipeline->discard_awaiting_request(0);
+        EXPECT_EQ(pipeline->get_awaiting_requests(), std::vector<SequenceGroup::Ptr>{neighbor});
+        for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
+            auto& manager = orchestrator->get_block_manager(type);
+            EXPECT_EQ(manager.num_free_blocks(), 23u);
+        }
+        pipeline->discard_awaiting_request(0);
+        pipeline->discard_awaiting_request(1);
+        EXPECT_TRUE(pipeline->get_awaiting_requests().empty());
+        for (const CacheType type : {CacheType::KV_CACHE, CacheType::LINEAR_ATTENTION_CACHE}) {
+            EXPECT_EQ(orchestrator->get_block_manager(type).num_free_blocks(), 24u);
+        }
     }
 }
 
@@ -448,10 +645,9 @@ TEST_P(PreparedCacheAllocationFailure, MtpPrefixGuardRejectsOnlyLinearAttentionD
             config.enable_prefix_caching = prefix_enabled;
             auto scheduler = std::make_shared<ov::genai::ContinuousBatchingScheduler>(cache, config);
             MtpPipeline pipeline(scheduler, {});
-            EXPECT_NO_THROW(pipeline.validate_prefix_cache_support(config, true));
             if (has_linear_attention && prefix_enabled) {
                 try {
-                    pipeline.validate_prefix_cache_support(config, false);
+                    pipeline.validate_prefix_cache_support(config);
                     FAIL() << "Expected prefix-enabled linear-attention MTP draft rejection";
                 } catch (const ov::Exception& error) {
                     EXPECT_NE(std::string(error.what()).find(
@@ -459,7 +655,7 @@ TEST_P(PreparedCacheAllocationFailure, MtpPrefixGuardRejectsOnlyLinearAttentionD
                         std::string::npos);
                 }
             } else {
-                EXPECT_NO_THROW(pipeline.validate_prefix_cache_support(config, false));
+                EXPECT_NO_THROW(pipeline.validate_prefix_cache_support(config));
             }
         }
     }
@@ -513,19 +709,23 @@ TEST_P(PreparedCacheAllocationFailure, MtpPairedAdmissionRollsBackAcrossInjected
 
         ov::genai::SchedulerConfig scheduler_config;
         scheduler_config.enable_prefix_caching = true;
-        auto main_child = std::make_shared<MtpAdmissionChild>(
+        auto main_child = std::make_shared<MtpAdmissionMain>(
             std::make_shared<ov::genai::ContinuousBatchingScheduler>(main_cache, scheduler_config));
         auto draft_child = std::make_shared<MtpAdmissionChild>(
             std::make_shared<ov::genai::ContinuousBatchingScheduler>(draft_cache, scheduler_config));
         MtpAdmissionStrategy strategy(main_child, draft_child);
         const auto neighbor_handle = strategy.add_request(99, embeddings, config, prompt_ids);
+        ASSERT_EQ(main_child->pull(99), draft_endpoint);
         const auto main_neighbor = main_child->get_awaiting_requests().front();
-        const auto draft_neighbor = draft_child->get_awaiting_requests().front();
+        ASSERT_EQ(draft_child->running().size(), 1u);
+        const auto draft_neighbor = draft_child->running().front();
         ASSERT_EQ(main_neighbor->get_num_processed_tokens(), draft_endpoint);
         ASSERT_EQ(draft_neighbor->get_num_processed_tokens(), draft_endpoint);
         const uint64_t main_neighbor_id = main_neighbor->get_sequences().front()->get_id();
         const uint64_t draft_neighbor_id = draft_neighbor->get_sequences().front()->get_id();
         const auto neighbor_live = managers[1]->get_linear_attention_live_state(main_neighbor_id);
+        // The main re-restores to the paired prefix instead of rewinding, so its checkpoint ends there too.
+        ASSERT_EQ(neighbor_live.endpoint, draft_endpoint);
         std::vector<size_t> free_before;
         std::vector<std::pair<ov::genai::CacheBlock::Ptr, size_t>> references_before;
         for (size_t manager_index = 0; manager_index < managers.size(); ++manager_index) {
@@ -552,14 +752,20 @@ TEST_P(PreparedCacheAllocationFailure, MtpPairedAdmissionRollsBackAcrossInjected
                 ++failures;
             }
             if (completed) {
+                // The pull keeps the prefix add_request() paired.
+                EXPECT_EQ(main_child->pull(0), draft_endpoint);
                 EXPECT_EQ(main_child->processed(0), draft_endpoint);
                 EXPECT_EQ(draft_child->processed(0), draft_endpoint);
-                EXPECT_EQ(strategy.draft_handle_count(), 2u);
-                strategy.discard(0);
+                EXPECT_TRUE(strategy.has_draft(0));
+                const uint64_t main_id = main_child->get_awaiting_requests().back()->get_sequences().front()->get_id();
+                EXPECT_EQ(managers[1]->get_linear_attention_live_state(main_id).endpoint, draft_endpoint);
+                strategy.release(0);
             }
             EXPECT_EQ(main_child->get_awaiting_requests(), std::vector<SequenceGroup::Ptr>{main_neighbor});
-            EXPECT_EQ(draft_child->get_awaiting_requests(), std::vector<SequenceGroup::Ptr>{draft_neighbor});
-            EXPECT_EQ(strategy.draft_handle_count(), 1u);
+            EXPECT_TRUE(draft_child->get_awaiting_requests().empty());
+            EXPECT_EQ(draft_child->running(), std::vector<SequenceGroup::Ptr>{draft_neighbor});
+            EXPECT_FALSE(strategy.has_draft(0));
+            EXPECT_TRUE(strategy.has_draft(99));
             EXPECT_FALSE(main_neighbor->handle_stopped());
             EXPECT_FALSE(draft_neighbor->handle_stopped());
             EXPECT_EQ(main_neighbor->get_num_processed_tokens(), draft_endpoint);
@@ -586,7 +792,7 @@ TEST_P(PreparedCacheAllocationFailure, MtpPairedAdmissionRollsBackAcrossInjected
         EXPECT_TRUE(strategy.failed_with_both_queued);
         EXPECT_TRUE(strategy.failed_after_main_restore);
         RecordProperty("shared_endpoint_" + std::to_string(draft_endpoint) + "_failures", failures);
-        strategy.discard(99);
+        strategy.release(99);
         for (const auto* manager : managers) {
             EXPECT_EQ(manager->num_free_blocks(), 24u);
         }
@@ -604,13 +810,16 @@ TEST_P(PreparedCacheAllocationFailure, MtpPairedAdmissionRollsBackAcrossInjected
                 ++failures;
             }
             if (completed) {
+                // The pull keeps the prefix add_request() paired.
+                EXPECT_EQ(main_child->pull(0), draft_endpoint);
                 EXPECT_EQ(main_child->processed(0), draft_endpoint);
                 EXPECT_EQ(draft_child->processed(0), draft_endpoint);
-                strategy.discard(0);
+                strategy.release(0);
             }
-            ASSERT_EQ(main_child->awaiting_count(), 0u);
-            ASSERT_EQ(draft_child->awaiting_count(), 0u);
-            EXPECT_EQ(strategy.draft_handle_count(), 0u);
+            ASSERT_TRUE(main_child->get_awaiting_requests().empty());
+            ASSERT_TRUE(draft_child->get_awaiting_requests().empty());
+            ASSERT_TRUE(draft_child->running().empty());
+            EXPECT_FALSE(strategy.has_draft(0));
             for (auto* manager : managers) {
                 EXPECT_EQ(manager->num_free_blocks(), 24u);
                 EXPECT_EQ(manager->get_num_sequences_with_temporary_blocks(), 0u);
@@ -796,7 +1005,7 @@ TEST_P(PreparedCacheAllocationFailure, HybridDraftRejectionRestoresBeforeRecompu
         DraftPipeline pipeline(scheduler, group);
         const ov::genai::GeneratedSequences initial{{0, ov::genai::GeneratedSequence(
             {10, 11, 12, 13}, {0.1f, 0.1f, 0.1f, 0.1f})}};
-        EXPECT_EQ(pipeline.update_request(0, initial, true).inserted_tokens_cnt, 4u);
+        EXPECT_EQ(pipeline.update_request(0, initial).inserted_tokens_cnt, 4u);
         group->schedule_tokens(8);
         orchestrator->append_slots(group);
         group->finish_iteration();
@@ -805,7 +1014,7 @@ TEST_P(PreparedCacheAllocationFailure, HybridDraftRejectionRestoresBeforeRecompu
         manager.advance_linear_attention_live_state(seq_id, 8);
         const ov::genai::GeneratedSequences accepted{{0, ov::genai::GeneratedSequence(
             {10, 99}, {0.1f, 0.1f})}};
-        const auto update = pipeline.update_request(0, accepted, true);
+        const auto update = pipeline.update_request(0, accepted);
         EXPECT_EQ(update.removed_tokens_cnt, 3u);
         EXPECT_EQ(update.inserted_tokens_cnt, 1u);
         EXPECT_EQ(group->get_num_processed_tokens(), prefix_caching ? 4u : 0u);

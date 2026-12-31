@@ -5,6 +5,7 @@
 
 #include "speculative_decoding/speculative_decoding_metrics.hpp"
 #include "openvino/runtime/exception.hpp"
+#include "utils.hpp"
 
 namespace ov::genai {
 
@@ -13,7 +14,7 @@ float SpeculativeDecodingMetrics::get_avg_acceptance_rate(int64_t request_id) {
     if (request_id == -1) {
         size_t total_iteration_cnt = 0;
         for (const auto& acceptance_rate : m_acceptance_rate) {
-            avg_acceptance_rate += std::accumulate(acceptance_rate.second.begin(), acceptance_rate.second.end(), 0);
+            avg_acceptance_rate += std::accumulate(acceptance_rate.second.begin(), acceptance_rate.second.end(), 0.f);
             total_iteration_cnt += acceptance_rate.second.size();
         }
         if (total_iteration_cnt == 0) {
@@ -26,7 +27,7 @@ float SpeculativeDecodingMetrics::get_avg_acceptance_rate(int64_t request_id) {
             return std::numeric_limits<float>::quiet_NaN();
         }
         const auto& acceptance_rate = iter->second;
-        avg_acceptance_rate = std::accumulate(acceptance_rate.begin(), acceptance_rate.end(), 0);
+        avg_acceptance_rate = std::accumulate(acceptance_rate.begin(), acceptance_rate.end(), 0.f);
         if (acceptance_rate.size() == 0) {
             return std::numeric_limits<float>::quiet_NaN();
         }
@@ -36,6 +37,7 @@ float SpeculativeDecodingMetrics::get_avg_acceptance_rate(int64_t request_id) {
 }
 
 void SpeculativeDecodingMetrics::update_acceptance_rate(int64_t request_id, float acceptance_rate) {
+    restart_if_finished(request_id);
     if (m_acceptance_rate.count(request_id)) {
         m_acceptance_rate[request_id].push_back(acceptance_rate);
     } else {
@@ -97,10 +99,12 @@ size_t SpeculativeDecodingMetrics::get_draft_accepted_tokens_counter(int64_t req
 }
 
 void SpeculativeDecodingMetrics::update_draft_accepted_tokens(int64_t request_id, size_t num_matches) {
+    restart_if_finished(request_id);
     m_draft_accepted_tokens[request_id] += num_matches;
 }
 
 void SpeculativeDecodingMetrics::update_draft_generated_len(int64_t request_id, size_t generated_len) {
+    restart_if_finished(request_id);
     m_draft_generated_len[request_id] += generated_len;
 }
 
@@ -158,10 +162,38 @@ void SpeculativeDecodingMetrics::print(bool is_printing_per_request) {
 
 }
 
+void SpeculativeDecodingMetrics::remove_request(int64_t request_id) {
+    m_acceptance_rate.erase(request_id);
+    m_draft_accepted_tokens.erase(request_id);
+    m_draft_generated_len.erase(request_id);
+}
+
+void SpeculativeDecodingMetrics::finish_request(int64_t request_id) {
+    if (utils::env_setup_for_print_debug_info()) {
+        m_finished_requests.insert(request_id);
+    } else {
+        remove_request(request_id);
+    }
+}
+
+void SpeculativeDecodingMetrics::drop_finished_requests() {
+    for (const int64_t request_id : m_finished_requests) {
+        remove_request(request_id);
+    }
+    m_finished_requests.clear();
+}
+
+void SpeculativeDecodingMetrics::restart_if_finished(int64_t request_id) {
+    if (m_finished_requests.erase(request_id) > 0) {
+        remove_request(request_id);
+    }
+}
+
 void SpeculativeDecodingMetrics::clean_up() {
     m_acceptance_rate.clear();
     m_draft_accepted_tokens.clear();
     m_draft_generated_len.clear();
+    m_finished_requests.clear();
     m_generated_len = 0;
     draft_duration = 0;
     main_duration = 0;

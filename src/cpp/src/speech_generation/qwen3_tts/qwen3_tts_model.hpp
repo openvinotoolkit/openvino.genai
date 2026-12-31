@@ -5,7 +5,9 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
+#include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/speech_generation/speech_generation_config.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "speech_generation/qwen3_tts/qwen3_tts_codec_engine.hpp"
@@ -14,16 +16,33 @@
 namespace ov {
 namespace genai {
 
+// The talker inputs of one text.
+struct Qwen3TTSTextPrefill {
+    Qwen3TTSCodecEngine::PrefillResult prefill;
+    /// @brief Reference codes of an ICL voice clone, else empty.
+    ov::Tensor ref_codec_ids;
+};
+
+// The talker inputs of one generate() call, shared by every talker backend.
+struct Qwen3TTSResolvedInputs {
+    std::vector<Qwen3TTSTextPrefill> texts;
+    /// @brief Resolved speaker embedding to surface in the result, else empty.
+    ov::Tensor speaker_embedding;
+    /// @brief Resolved reference codes of an ICL voice clone to surface in the result, else empty.
+    ov::Tensor ref_codec_ids;
+    std::vector<MicroSeconds> tokenization_durations;
+};
+
+/// @brief Checks the voice inputs of the model type and builds the talker prefill of every text.
+Qwen3TTSResolvedInputs resolve_qwen3_tts_inputs(Qwen3TTSCodecEngine& engine,
+                                                const std::vector<std::string>& texts,
+                                                const ov::Tensor& speaker_embedding,
+                                                const SpeechGenerationConfig& generation_config);
+
 // SDPA/stateful driver for the Qwen3-TTS talker. Codec work lives in Qwen3TTSCodecEngine so that
 // alternate talker backends can reuse it without duplicating model-specific logic.
 class Qwen3TTSImpl : public Text2SpeechPipelineImpl {
 public:
-    // Internal voice-clone prompt used by the generate() dispatch path (ICL mode only).
-    struct Qwen3VoiceClonePrompt {
-        ov::Tensor ref_spk_embedding;
-        ov::Tensor ref_code;
-        std::string ref_text;
-    };
     Qwen3TTSImpl(const std::filesystem::path& models_path,
                  const std::string& device,
                  const ov::AnyMap& properties,
@@ -40,10 +59,6 @@ private:
                             const ov::Tensor& attention_mask,
                             const ov::Tensor& position_ids,
                             bool reset_state);
-
-    Text2SpeechDecodedResults generate_voice_clone(const std::string& text,
-                                                   const Qwen3VoiceClonePrompt& prompt,
-                                                   const SpeechGenerationConfig& generation_config);
 
     Text2SpeechDecodedResults decode_from_prefill(const ov::Tensor& talker_prefill,
                                                   const ov::Tensor& tts_pad,

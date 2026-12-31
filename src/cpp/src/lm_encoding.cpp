@@ -7,6 +7,8 @@
 
 #include "utils.hpp"
 #include "lm_encoding.hpp"
+#include "continuous_batching/step_hook.hpp"
+#include "logger.hpp"
 #include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/streamer_base.hpp"
 
@@ -86,25 +88,6 @@ void update_attention_mask_with_beams(ov::Tensor&& attention_mask, std::vector<i
 namespace ov {
 namespace genai {
 
-void fill_ngram_history(
-    const ov::Tensor& prompt_ngram_history,
-    const TokenIds& generated_ids,
-    const size_t generated_offset,
-    int64_t* dst
-) {
-    OPENVINO_ASSERT(prompt_ngram_history.get_element_type() == ov::element::i64,
-        "ngram_history must have element type i64, got ", prompt_ngram_history.get_element_type());
-    const size_t ngram_history_size = prompt_ngram_history.get_size();
-    const int64_t* prompt_ngram_history_data = prompt_ngram_history.data<const int64_t>();
-    // Window [generated_offset, generated_offset + ngram_history_size) of prompt_ngram_history followed by generated_ids
-    for (size_t i = 0; i < ngram_history_size; ++i) {
-        const size_t index = generated_offset + i;
-        dst[i] = index < ngram_history_size
-            ? prompt_ngram_history_data[index]
-            : generated_ids.at(index - ngram_history_size);
-    }
-}
-
 ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     ov::InferRequest& m_llm,
     const ov::Tensor& input_ids,
@@ -119,9 +102,12 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     const size_t max_kv_cache_size,
     const bool use_intermediate_remote_tensor,
     const std::unordered_map<std::string, ov::Tensor>& lm_extra_inputs,
-    std::function<ov::Tensor(const ov::Tensor& new_input_ids)> per_layer_embeddings_callback,
-    std::function<ov::Tensor(const ov::Tensor& input_ids, const ov::Tensor& ngram_history)> ngram_embeddings_callback
-) {
+    const std::vector<std::shared_ptr<ExtraInputFiller>>& extra_input_fillers,
+    IStepHook* step_hook
+) try {
+    OPENVINO_ASSERT(!step_hook || (sequence_groups.size() == 1 && sequence_groups.front()->get_step_state() &&
+                                   sequence_groups.front()->num_total_seqs() == 1 && m_embedding),
+                    "SDPA step hooks require a single sequence with embeddings and request state");
     std::vector<GenerationHandle> generations;
     for (SequenceGroup::Ptr sequence_group : sequence_groups) {
         generations.push_back(std::make_shared<GenerationHandleImpl>(sequence_group->get_generation_stream(), sequence_group->get_sampling_parameters()));
@@ -147,11 +133,14 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         }
     };
 
-    auto free_non_running_requests = [&streamer_ptr, &generations, &active_sequence_groups, &max_kv_cache_size]() {
+    auto free_non_running_requests = [&active_sequence_groups, max_kv_cache_size, step_hook]() {
         for (auto& sg : active_sequence_groups) {
             for (auto& seq : sg->get_sequences()) {
                 if (sg->get_prompt_len() + seq->get_generated_len() - 1 == max_kv_cache_size) {
                     seq->set_status(SequenceStatus::OUT_OF_MEMORY);
+                    if (step_hook) {
+                        sg->notify_handle_oom();
+                    }
                 }
             }
         }
@@ -164,14 +153,6 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
 
     ov::Shape prompts_shape = input_ids.get_shape();
     const size_t batch_size = prompts_shape[0];
-
-    ov::Tensor prompt_ngram_history;
-    if (ngram_embeddings_callback) {
-        const auto ngram_history_it = lm_extra_inputs.find("ngram_history");
-        OPENVINO_ASSERT(ngram_history_it != lm_extra_inputs.end(),
-            "ngram_history extra input is required to compute ngram embeddings of generated tokens");
-        prompt_ngram_history = ngram_history_it->second;
-    }
 
     // Initialize results and performance metrics.
 
@@ -226,12 +207,42 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     for (size_t i = 0; i < sequence_groups.size(); i++)
         beam_offsets.insert({sequence_groups.at(i)->get_request_id(), i});
 
-    const auto sample_start = std::chrono::steady_clock::now();
-    SamplerOutput sampler_output = sampler.sample(sequence_groups, logits);
-    raw_perf_counters.m_sampling_durations.emplace_back(
-        PerfMetrics::get_microsec(std::chrono::steady_clock::now() - sample_start));
-    for (auto& sg : sequence_groups)
-        sg->notify_handle();
+    std::optional<ov::Tensor> next_embedding;
+    auto sample_step = [&](const std::vector<SequenceGroup::Ptr>& groups, ov::Tensor step_logits) {
+        if (step_hook) {
+            const auto& group = groups.front();
+            OPENVINO_ASSERT(group->requires_sampling(), "SDPA step hooks require at least one generated token");
+            const auto export_kind = step_hook->hidden_state_export(*group);
+            OPENVINO_ASSERT(export_kind != HiddenStateExport::Accumulate, "SDPA does not accumulate hidden states");
+            group->get_sequences().front()->update_hidden_state(
+                export_kind == HiddenStateExport::Window ? m_llm.get_tensor("hidden_states") : ov::Tensor{},
+                group->get_num_processed_tokens());
+        }
+        const auto start = std::chrono::steady_clock::now();
+        auto output = sampler.sample(groups, step_logits, false, !step_hook);
+        raw_perf_counters.m_sampling_durations.emplace_back(
+            PerfMetrics::get_microsec(std::chrono::steady_clock::now() - start));
+        if (step_hook) {
+            auto outcomes = step_hook->after_sampling(groups);
+            OPENVINO_ASSERT(outcomes.size() == 1, "Expected one SDPA hook outcome, got ", outcomes.size());
+            auto& outcome = outcomes.front();
+            if (outcome.error) {
+                std::rethrow_exception(outcome.error);
+            }
+            OPENVINO_ASSERT(!outcome.position_ids, "SDPA step hooks do not support custom position ids");
+            OPENVINO_ASSERT(!outcome.ending || !outcome.next_embedding, "A finished request cannot supply an input");
+            if (outcome.ending) {
+                apply_model_ending(groups.front(), *outcome.ending, output);
+            }
+            next_embedding = std::move(outcome.next_embedding);
+        }
+        for (const auto& group : groups) {
+            group->notify_handle();
+        }
+        return output;
+    };
+
+    auto sampler_output = sample_step(sequence_groups, logits);
     free_non_running_requests(); // handle sampler output
 
     raw_perf_counters.m_new_token_times.emplace_back(std::chrono::steady_clock::now());
@@ -252,13 +263,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         ov::Tensor new_input_ids(ov::element::i64, {total_num_tokens, 1});
         int64_t * input_ids_data = new_input_ids.data<int64_t>();
 
-        ov::Tensor ngram_history;
-        int64_t* ngram_history_data = nullptr;
-        if (ngram_embeddings_callback) {
-            ngram_history = ov::Tensor(ov::element::i64, {total_num_tokens, prompt_ngram_history.get_size()});
-            ngram_history_data = ngram_history.data<int64_t>();
-        }
-
+        std::vector<SdpaGenerationRow> rows;
         std::vector<int32_t> next_beams;
         size_t current_batch_size = 0;
 
@@ -283,16 +288,7 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
                 // apply strides to shift to a next sequence
                 input_ids_data += num_scheduled_tokens;
 
-                if (ngram_embeddings_callback) {
-                    const size_t generated_offset_from_prompt = group_position_id - sequence_group->get_prompt_len();
-                    fill_ngram_history(
-                        prompt_ngram_history,
-                        sequence->get_generated_ids(),
-                        generated_offset_from_prompt,
-                        ngram_history_data
-                    );
-                    ngram_history_data += prompt_ngram_history.get_size();
-                }
+                rows.push_back({sequence_group, sequence});
 
                 // for different sequences iteration of beams started from 0, but we collect it to one input_ids
                 next_beams.push_back(beam_idxs[sequence->get_id()] + beam_offsets.at(sequence_group->get_request_id()));
@@ -306,33 +302,16 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         }
 
         if (m_embedding) {
-            CircularBufferQueueElementGuard<EmbeddingsRequest> embeddings_request_guard(m_embedding->get_request_queue().get());
-            EmbeddingsRequest& req = embeddings_request_guard.get();
-            const ov::Tensor& embed_prompt_tensor = m_embedding->infer(req, new_input_ids, use_intermediate_remote_tensor);
-            m_llm.set_tensor("inputs_embeds", embed_prompt_tensor);
+            if (next_embedding) {
+                m_llm.set_tensor("inputs_embeds", *next_embedding);
+            } else {
+                CircularBufferQueueElementGuard<EmbeddingsRequest> guard(m_embedding->get_request_queue().get());
+                const auto& embeds = m_embedding->infer(guard.get(), new_input_ids, use_intermediate_remote_tensor);
+                m_llm.set_tensor("inputs_embeds", embeds);
+            }
 
-            // Update extra inputs for LLM if any
-            for (const auto& [name, tensor] : lm_extra_inputs) {
-                if (name == "deepstack_visual_embeds") {
-                    ov::Shape new_shape = tensor.get_shape();
-                    new_shape[1] = 1;
-                    ov::Tensor new_deepstack_visual_embeds{tensor.get_element_type(), new_shape};
-                    std::fill_n(new_deepstack_visual_embeds.data<float>(), new_deepstack_visual_embeds.get_size(), 0.0f);
-                    m_llm.set_tensor(name, new_deepstack_visual_embeds);
-                } else if (name == "visual_pos_masks") {
-                    ov::Tensor new_visual_pos_masks{tensor.get_element_type(), {batch_size, 1}};
-                    std::fill_n(new_visual_pos_masks.data<bool>(), new_visual_pos_masks.get_size(), false);
-                    m_llm.set_tensor(name, new_visual_pos_masks);
-                } else if (name == "per_layer_inputs" && per_layer_embeddings_callback) {
-                    m_llm.set_tensor(name, per_layer_embeddings_callback(new_input_ids));
-                } else if (name == "token_type_ids") {
-                    ov::Tensor new_token_type_ids(tensor.get_element_type(), {total_num_tokens, 1});
-                    std::fill_n(new_token_type_ids.data<int64_t>(), new_token_type_ids.get_size(), 0);
-                    m_llm.set_tensor(name, new_token_type_ids);
-                } else if (name == "ngram_embeddings" && ngram_embeddings_callback) {
-                    // TODO Unify callbacks handling (per_layer_embeddings_callback, ngram_embeddings_callback)
-                    m_llm.set_tensor(name, ngram_embeddings_callback(new_input_ids, ngram_history));
-                }
+            for (const auto& filler : extra_input_fillers) {
+                filler->set_generation_step_inputs(m_llm, {lm_extra_inputs, new_input_ids, rows, batch_size});
             }
         } else {
             m_llm.set_tensor("input_ids", new_input_ids);
@@ -359,8 +338,18 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         const auto infer_start = std::chrono::steady_clock::now();
         m_llm.start_async();
 
-        stream_generated_tokens();
-        free_non_running_requests(); // to handle streaming response
+        try {
+            stream_generated_tokens();
+            free_non_running_requests();  // to handle streaming response
+        } catch (...) {
+            // A busy request would fail the next call and keep the caller from rolling back the KV cache.
+            // An inference error from this wait must not replace the original streamer error.
+            try {
+                m_llm.wait();
+            } catch (...) {
+            }
+            throw;
+        }
 
         m_llm.wait();
 
@@ -369,12 +358,10 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
         raw_perf_counters.m_inference_durations[0] += MicroSeconds(infer_ms);
         raw_perf_counters.m_token_infer_durations.emplace_back(infer_ms);
 
-        const auto sample_start = std::chrono::steady_clock::now();
-        sampler_output = sampler.sample(active_sequence_groups, m_llm.get_tensor("logits"));
-        raw_perf_counters.m_sampling_durations.emplace_back(
-            PerfMetrics::get_microsec(std::chrono::steady_clock::now() - sample_start));
-        for (auto& sg : active_sequence_groups)
-            sg->notify_handle();
+        if (active_sequence_groups.empty()) {
+            break;
+        }
+        sampler_output = sample_step(active_sequence_groups, m_llm.get_tensor("logits"));
         free_non_running_requests(); // handle sampler output
 
         raw_perf_counters.m_new_token_times.emplace_back(std::chrono::steady_clock::now());
@@ -414,7 +401,28 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     for (SequenceGroup::Ptr sequence_group : sequence_groups)
         sampler.clear_request_info(sequence_group->get_request_id());
 
+    if (step_hook) {
+        const auto& group = sequence_groups.front();
+        auto state = group->take_step_state();
+        step_hook->after_remove_request(*state, group, finish_info.streaming_finish_status);
+    }
     return finish_info;
+} catch (...) {
+    // Clear every request before releasing any state borrowed by a forced-token callback.
+    for (const auto& group : sequence_groups) {
+        sampler.clear_request_info(group->get_request_id());
+    }
+    if (step_hook && sequence_groups.size() == 1) {
+        const auto& group = sequence_groups.front();
+        if (auto state = group->take_step_state()) {
+            try {
+                step_hook->after_remove_request(*state, group, GenerationStatus::FAILED);
+            } catch (...) {
+                GENAI_WARN("SDPA hook cleanup failed while handling a generation error");
+            }
+        }
+    }
+    throw;
 }
 
 

@@ -141,16 +141,16 @@ protected:
     class ContinuousBatchingForEagle3DecodingImpl;
     class ContinuousBatchingForMtpDecodingImpl;
     class ContinuousBatchingForDFlashDecodingImpl;
-    class ContinuousBatchingForPromptLookupImpl;
     class SpeculativeDecodingImpl;
     class Eagle3DecodingImpl;
     class DFlashDecodingImpl;
     class MtpDecodingImpl;
     class PromptLookupImpl;
+    class DraftPipelineHook;
+    class SharedKvAssistantHook;
 
     friend class ContinuousBatchingForSpeculativeDecodingImpl;
 
-    friend class ContinuousBatchingForPromptLookupImpl;
     friend class ContinuousBatchingForEagle3DecodingImpl;
     friend class ContinuousBatchingForMtpDecodingImpl;
     friend class ContinuousBatchingForDFlashDecodingImpl;
@@ -159,8 +159,11 @@ protected:
     friend class DFlashDecodingImpl;
     friend class MtpDecodingImpl;
     friend class PromptLookupImpl;
+    friend class DraftPipelineHook;
+    friend class SharedKvAssistantHook;
     friend class VLMPipeline;
     friend class ContinuousBatchingAdapter;
+    friend class Qwen3TTSContinuousBatchingImpl;
 
     std::shared_ptr<IContinuousBatchingPipeline> m_impl;
 

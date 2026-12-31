@@ -6,6 +6,7 @@
 #include <vector>
 #include <chrono>
 #include <map>
+#include <set>
 
 namespace ov::genai {
 class SpeculativeDecodingMetrics {
@@ -16,6 +17,11 @@ class SpeculativeDecodingMetrics {
 
     std::map<int64_t, size_t> m_draft_accepted_tokens;
     std::map<int64_t, size_t> m_draft_generated_len;
+    // Requests whose data finish_request() kept for the debug summary.
+    std::set<int64_t> m_finished_requests;
+
+    // A finished id that records again belongs to a new request.
+    void restart_if_finished(int64_t request_id);
 
 public:
     float draft_duration = 0, main_duration = 0, total_duration = 0;
@@ -43,6 +49,11 @@ public:
     void print_acceptance_rates();
     void print(bool is_printing_per_request = false);
 
+    void remove_request(int64_t request_id);
+    /// @brief Keeps the data of a finished request for the debug summary until drop_finished_requests(); without
+    /// the debug output nothing reads it, so it goes at once.
+    void finish_request(int64_t request_id);
+    void drop_finished_requests();
     void clean_up();
 };
 }
