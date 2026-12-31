@@ -272,6 +272,8 @@ private:
     /// @brief Configuration storage (used before pruner is created; pruner becomes source of truth after creation)
     /// Device is stored in m_config.device
     cdpruner::Config m_config;
+    /// @brief Whether set_config() has been called, so a deferred zero-ratio config is reported once per change
+    bool m_config_set = false;
     /// @brief Cache of last keep_flags for prompt synchronization
     std::vector<std::vector<bool>> m_last_keep_flags;
 };
