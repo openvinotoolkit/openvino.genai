@@ -296,7 +296,7 @@
   cmd: |-
     # Transformers 5.5 is failing, pin 5.0 for now; tracking issue CVS-194062.
     python -m pip install transformers==5.0.0
-    python -m pytest -v ./tools/who_what_benchmark/tests/test_cli_image.py ./tools/who_what_benchmark/tests/test_cli_vlm.py ./tools/who_what_benchmark/tests/test_cli_videos.py -m "not nanollava and not transformers_lower_v5 and not transformers_higher_v5_1" -k "not videochat and not multi_image_to_image"
+    python -m pytest -v ./tools/who_what_benchmark/tests/test_cli_image.py ./tools/who_what_benchmark/tests/test_cli_vlm.py ./tools/who_what_benchmark/tests/test_cli_videos.py -m "not nanollava and not transformers_lower_v5 and not transformers_higher_v5_1" -k "not videochat and not test_vlm_ocr and not multi_image_to_image"
   timeout: 120
   components:
     - WWB
@@ -305,6 +305,16 @@
   cmd: |-
     python -m pip install transformers==5.1.0
     python -m pytest -v ./tools/who_what_benchmark/tests/test_cli_vlm.py -m "transformers_higher_v5_1"
+  timeout: 60
+  components:
+    - WWB
+
+- name: WWB tests with transformers 5.21
+  cmd: |-
+    # MiniCPM-OCR export requires transformers>=5.21,<=5.23
+    python -m pip install --no-deps "optimum-intel@git+https://github.com/huggingface/optimum-intel.git@e21ccdd30434d0f374ea3a3e11ee787245ff551c"
+    python -m pip install transformers==5.21.0
+    python -m pytest -v ./tools/who_what_benchmark/tests/test_cli_vlm.py -k "test_vlm_ocr"
   timeout: 60
   components:
     - WWB
