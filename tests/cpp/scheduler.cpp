@@ -831,6 +831,147 @@ TEST(TestScheduler, dynamic_alloc_reserves_capacity_for_new_prompt_on_top_of_run
     }
 }
 
+namespace {
+
+/// A KV cache of `capacity_blocks` device blocks that reallocates the way the MP plugin does: the whole new cache is
+/// built next to the old one. It reports what it can still grow by, as ov::AttentionCache does.
+class StagedKVCacheManager : public IKVCacheManager {
+public:
+    static constexpr size_t block_bytes = 64;
+
+    explicit StagedKVCacheManager(size_t capacity_blocks) : m_capacity_blocks(capacity_blocks) {}
+
+    void allocate_cache_if_needed(size_t num_blocks) override {
+        if (num_blocks <= m_allocated) {
+            return;
+        }
+        OPENVINO_ASSERT(m_allocated + num_blocks <= m_capacity_blocks,
+                        "A cache of ",
+                        num_blocks,
+                        " blocks staged next to ",
+                        m_allocated,
+                        " does not fit ",
+                        m_capacity_blocks);
+        m_allocated = num_blocks;
+    }
+    void copy_blocks(const std::map<size_t, std::list<size_t>>&) override {}
+    void clear() override {
+        m_allocated = 0;
+    }
+    size_t get_num_layers() const override {
+        return 1;
+    }
+    size_t get_num_cache_tensors() const override {
+        return 2;
+    }
+    size_t get_block_size() const override {
+        return TEST_BLOCK_SIZE;
+    }
+    std::string get_device() const override {
+        return "MOCK";
+    }
+    std::optional<size_t> get_available_memory() const override {
+        const size_t free = m_capacity_blocks - m_allocated;
+        return (free > m_allocated ? free - m_allocated : 0) * block_bytes;
+    }
+    size_t get_block_size_in_bytes() const override {
+        return block_bytes;
+    }
+    size_t get_num_allocated_blocks() const override {
+        return m_allocated;
+    }
+    size_t get_v_head_size(size_t) const override {
+        return 1;
+    }
+    bool has_qsa_index_caches() const override {
+        return false;
+    }
+
+private:
+    size_t m_capacity_blocks;
+    size_t m_allocated = 0;
+};
+
+std::shared_ptr<CacheOrchestrator> init_staged_cache_orchestrator(size_t capacity_blocks) {
+    auto orchestrator = std::make_shared<CacheOrchestrator>();
+    orchestrator->register_cache_type(CacheType::KV_CACHE,
+                                      std::make_unique<StagedKVCacheManager>(capacity_blocks),
+                                      std::make_unique<BlockManager>(0, false, TEST_BLOCK_SIZE, 1));
+    return orchestrator;
+}
+
+SchedulerConfig dynamic_split_fuse_config() {
+    SchedulerConfig scheduler_config;
+    scheduler_config.max_num_batched_tokens = 1024;
+    scheduler_config.num_kv_blocks = 0;  // dynamic allocation
+    scheduler_config.cache_size = 0;
+    scheduler_config.dynamic_split_fuse = true;
+    scheduler_config.max_num_seqs = 8;
+    return scheduler_config;
+}
+
+SequenceGroup::Ptr make_prompt(uint64_t request_id, size_t length) {
+    std::vector<int64_t> tokens(length);
+    std::iota(tokens.begin(), tokens.end(), 0);
+    return std::make_shared<SequenceGroup>(request_id,
+                                           ov::Tensor(ov::element::i64, {tokens.size()}, tokens.data()),
+                                           utils::get_greedy_config());
+}
+
+void free_sequences(ContinuousBatchingScheduler& scheduler, const std::vector<SequenceGroup::Ptr>& requests) {
+    for (const auto& request : requests) {
+        for (const auto& sequence : request->get_sequences()) {
+            scheduler.free_sequence(sequence->get_id());
+        }
+    }
+}
+
+}  // namespace
+
+// The first reservation, twice the prompt, is cut to what the cache reports; the prompt still fits.
+TEST(TestScheduler, dynamic_cache_reservation_stays_within_the_reported_memory) {
+    const auto scheduler_config = dynamic_split_fuse_config();
+    constexpr size_t capacity_blocks = 30;
+    auto orchestrator = init_staged_cache_orchestrator(capacity_blocks);
+    ContinuousBatchingScheduler scheduler(orchestrator, scheduler_config);
+
+    const size_t prompt_len = 100;  // 25 blocks; the reservation would be 50
+    std::vector<SequenceGroup::Ptr> requests = {make_prompt(0, prompt_len)};
+    ContinuousBatchingScheduler::Output output;
+    ASSERT_NO_THROW(output = scheduler.schedule(requests));
+
+    EXPECT_LE(orchestrator->get_block_manager(CacheType::KV_CACHE).get_total_block_count(), capacity_blocks);
+    EXPECT_EQ(output.m_total_num_scheduled_tokens, prompt_len);
+    free_sequences(scheduler, requests);
+}
+
+// A prompt that arrives later grows the cache in one round, by the reservation and by every _try_increase_cache
+// after it: together they stay within what the cache reported, which a reallocation staged next to the allocated
+// cache can take.
+TEST(TestScheduler, dynamic_cache_growth_in_one_round_stays_within_the_reported_memory) {
+    const auto scheduler_config = dynamic_split_fuse_config();
+    constexpr size_t capacity_blocks = 100;
+    auto orchestrator = init_staged_cache_orchestrator(capacity_blocks);
+    ContinuousBatchingScheduler scheduler(orchestrator, scheduler_config);
+
+    std::vector<SequenceGroup::Ptr> small = {make_prompt(0, 4)};
+    std::ignore = scheduler.schedule(small);
+    const size_t allocated = orchestrator->get_cache_manager(CacheType::KV_CACHE).get_num_allocated_blocks();
+    ASSERT_GT(allocated, 0u);
+    free_sequences(scheduler, small);
+
+    const size_t prompt_len = 1000;
+    std::vector<SequenceGroup::Ptr> large = {make_prompt(1, prompt_len)};
+    ContinuousBatchingScheduler::Output output;
+    ASSERT_NO_THROW(output = scheduler.schedule(large));
+
+    EXPECT_LE(orchestrator->get_block_manager(CacheType::KV_CACHE).get_total_block_count(),
+              capacity_blocks - allocated);
+    EXPECT_GT(output.m_total_num_scheduled_tokens, 0u);
+    EXPECT_LT(output.m_total_num_scheduled_tokens, prompt_len);
+    free_sequences(scheduler, large);
+}
+
 TEST(TestScheduler, linear_attention_only_initializes_fixed_size_capacity) {
     SchedulerConfig scheduler_config;
     scheduler_config.max_num_batched_tokens = 32;
@@ -3459,7 +3600,7 @@ TEST(TestScheduler, prefix_caching_embeddings_test) {
 
                 std::vector<float> embed(hidden_size);
                 for (size_t i = 0; i < hidden_size; i++) {
-                    embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05; 
+                    embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05;
                 }
                 running_sequences[0]->append_generated_ids_embeds(embeds_matrix_to_tensor({embed}));
                 seq->finish_iteration();
@@ -3475,7 +3616,7 @@ TEST(TestScheduler, prefix_caching_embeddings_test) {
                     running_sequences[0]->append_token(16 + chat_iteration, 0.9);
                     std::vector<float> embed(hidden_size);
                     for (size_t i = 0; i < hidden_size; i++) {
-                        embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05; 
+                        embed[i] = chat_iteration + i * hidden_size + (float)i * 0.05;
                     }
                     running_sequences[0]->append_generated_ids_embeds(embeds_matrix_to_tensor({embed}));
                     seq->finish_iteration();

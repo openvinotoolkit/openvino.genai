@@ -23,6 +23,7 @@
 #include "continuous_batching/cache/block_manager.hpp"
 #include "continuous_batching/cache/kv_cache_manager.hpp"
 #include "continuous_batching/cache/linear_attention_cache_manager.hpp"
+#include "continuous_batching/cache/plugin_managed_kv_cache_manager.hpp"
 #include "logger.hpp"
 
 namespace ov::genai {
@@ -183,9 +184,13 @@ public:
             (la_mgr ? la_mgr->get_num_cache_tensors() : 0);
         const std::string allocation_device = kv_mgr ? kv_mgr->get_device()
                                             : (la_mgr ? la_mgr->get_device() : std::string{});
-        const size_t total_available_memory = allocation_device.empty()
-                                                  ? std::numeric_limits<size_t>::max()
-                                                  : get_available_memory(allocation_device, num_cache_tensors);
+        const auto managed_available_memory = kv_mgr ? kv_mgr->get_available_memory() : std::nullopt;
+        size_t total_available_memory = std::numeric_limits<size_t>::max();
+        if (managed_available_memory) {
+            total_available_memory = *managed_available_memory;
+        } else if (!allocation_device.empty()) {
+            total_available_memory = get_available_memory(allocation_device, num_cache_tensors);
+        }
         const size_t cache_interval = get_linear_attention_cache_interval(kv_mgr.get(), la_mgr.get(), config);
 
         // Only an explicitly requested count is a hard ceiling.
@@ -724,10 +729,16 @@ public:
      * Fixed-size-per-sequence managers are skipped.
      * @param sequence_token_targets Pairs of tokens per sequence and number of sequences with that target.
      */
-    void ensure_sequence_token_capacity(const std::vector<std::pair<size_t, size_t>>& sequence_token_targets) {
+    void ensure_sequence_token_capacity(const std::vector<std::pair<size_t, size_t>>& sequence_token_targets,
+                                        std::optional<size_t> memory_budget = std::nullopt) {
+        const size_t max_tokens = memory_budget ? max_additional_tokens_for_memory(*memory_budget) : 0;
         for (auto& [type, block_mgr] : m_block_managers) {
             if (!block_mgr->is_fixed_size_per_sequence()) {
-                block_mgr->ensure_sequence_token_capacity(sequence_token_targets);
+                const size_t block_size = block_mgr->get_block_size();
+                const size_t max_blocks =
+                    memory_budget ? block_mgr->get_total_block_count() + (max_tokens + block_size - 1) / block_size
+                                  : std::numeric_limits<size_t>::max();
+                block_mgr->ensure_sequence_token_capacity(sequence_token_targets, max_blocks);
             }
         }
     }
@@ -799,6 +810,31 @@ public:
         OPENVINO_ASSERT(!m_cache_managers.empty(), "No cache types registered");
         const auto& first_cache_manager = *m_cache_managers.begin()->second;
         return first_cache_manager.get_device();
+    }
+
+    /// Memory the caches can still take when their manager knows it (a plugin-managed cache, then the only
+    /// one); std::nullopt: measure get_device().
+    std::optional<size_t> get_available_memory() const {
+        for (const auto& [type, cache_mgr] : m_cache_managers) {
+            if (auto available = cache_mgr->get_available_memory()) {
+                return available;
+            }
+        }
+        return std::nullopt;
+    }
+
+    /// @return Memory the blocks grown since the last allocate_cache_if_needed() will take once allocated.
+    size_t get_pending_allocation_bytes() const {
+        size_t total = 0;
+        for (const auto& [type, block_mgr] : m_block_managers) {
+            const auto& cache_mgr = m_cache_managers.at(type);
+            const size_t blocks = block_mgr->get_total_block_count();
+            const size_t allocated = cache_mgr->get_num_allocated_blocks();
+            if (blocks > allocated) {
+                total += (blocks - allocated) * cache_mgr->get_block_size_in_bytes();
+            }
+        }
+        return total;
     }
 
     size_t get_num_cache_tensors() const {
@@ -1095,17 +1131,28 @@ private:
      *        Validates that LA-specific config fields are not set when no LA cache is present.
      *        Returns a tuple of (kv_manager, la_manager).
      */
-    static std::tuple<std::unique_ptr<KVCacheManager>, std::unique_ptr<LinearAttentionCacheManager>>
+    static std::tuple<std::unique_ptr<IKVCacheManager>, std::unique_ptr<LinearAttentionCacheManager>>
     detect_cache_managers(ov::InferRequest& infer_request, const SchedulerConfig& config) {
         ov::CompiledModel compiled_model = infer_request.get_compiled_model();
 
-        std::unique_ptr<KVCacheManager> kv_manager;
-        if (KVCacheManager::has_cache_inputs(compiled_model)) {
+        std::unique_ptr<IKVCacheManager> kv_manager;
+        bool plugin_managed = false;
+        // Asked first: a plugin that manages the cache, e.g. because it splits it across devices, may report
+        // cache inputs the application cannot allocate.
+        if (auto managed_cache = ov::AttentionCache::from_compiled_model(compiled_model)) {
+            kv_manager = std::make_unique<PluginManagedKVCacheManager>(
+                std::move(managed_cache),
+                compiled_model.get_property(ov::execution_devices).at(0));
+            plugin_managed = true;
+        } else if (KVCacheManager::has_cache_inputs(compiled_model)) {
             kv_manager = std::make_unique<KVCacheManager>(infer_request);
         }
 
         std::unique_ptr<LinearAttentionCacheManager> la_manager;
         if (LinearAttentionCacheManager::has_cache_inputs(compiled_model)) {
+            // The plugin's estimate is the whole budget; it does not cover a cache allocated here.
+            OPENVINO_ASSERT(!plugin_managed,
+                            "A model whose KV cache the plugin manages cannot have a linear attention cache the pipeline allocates");
             la_manager = std::make_unique<LinearAttentionCacheManager>(infer_request);
         }
 
@@ -1115,7 +1162,7 @@ private:
         return {std::move(kv_manager), std::move(la_manager)};
     }
 
-    static size_t get_linear_attention_cache_interval(const KVCacheManager* kv_manager,
+    static size_t get_linear_attention_cache_interval(const IKVCacheManager* kv_manager,
                                                       const LinearAttentionCacheManager* la_manager,
                                                       const SchedulerConfig& config) {
         if (!la_manager || !config.enable_prefix_caching) {
@@ -1159,7 +1206,7 @@ private:
      *        Returns a tuple of (num_kv_blocks, num_la_blocks).
      */
     static std::tuple<size_t, size_t>
-    normalize_block_counts(const KVCacheManager* kv_manager,
+    normalize_block_counts(const IKVCacheManager* kv_manager,
                           const LinearAttentionCacheManager* la_manager,
                           const SchedulerConfig& config,
                           size_t cache_interval,
@@ -1253,7 +1300,7 @@ private:
     /**
      * @brief Create a BlockManager for KV cache and register it with this orchestrator.
      */
-    void register_kv_cache(std::unique_ptr<KVCacheManager> kv_manager,
+    void register_kv_cache(std::unique_ptr<IKVCacheManager> kv_manager,
                            const SchedulerConfig& config) {
         const bool per_layer_control = config.use_cache_eviction;
         const size_t num_block_table_layers = per_layer_control ? kv_manager->get_num_layers() : 1;

@@ -986,7 +986,7 @@ private:
     void _initialize_cache(const std::vector<SequenceGroup::Ptr>& sequence_groups) {
         size_t total_concurrent_seqs = 0;
         auto sequence_token_targets = _build_sequence_token_targets(sequence_groups, total_concurrent_seqs);
-        m_cache_orchestrator->ensure_sequence_token_capacity(sequence_token_targets);
+        m_cache_orchestrator->ensure_sequence_token_capacity(sequence_token_targets, _cache_growth_budget());
         // Fixed-size-per-sequence managers (e.g. linear attention) are not covered by
         // ensure_sequence_token_capacity.  Pre-grow their pool to the number of arriving sequences
         // so the prompt phase can allocate without triggering _try_increase_cache.
@@ -1031,7 +1031,23 @@ private:
         }
         size_t total_concurrent_seqs = 0;
         auto sequence_token_targets = _build_sequence_token_targets(active_sequences, total_concurrent_seqs);
-        m_cache_orchestrator->ensure_sequence_token_capacity(sequence_token_targets);
+        m_cache_orchestrator->ensure_sequence_token_capacity(sequence_token_targets, _cache_growth_budget());
+    }
+
+    /// @return Memory the caches can still grow by, less what grown blocks not yet allocated will take;
+    ///         std::nullopt when no limit is known.
+    std::optional<size_t> _cache_growth_budget() const {
+        auto available_memory = m_cache_orchestrator->get_available_memory();
+        const auto device = m_cache_orchestrator->get_device();
+        if (!available_memory && device.find("GPU") != std::string::npos) {
+            available_memory = utils::get_available_gpu_memory(device, m_cache_orchestrator->get_num_cache_tensors());
+        }
+        if (!available_memory) {
+            return std::nullopt;
+        }
+        // The cache is allocated at the end of schedule(): earlier growth in this round has not taken memory yet.
+        const size_t pending = m_cache_orchestrator->get_pending_allocation_bytes();
+        return *available_memory > pending ? *available_memory - pending : 0;
     }
 
     bool _try_increase_cache(SequenceGroup::CPtr sequence_group = nullptr, size_t num_prompt_tokens = 0) {
@@ -1063,23 +1079,20 @@ private:
             grew_capacity = m_cache_orchestrator->ensure_sequence_capacity(sequence_group);
         }
 
-        auto device = m_cache_orchestrator->get_device();
         const size_t growth_tokens = static_cast<size_t>(m_cache_growth_num_tokens);
         if (growth_tokens == 0) {
             return grew_capacity;
         }
 
-        if (device.find("GPU") == std::string::npos) {
+        const auto available_memory = _cache_growth_budget();
+        if (!available_memory) {
             grew_capacity = m_cache_orchestrator->grow_capacity_by_tokens(growth_tokens) || grew_capacity;
         } else {
-            const size_t available_gpu_memory = utils::get_available_gpu_memory(
-                m_cache_orchestrator->get_device(),
-                m_cache_orchestrator->get_num_cache_tensors());
             size_t required_memory = m_cache_orchestrator->memory_cost_for_additional_tokens(growth_tokens);
-            if (required_memory <= available_gpu_memory) {
+            if (required_memory <= *available_memory) {
                 grew_capacity = m_cache_orchestrator->grow_capacity_by_tokens(growth_tokens) || grew_capacity;
             } else {
-                size_t possible_tokens = m_cache_orchestrator->max_additional_tokens_for_memory(available_gpu_memory);
+                size_t possible_tokens = m_cache_orchestrator->max_additional_tokens_for_memory(*available_memory);
                 if (possible_tokens > 0) {
                     grew_capacity = m_cache_orchestrator->grow_capacity_by_tokens(possible_tokens) || grew_capacity;
                 } else {
