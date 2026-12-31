@@ -114,22 +114,26 @@ def test_video_decode_parameters_treat_nan_as_missing_and_preserve_zero(
     assert result["decode_noise_scale"].tolist() == [0.0, 0.7]
 
 
-@pytest.mark.parametrize("image_column", ["images", "image", None], ids=["images", "image", "image-dir"])
-def test_csv_image2video_conditioning_image_sources(monkeypatch, tmp_path, image_column):
-    image_dir = tmp_path / "images"
-    image_dir.mkdir()
+@pytest.mark.parametrize("use_image_dir", [True, False], ids=["image-dir", "dataset-dir"])
+def test_csv_image2video_conditioning_image_sources(monkeypatch, tmp_path, use_image_dir):
+    image_dir = tmp_path / "images" if use_image_dir else tmp_path
+    image_dir.mkdir(exist_ok=True)
     image = Image.new("RGB", (32, 32), color=(12, 34, 56))
     image.save(image_dir / "0.png")
     dataset_path = tmp_path / "dataset.csv"
-    if image_column is None:
-        dataset_path.write_text("prompts\ntest prompt\n", encoding="utf-8")
-    else:
-        dataset_path.write_text(f"prompts,{image_column}\ntest prompt,0.png\n", encoding="utf-8")
+    dataset_path.write_text("prompt,image\ntest prompt,0.png\n", encoding="utf-8")
 
-    test_data = wwb.load_prompts(SimpleNamespace(dataset=str(dataset_path), model_type="image-to-video"))
+    args = SimpleNamespace(
+        dataset=str(dataset_path),
+        model_type="image-to-video",
+        dataset_field=None,
+        split=None,
+        image_dir=str(image_dir) if use_image_dir else None,
+    )
+    test_data = wwb.load_prompts_image2video(args)
     evaluator = Image2VideoEvaluator.__new__(Image2VideoEvaluator)
     _configure_evaluator(evaluator, test_data)
-    evaluator.image_dir = str(image_dir)
+    evaluator.image_dir = args.image_dir
     calls = []
 
     def generate_video(_model, **kwargs):
@@ -201,6 +205,7 @@ def test_video_decode_cli_options_reach_generation(
         sys, "argv", ["wwb", "--model-type", model_type, "--genai", "--gt-data", str(tmp_path / "gt.csv"), *cli_options]
     )
     monkeypatch.setattr(wwb, "load_prompts", lambda _args: dataset_rows)
+    monkeypatch.setattr(wwb, "load_prompts_image2video", lambda _args: dataset_rows)
     monkeypatch.setattr(wwb, "genai_gen_text2video", generate_video)
     monkeypatch.setattr(wwb, "genai_gen_image2video", generate_video)
     monkeypatch.setattr("whowhatbench.text2video_evaluator.VideoSimilarity", lambda: None)
