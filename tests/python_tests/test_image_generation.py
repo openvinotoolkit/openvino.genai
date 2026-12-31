@@ -53,6 +53,21 @@ def test_text2image_zero_raises_instead_of_crashing(image_generation_model, fiel
         pipe.generate("test prompt", width=64, height=64, **{"num_inference_steps": 2, field: 0})
 
 
+@pytest.mark.parametrize("strength", [0.0, 0.01, 0.06])
+def test_image2image_lcm_small_strength_raises(image_generation_model, strength):
+    # The default model uses LCMScheduler with original_inference_steps=50. 50 * strength gives fewer origin timesteps
+    # than num_inference_steps=4: 0 used to segfault, the others silently repeated timesteps
+    pipe = ov_genai.Image2ImagePipeline(image_generation_model, "CPU")
+    with pytest.raises(RuntimeError, match="is smaller than `num_inference_steps`"):
+        pipe.generate("test prompt", get_random_image(), strength=strength, num_inference_steps=4, width=64, height=64)
+
+
+def test_image2image_lcm_valid_strength(image_generation_model):
+    pipe = ov_genai.Image2ImagePipeline(image_generation_model, "CPU")
+    image = pipe.generate("test prompt", get_random_image(), strength=0.5, num_inference_steps=4, width=64, height=64)
+    assert image.shape == [1, 64, 64, 3]
+
+
 def get_random_image(height: int = 64, width: int = 64) -> ov.Tensor:
     image_data = np.random.randint(0, 255, (1, height, width, 3), dtype=np.uint8)
     return ov.Tensor(image_data)

@@ -100,8 +100,16 @@ void LCMScheduler::set_timesteps(size_t num_inference_steps, float strength) {
         return x * k - 1;
     });
 
-    size_t skipping_step = origin_timesteps_size / m_num_inference_steps;
-    assert(skipping_step >= 1 && "The combination of `original_steps x strength` is smaller than `num_inference_steps`");
+    // assert() is compiled out in release builds, so this has to be a real check: with too few origin timesteps
+    // the linspace below repeats timesteps, and when there are none it reads from an empty vector
+    OPENVINO_ASSERT(origin_timesteps_size >= m_num_inference_steps,
+                    "The combination of `original_inference_steps x strength`: ",
+                    m_config.original_inference_steps,
+                    " x ",
+                    strength,
+                    " is smaller than `num_inference_steps`: ",
+                    m_num_inference_steps,
+                    ". Either reduce `num_inference_steps` or increase `strength`.");
 
     // LCM Inference Steps Schedule
     std::reverse(lcm_origin_timesteps.begin(), lcm_origin_timesteps.end());
