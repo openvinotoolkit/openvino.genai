@@ -117,6 +117,26 @@ int main() {
     </TabItemCpp>
 </LanguageTabs>
 
+### Limiting Whitespace
+
+The `JSONSchema` and `QwenXMLParametersFormat` structural tags accept a positive `max_whitespace_count` to limit whitespace at grammar-generated whitespace positions. Unset means unlimited. This does not limit whitespace inside string values, free text, or other grammar elements, and it does not guarantee termination. Set `max_new_tokens` and an appropriate request timeout as well.
+
+<LanguageTabs>
+    <TabItemPython>
+```python
+so_config = ov_genai.StructuredOutputConfig(
+    structural_tags_config=ov_genai.StructuredOutputConfig.JSONSchema(schema, max_whitespace_count=2)
+)
+```
+    </TabItemPython>
+    <TabItemCpp>
+```cpp
+StructuredOutputConfig so_config;
+so_config.structural_tags_config = StructuredOutputConfig::JSONSchema(schema, 2);
+```
+    </TabItemCpp>
+</LanguageTabs>
+
 ### Samples and Further Reading
 
 You can find complete sample programs that demonstrate structured output generation here:

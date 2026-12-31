@@ -233,8 +233,7 @@ def test_structural_tags_old(ov_pipe, prompt_and_structural_tag):
             "",
             SOC.QwenXMLParametersFormat(json.dumps(RESTAPIResponse.model_json_schema())),
             lambda x: (
-                # enum values are placed in double quotes for some reason
-                re.search(r"<parameter=status>\"(success|error)\"</parameter>", x) is not None
+                re.search(r"<parameter=status>(success|error)</parameter>", x) is not None
                 and re.search(r"<parameter=data>[A-Z][a-z]{1,20}</parameter>", x) is not None
             ),
             id="QwenXMLParametersFormat",
@@ -276,3 +275,57 @@ def test_structural_tags(ov_pipe, prompt, tag, validate):
     gen_config.structured_output_config = SOC(structural_tags_config=tag)
     res_str = ov_pipe.generate(prompt, generation_config=gen_config)
     assert validate(res_str), f"Output `{res_str}` does not match structural tag {tag}"
+
+
+@pytest.mark.parametrize("ov_pipe", ["TinyLlama/TinyLlama-1.1B-Chat-v1.0"], indirect=True)
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param({"type": "object", "properties": {}, "additionalProperties": False}, id="closed"),
+        pytest.param({"type": "object", "properties": {}}, id="open"),
+    ],
+)
+def test_qwen_xml_empty_parameter_schema(ov_pipe, schema):
+    tag = SOC.TriggeredTags(
+        triggers=["<tool_call>"],
+        tags=[
+            SOC.Tag(
+                begin="<tool_call>\n<function=clock>\n",
+                content=SOC.QwenXMLParametersFormat(json.dumps(schema)),
+                end="\n</function>\n</tool_call>",
+            )
+        ],
+        at_least_one=True,
+        stop_after_first=True,
+    )
+    gen_config = ov_genai.GenerationConfig()
+    gen_config.max_new_tokens = 100
+    gen_config.do_sample = False
+    gen_config.structured_output_config = SOC(structural_tags_config=tag)
+
+    res_str = ov_pipe.generate("TriggeredTags. Repeat word '<tool_call>'", generation_config=gen_config)
+
+    assert re.search(r"<tool_call>\s*<function=clock>\s*</function>\s*</tool_call>", res_str), res_str
+
+
+@pytest.mark.parametrize("tag_type", [SOC.JSONSchema, SOC.QwenXMLParametersFormat])
+def test_max_whitespace_count(tag_type):
+    schema = json.dumps(RESTAPIResponse.model_json_schema())
+    assert tag_type(schema).max_whitespace_count is None
+    tag = tag_type(schema, max_whitespace_count=1)
+    config = SOC(structural_tags_config=tag)
+    assert config.structural_tags_config.max_whitespace_count == 1
+    tag.max_whitespace_count = 2
+    assert tag.max_whitespace_count == 2
+
+
+@pytest.mark.parametrize("ov_pipe", ["optimum-intel-internal-testing/tiny-random-Phi3ForCausalLM"], indirect=True)
+@pytest.mark.parametrize("tag_type", [SOC.JSONSchema, SOC.QwenXMLParametersFormat])
+def test_max_whitespace_count_must_be_positive(ov_pipe, tag_type):
+    gen_config = ov_genai.GenerationConfig()
+    gen_config.max_new_tokens = 1
+    gen_config.structured_output_config = SOC(
+        structural_tags_config=tag_type(json.dumps(RESTAPIResponse.model_json_schema()), max_whitespace_count=0)
+    )
+    with pytest.raises(RuntimeError, match="max_whitespace_count must be positive"):
+        ov_pipe.generate("", generation_config=gen_config)

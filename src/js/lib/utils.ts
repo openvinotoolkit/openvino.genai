@@ -72,6 +72,9 @@ export declare namespace StructuredOutputConfig {
   export type JSONSchema = {
     structuralTagType: "JSONSchema";
     value: string;
+    /** Maximum number of consecutive whitespace characters allowed between JSON tokens.
+     * Unset means unlimited. */
+    maxWhitespaceCount?: number;
   };
   /** EBNF structural tag constrains output using an EBNF grammar. */
   export type EBNF = {
@@ -95,6 +98,9 @@ export declare namespace StructuredOutputConfig {
   export type QwenXMLParametersFormat = {
     structuralTagType: "QwenXMLParametersFormat";
     jsonSchema: string;
+    /** Maximum whitespace at grammar-generated whitespace positions; does not constrain string values.
+     * Unset means unlimited. */
+    maxWhitespaceCount?: number;
   };
   /** Concat composes multiple structural tags in sequence. Each element
    * must be produced in the given order.
@@ -173,8 +179,12 @@ export class StructuredOutputConfig {
     this.structural_tags_config = structural_tags_config;
   }
 
-  static JSONSchema(value: string): StructuredOutputConfig.JSONSchema {
-    return { structuralTagType: "JSONSchema", value };
+  static JSONSchema(value: string, maxWhitespaceCount?: number): StructuredOutputConfig.JSONSchema {
+    return {
+      structuralTagType: "JSONSchema",
+      value,
+      ...(maxWhitespaceCount === undefined ? {} : { maxWhitespaceCount }),
+    };
   }
 
   static Regex(value: string): StructuredOutputConfig.Regex {
@@ -195,8 +205,13 @@ export class StructuredOutputConfig {
 
   static QwenXMLParametersFormat(
     jsonSchema: string,
+    maxWhitespaceCount?: number,
   ): StructuredOutputConfig.QwenXMLParametersFormat {
-    return { structuralTagType: "QwenXMLParametersFormat", jsonSchema };
+    return {
+      structuralTagType: "QwenXMLParametersFormat",
+      jsonSchema,
+      ...(maxWhitespaceCount === undefined ? {} : { maxWhitespaceCount }),
+    };
   }
 
   static Concat(
