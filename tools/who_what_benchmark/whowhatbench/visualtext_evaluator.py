@@ -82,6 +82,46 @@ class VisualTextEvaluator(TextEvaluator):
             long_prompt=long_prompt,
         )
 
+    def _align_gt_data_to_predictions(self, predictions: pd.DataFrame, by_sample_id: bool = False) -> pd.DataFrame:
+        """Return ground-truth rows aligned to the prediction prompt order.
+
+        Target CSVs may skip prompts or use a different row order than the
+        ground-truth file. Duplicate prompts are paired by occurrence: the first
+        unused ground-truth row for a prompt is matched with the next prediction
+        of that prompt. Unreferenced ground-truth rows are treated as skipped.
+        Prediction prompts that cannot be matched raise ``ValueError``.
+        ``self.gt_data`` is left unchanged so later ``score()`` calls still see
+        the original reference set.
+        """
+        gt_prompts = self.gt_data["prompts"].tolist()
+        pred_prompts = predictions["prompts"].tolist()
+        gt_keys, pred_keys = gt_prompts, pred_prompts
+        if by_sample_id:
+            gt_keys = self.gt_data["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False).tolist()
+            pred_keys = predictions["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False).tolist()
+
+        unused_positions = {}
+        for position, key in enumerate(gt_keys):
+            unused_positions.setdefault(key, []).append(position)
+
+        aligned_positions = []
+        unmatched_prompts = []
+        for prompt, key in zip(pred_prompts, pred_keys):
+            candidates = unused_positions.get(key)
+            if not candidates:
+                unmatched_prompts.append(prompt)
+                continue
+            aligned_positions.append(candidates.pop(0))
+
+        if unmatched_prompts:
+            raise ValueError(
+                "Could not align ground-truth data with predictions. "
+                "No remaining ground-truth rows for prompt(s): "
+                + ", ".join(repr(prompt) for prompt in unmatched_prompts)
+            )
+
+        return self.gt_data.iloc[aligned_positions].reset_index(drop=True)
+
     def score(self, model_or_data, gen_answer_fn=None, **kwargs):
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
             predictions = pd.read_csv(model_or_data, keep_default_na=False)
@@ -94,21 +134,21 @@ class VisualTextEvaluator(TextEvaluator):
             prompt = prompts.iloc[0]
             return PROMPT_FILE_PATH_PATTERN.search(prompt) is not None
 
-        # Align gt_data with predictions (handles skipped prompts)
+        # Align ground truth with predictions (handles skipped prompts)
         gt_is_file = has_file_prompts(self.gt_data["prompts"])
         pred_is_file = has_file_prompts(predictions["prompts"])
         if gt_is_file and pred_is_file:
             gt_ids = self.gt_data["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False)
             pred_ids = predictions["prompts"].str.extract(PROMPT_FILE_PATH_PATTERN, expand=False)
-            self.gt_data = self.gt_data[gt_ids.isin(pred_ids)]
             predictions = predictions[pred_ids.isin(gt_ids)]
+            gt_data = self._align_gt_data_to_predictions(predictions, by_sample_id=True)
         elif gt_is_file or pred_is_file:
             # Text and path prompts can't be matched, so compare by position
             num_rows = min(len(self.gt_data), len(predictions))
-            self.gt_data = self.gt_data.iloc[:num_rows]
+            gt_data = self.gt_data.iloc[:num_rows]
             predictions = predictions.iloc[:num_rows]
         else:
-            self.gt_data = self.gt_data[self.gt_data["prompts"].isin(predictions["prompts"].values)]
+            gt_data = self._align_gt_data_to_predictions(predictions)
         self.predictions = predictions
 
         all_metrics_per_prompt = {}
@@ -116,21 +156,21 @@ class VisualTextEvaluator(TextEvaluator):
 
         if self.similarity:
             metric_dict, metric_per_question = self.similarity.evaluate(
-                self.gt_data, predictions
+                gt_data, predictions
             )
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         if self.divergency:
             metric_dict, metric_per_question = self.divergency.evaluate(
-                self.gt_data, predictions
+                gt_data, predictions
             )
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         self.last_cmp = all_metrics_per_prompt
         self.last_cmp["prompts"] = predictions["prompts"].values
-        self.last_cmp["source_model"] = self.gt_data["answers"].values
+        self.last_cmp["source_model"] = gt_data["answers"].values
         self.last_cmp["optimized_model"] = predictions["answers"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
         self.last_cmp.rename(columns={"prompts": "prompt"}, inplace=True)
