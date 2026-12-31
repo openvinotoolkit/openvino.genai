@@ -67,13 +67,13 @@ def retry_request(func, retries=5):
 def load_prompts_dataset(file_name : str) -> dict[str, list[str]]:
     TESTS_ROOT = Path('tests/python_tests')
     file_path = TESTS_ROOT / 'data' / file_name
-    with open(file_path, 'r') as f:
+    with open(file_path, "r", encoding="utf-8") as f:
         return {"prompts": [s for s in f]}
 
 def load_samsum_dataset(file_name : str) -> dict[str, list[str]]:
     import json
     retval = {"prompts": []}
-    with open(file_name, 'r') as json_file:
+    with open(file_name, "r", encoding="utf-8") as json_file:
         json_list = list(json_file)
         for json_str in json_list:
             result = json.loads(json_str)
