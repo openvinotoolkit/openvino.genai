@@ -2217,6 +2217,15 @@ public:
         auto& block_table = m_block_table[seq_id];
         size_t effective_num_layers = block_table.size();
         size_t num_allocated_blocks = block_table[0].size();
+        if (m_enable_prefix_caching && !m_restore_latest_prefix_block_only) {
+            // Prefix matching starts at block 0, so deeper blocks must look older to be evicted first.
+            const auto released_at = std::chrono::steady_clock::now();
+            for (auto& layer_blocks : block_table) {
+                for (size_t position = 0; position < num_allocated_blocks; ++position) {
+                    layer_blocks[position]->set_timestamp(released_at - std::chrono::steady_clock::duration(position));
+                }
+            }
+        }
         const auto restored = m_prefix_restore_releases.find(seq_id);
         if (restored != m_prefix_restore_releases.end()) {
             bool unchanged = restored->second.size() == num_allocated_blocks;
