@@ -87,3 +87,23 @@ def test_genai_gen_image_uses_model_adapter_config():
     genai_gen_image(FakeModel(), "prompt", 4)
 
     assert calls[0][1]["adapters"] is FakeModel.adapter_config
+
+
+@pytest.mark.parametrize(
+    "module_name, cls_name",
+    [
+        ("im2im_evaluator", "Image2ImageEvaluator"),
+        ("inpaint_evaluator", "InpaintingEvaluator"),
+    ],
+)
+def test_image_evaluators_reject_list_test_data(monkeypatch, tmp_path, module_name, cls_name):
+    import importlib
+
+    module = importlib.import_module(f"whowhatbench.{module_name}")
+    monkeypatch.setattr(module, "ImageSimilarity", lambda _: None)
+    gt_path = tmp_path / "gt.csv"
+    gt_path.write_text("prompts,images\n1,a.png\n")
+
+    evaluator = getattr(module, cls_name)(gt_data=str(gt_path), test_data=["a prompt"])
+    with pytest.raises(ValueError, match="test_data must be"):
+        evaluator._generate_data(None, lambda *a, **k: None, image_dir=str(tmp_path / "out"))
