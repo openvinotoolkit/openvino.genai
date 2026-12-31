@@ -25,6 +25,7 @@ import importlib.metadata
 import pyarrow.parquet as pq
 
 from pathlib import Path
+from PIL import Image
 from transformers import set_seed, PreTrainedTokenizer
 from contextlib import contextmanager
 from datasets.packaged_modules.parquet.parquet import Parquet
@@ -704,6 +705,119 @@ def load_reranking_csv(dataset_path):
 
     logger.info("Reranking dataset loaded from %s: count=%d", dataset_path, len(df))
     return {"query": [str(query) for query in df["query"]], "passages": passages}
+
+
+def load_inpainting_dataset(args):
+    """Load prompts, source images, and masks for image-inpainting evaluation."""
+    if args.dataset is None:
+        return None
+
+    path, separator, name = args.dataset.partition(",")
+    candidate_path = Path(path).expanduser()
+    suffix = candidate_path.suffix.lower()
+    if not separator and suffix in (".csv", ".json", ".jsonl"):
+        if not candidate_path.is_file():
+            raise FileNotFoundError(f"Local dataset file not found: '{candidate_path}'")
+        data = datasets.load_dataset(
+            "csv" if suffix == ".csv" else "json",
+            data_files=str(candidate_path),
+            split=args.split or "train",
+        )
+        base_dir = candidate_path.resolve().parent
+    else:
+        data = datasets.load_dataset(path=path, name=name or None, split=args.split or "validation")
+        base_dir = None
+
+    column_names = list(data.column_names)
+    image_field = mask_field = None
+    if args.dataset_field:
+        fields = [part.strip() for part in args.dataset_field.split(",")]
+        if len(fields) not in (1, 3) or any(not field for field in fields):
+            raise ValueError(
+                f"Invalid --dataset-field '{args.dataset_field}' for image-inpainting: "
+                "expected 1 field ('prompt') or 3 comma-separated fields ('prompt,image,mask')."
+            )
+        prompt_field = fields[0]
+        if len(fields) == 3:
+            image_field, mask_field = fields[1], fields[2]
+        missing = [f for f in (prompt_field, image_field, mask_field) if f and f not in column_names]
+        if missing:
+            raise ValueError(
+                f"Inpainting dataset '{args.dataset}' is missing requested field(s) {missing}, "
+                f"got columns: {column_names}."
+            )
+    else:
+        prompt_field = next(
+            (f for f in ("prompts", "prompt", "text", "inpaint_caption", "caption") if f in column_names),
+            None,
+        )
+        if prompt_field is None:
+            raise ValueError(
+                f"Inpainting dataset '{args.dataset}' must contain a prompt column "
+                f"('prompts', 'prompt', 'text', 'inpaint_caption', or 'caption'), got columns: {column_names}. "
+                "Use --dataset-field to specify the prompt column."
+            )
+
+    if image_field is None:
+        image_field = next((f for f in ("images", "image", "source_image", "coco_image") if f in column_names), None)
+        if image_field is None:
+            raise ValueError(
+                f"Inpainting dataset '{args.dataset}' must contain an image column "
+                f"('images', 'image', 'source_image', or 'coco_image'), got columns: {column_names}. "
+                "Use --dataset-field 'prompt,image,mask' to specify custom columns."
+            )
+
+    if mask_field is None:
+        mask_field = next((f for f in ("masks", "mask", "mask_image") if f in column_names), None)
+        if mask_field is None:
+            raise ValueError(
+                f"Inpainting dataset '{args.dataset}' must contain a mask column "
+                f"('masks', 'mask', or 'mask_image'), got columns: {column_names}. "
+                "Use --dataset-field 'prompt,image,mask' to specify custom columns."
+            )
+
+    if len(data) == 0:
+        raise ValueError(f"Inpainting dataset '{args.dataset}' contains no records.")
+    if args.num_samples is not None:
+        data = data.select(range(min(args.num_samples, len(data))))
+
+    def _resolve_image(value, field, row_idx):
+        if isinstance(value, Image.Image):
+            return load_image(value)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"Row {row_idx} of '{args.dataset}': field '{field}' must be an image or non-empty path, got {value!r}."
+            )
+        raw = value.strip()
+        if raw.startswith(("http://", "https://")):
+            return load_image(raw)
+        media_path = Path(raw).expanduser()
+        if base_dir is not None and not media_path.is_absolute():
+            media_path = base_dir / media_path
+        if not media_path.is_file():
+            raise FileNotFoundError(f"Inpainting '{field}' file not found at row {row_idx}: '{media_path}'")
+        return load_image(str(media_path))
+
+    prompts, images, masks = [], [], []
+    for idx, row in enumerate(data, start=1):
+        prompt = row[prompt_field]
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(
+                f"Row {idx} of '{args.dataset}': field '{prompt_field}' must be a non-empty string, got {prompt!r}."
+            )
+        prompts.append(prompt)
+        images.append(_resolve_image(row[image_field], image_field, idx))
+        masks.append(_resolve_image(row[mask_field], mask_field, idx))
+
+    logger.info(
+        "Inpainting dataset loaded from %s: prompt=%s, image=%s, mask=%s, count=%d",
+        args.dataset,
+        prompt_field,
+        image_field,
+        mask_field,
+        len(prompts),
+    )
+    return {"prompts": prompts, "images": images, "masks": masks}
 
 
 def patch_transformers_gguf_support():

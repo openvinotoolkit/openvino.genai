@@ -24,6 +24,7 @@ from whowhatbench.chat_visualtext_evaluator import VisualTextChatInput
 from whowhatbench.utils import (
     get_json_config,
     load_audio_dataset,
+    load_inpainting_dataset,
     load_reranking_csv,
     load_video_prompts,
     read_json_dataset,
@@ -655,7 +656,7 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
-    if args.dataset_field is None and args.model_type != "speech-recognition":
+    if args.dataset_field is None and args.model_type not in ("speech-recognition", "image-inpainting"):
         args.dataset_field = "text"
 
     if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
@@ -1565,7 +1566,7 @@ def create_evaluator(base_model, args):
             return EvaluatorCLS(
                 base_model=base_model,
                 gt_data=args.gt_data,
-                test_data=get_prompts(),
+                test_data=load_inpainting_dataset(args),
                 num_samples=args.num_samples,
                 num_inference_steps=args.num_inference_steps,
                 gen_image_fn=genai_gen_inpainting if args.genai else None,
