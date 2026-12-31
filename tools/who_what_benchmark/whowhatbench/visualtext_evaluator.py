@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-import re
 
 import pandas as pd
 import yaml
@@ -13,7 +12,7 @@ from typing import Literal, Any, Union
 from importlib.resources import files
 
 from .registry import register_evaluator
-from .text_evaluator import TextEvaluator, PROMPTS_FILE, LONG_PROMPTS_FILE
+from .text_evaluator import TextEvaluator, PROMPTS_FILE, LONG_PROMPTS_FILE, PROMPT_FILE_PATH_PATTERN
 from .utils import (
     OMNI_MODEL_TYPES,
     get_ignore_parameters_flag,
@@ -27,8 +26,6 @@ from .inputs_preprocessors import MODEL_TYPE_TO_CLS_MAPPING
 
 DEF_VIDEO_FRAMES_AMOUNT = 10
 DEF_VIDEO_FRAMES_AMOUNT_GEMMA4 = 32
-# Path produced by ArtifactsManager.store() for prompts stored as MetricStorageKind.TEXT_FILE
-PROMPT_FILE_PATH_PATTERN = re.compile(r"(?:^|[/\\])sample_(\d{5,})[/\\]prompts_\d+\.txt\Z")
 
 
 @register_evaluator("visual-text", "visual-video-text", "visual-text-only")
