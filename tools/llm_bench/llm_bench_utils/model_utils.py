@@ -4,6 +4,7 @@
 import os
 import io
 import json
+import platform
 import torch
 import librosa
 import numpy as np
@@ -163,6 +164,20 @@ def resolve_model_dir(model_path: str | Path) -> Path:
         # The IR file sits in the model directory (openvino_model.xml next to config.json).
         return p.parent
     return p
+
+
+def is_pa_supported():
+    # same rule as is_paged_attention_available() in src/cpp/src/utils.cpp
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return True
+    if machine in ("aarch64", "arm64") and platform.system() == "Linux":
+        try:
+            with open("/proc/cpuinfo") as f:
+                return any(line.startswith("Features") and "sve" in line.split() for line in f)
+        except OSError:
+            return False
+    return False
 
 
 def set_default_param_for_ov_config(ov_config):
@@ -359,7 +374,10 @@ def analyze_args(args):
     if model_framework == "ov":
         set_default_param_for_ov_config(model_args["config"])
         if "ATTENTION_BACKEND" not in model_args["config"] and not optimum and args.device.upper() != "NPU":
-            if use_case.task in ["text_gen", "text_gen_chat", "visual_text_gen", "visual_text_gen_chat"]:
+            if (
+                use_case.task in ["text_gen", "text_gen_chat", "visual_text_gen", "visual_text_gen_chat"]
+                and is_pa_supported()
+            ):
                 model_args["config"]["ATTENTION_BACKEND"] = PA_ATTENTION_BACKEND
         log.info(f"OV Config={model_args['config']}")
     elif model_framework == 'pt':
