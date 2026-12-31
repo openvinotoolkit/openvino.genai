@@ -427,7 +427,9 @@ def analyze_args(args):
 
 
 def get_config(config):
-    if Path(config).is_file():
+    # os.path.isfile() returns False for a JSON string longer than the file name limit,
+    # Path.is_file() raises OSError before Python 3.14
+    if os.path.isfile(config):
         with open(config, 'r') as f:
             try:
                 ov_config = json.load(f)
