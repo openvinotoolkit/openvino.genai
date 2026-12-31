@@ -21,10 +21,11 @@ public:
 class InputsEmbedderQwen4 : public InputsEmbedderQwen3_5 {
 public:
     InputsEmbedderQwen4(const VLMConfig& vlm_config,
-                            const VLMModelSource& source,
-                            const Tokenizer& tokenizer,
-                            const std::string& device,
-                            const ov::AnyMap device_config);
+                        const VLMModelSource& source,
+                        const Tokenizer& tokenizer,
+                        const std::string& device,
+                        const ov::AnyMap device_config,
+                        const std::optional<AdapterConfig>& adapters);
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 

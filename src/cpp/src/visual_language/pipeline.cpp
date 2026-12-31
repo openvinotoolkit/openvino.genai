@@ -222,10 +222,6 @@ private:
 
         auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
         auto& properties_copy = filtered_properties.fork();
-        if (m_generation_config.adapters) {
-            // Forward the adapters to InputsEmbedder sub-models before the language model prefix is set below.
-            properties_copy[utils::FORWARDED_ADAPTERS_PROPERTY] = *m_generation_config.adapters;
-        }
         auto kv_pos = ov::genai::utils::get_kv_axes_pos(language_model);
 
         // In case user provided properties per-device
@@ -238,8 +234,6 @@ private:
         //     MODEL_PROPERTIES: { "language_model": {...}, "vision_embeddings": {...} }
         // }
         auto lm_properties = utils::get_model_properties(properties_copy, "language_model", device);
-        // Adapters addressed to the language model role, resolved the same way continuous batching does.
-        update_adapters_from_properties(lm_properties, m_generation_config.adapters);
         lm_properties.erase(AdaptersProperty::name());
 
         auto device_properties = utils::pop_or_default<ov::AnyMap>(
@@ -253,7 +247,8 @@ private:
         if (!device_properties.empty()) {
             properties_copy[ov::device::properties.name()] = device_properties;
         }
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy);
+        m_inputs_embedder =
+            std::make_shared<InputsEmbedder>(models_dir, embedder_device, properties_copy, m_generation_config.adapters);
 
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix("base_model.model.");
@@ -314,16 +309,16 @@ private:
 
         auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
         auto& properties_copy = filtered_properties.fork();
-        if (m_generation_config.adapters) {
-            // Forward the adapters to InputsEmbedder sub-models before the language model prefix is set below.
-            properties_copy[utils::FORWARDED_ADAPTERS_PROPERTY] = *m_generation_config.adapters;
-        }
 
         auto lm_properties = utils::get_model_properties(properties_copy, "language_model", device);
-        update_adapters_from_properties(lm_properties, m_generation_config.adapters);
         lm_properties.erase(AdaptersProperty::name());
 
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, config_dir_path, device, properties_copy);
+        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_map,
+                                                             tokenizer,
+                                                             config_dir_path,
+                                                             device,
+                                                             properties_copy,
+                                                             m_generation_config.adapters);
 
         m_tokenizer = m_inputs_embedder->get_tokenizer();
         m_embedding = m_inputs_embedder->get_embedding_model();
@@ -363,8 +358,6 @@ public:
         const auto kv_pos = utils::get_kv_axes_pos(language_model);
         auto filtered_properties = extract_adapters_from_properties(properties, &m_generation_config.adapters);
         auto lm_properties = utils::get_model_properties(*filtered_properties, "language_model", device);
-        update_adapters_from_properties(lm_properties, m_generation_config.adapters);
-        lm_properties.erase(AdaptersProperty::name());
         if (m_generation_config.adapters) {
             m_generation_config.adapters->set_tensor_name_prefix(
                 m_generation_config.adapters->get_tensor_name_prefix().value_or("base_model.model."));
@@ -390,7 +383,7 @@ public:
             get_vlm_scheduler_config(user_properties, utils::has_input(language_model, "token_type_ids"));
         const auto scheduled = utils::extract_scheduler_config(properties, default_scheduler);
         const auto& plugin_properties = scheduled.first;
-        auto embedder_properties = forward_adapters_to_submodels(plugin_properties, std::nullopt);
+        ov::AnyMap embedder_properties = plugin_properties;
         embedder_properties.erase(ov::genai::prompt_lookup.name());
         auto embedder = std::make_shared<InputsEmbedder>(model_source, tokenizer, device, embedder_properties);
         const auto paged = [&]() {

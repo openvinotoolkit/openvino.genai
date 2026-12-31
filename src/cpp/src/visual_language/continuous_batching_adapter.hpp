@@ -38,8 +38,7 @@ public:
         if (prompt_lookup_enabled) {
             // TODO(CVS-201701): Apply this Prompt Lookup + LoRA config handling to the other constructors.
             auto effective_config = generation_config;
-            update_adapters_from_properties(utils::get_model_properties(backend_properties, "language_model", device),
-                                            effective_config.adapters);
+            update_adapters_from_properties(backend_properties, effective_config.adapters);
             if (effective_config.adapters)
                 effective_config.adapters->set_tensor_name_prefix("base_model.model.");
             m_impl.m_impl = std::make_shared<ContinuousBatchingPipeline::PromptLookupImpl>(language_model,

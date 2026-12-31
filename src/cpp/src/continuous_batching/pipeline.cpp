@@ -106,7 +106,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline( const std::filesystem::p
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
+                                                    properties_without_draft_model);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -174,7 +174,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(const std::shared_ptr<ov:
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model));
+                                                    properties_without_draft_model);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -245,7 +245,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder;
     if (std::filesystem::exists(models_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(models_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model_without_gguf));
+                                                    properties_without_draft_model_without_gguf);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -299,6 +299,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     auto dflash_rt_info = utils::dflash::extract_dflash_info_from_config(draft_model_descr.properties);
     auto eagle_rt_info = utils::eagle3::extract_eagle3_info_from_config(draft_model_descr.properties, model_config_dir_path);
     auto mtp_rt_info = utils::mtp::extract_mtp_info_from_config(draft_model_descr.properties);
+    utils::validate_vlm_model_properties(properties_without_draft_model);
     auto properties_without_draft_model_without_gguf = gguf_utils::extract_gguf_properties(properties_without_draft_model).rest;
     if (!model_config_dir_path.empty()) {
         properties_without_draft_model_without_gguf[ov::cache_model_path.name()] = model_config_dir_path;
@@ -307,7 +308,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     std::shared_ptr<InputsEmbedder> embedder;
     if (!model_config_dir_path.empty() && std::filesystem::exists(model_config_dir_path / "openvino_text_embeddings_model.xml")) {
         embedder = std::make_shared<InputsEmbedder>(model_config_dir_path, tokenizer, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                    properties_without_draft_model, generation_config.adapters);
     }
 
     utils::print_scheduler_config_info(scheduler_config);
@@ -366,7 +367,7 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                        properties_without_draft_model, generation_config.adapters);
         }
     }
 
@@ -434,14 +435,14 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
         auto path = *embedder_config_dir_path;
         embedder =
             std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                            forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                            properties_without_draft_model, generation_config.adapters);
     }
     else if (rt_info.find("__weights_path") != rt_info.end()) {
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                        properties_without_draft_model, generation_config.adapters);
         }
     }
 
@@ -503,14 +504,14 @@ ContinuousBatchingPipeline::ContinuousBatchingPipeline(
     if (embedder_config_dir_path.has_value()) {
         auto path = *embedder_config_dir_path;
         embedder = std::make_shared<InputsEmbedder>(models_map, tokenizer, path, device,
-                                                    forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                    properties_without_draft_model, generation_config.adapters);
     }
     else if (rt_info.find("__weights_path") != rt_info.end()) {
         std::string weights_path = rt_info.at("__weights_path").as<std::string>();
         directory = std::filesystem::path(weights_path).parent_path();
         if (std::filesystem::exists(directory / "openvino_text_embeddings_model.xml")) {
             embedder = std::make_shared<InputsEmbedder>(directory, tokenizer, device,
-                                                        forward_adapters_to_submodels(properties_without_draft_model, generation_config.adapters));
+                                                        properties_without_draft_model, generation_config.adapters);
         }
     }
 

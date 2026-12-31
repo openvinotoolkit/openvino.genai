@@ -1290,8 +1290,7 @@ def test_gguf_vlm_language_properties(tiny_gguf_vlm_model, option):
 
 
 @pytest.mark.parametrize("prompt_lookup", [False, True])
-@pytest.mark.parametrize("top_level", ["absent", "empty", "active"])
-def test_gguf_vlm_language_adapter_overlay(tiny_gguf_vlm_model, tmp_path, prompt_lookup, top_level):
+def test_gguf_vlm_language_adapter(tiny_gguf_vlm_model, tmp_path, prompt_lookup):
     from safetensors.numpy import save_file
 
     language, projector = tiny_gguf_vlm_model
@@ -1322,14 +1321,9 @@ def test_gguf_vlm_language_adapter_overlay(tiny_gguf_vlm_model, tmp_path, prompt
     }
     baseline = genai.VLMPipeline(language, "CPU", **properties)
     active = genai.VLMPipeline(language, "CPU", adapters=adapter, **properties)
-    role_adapter = empty_adapter if top_level == "active" else adapter
-    if top_level != "absent":
-        properties["adapters"] = adapter if top_level == "active" else empty_adapter
-    properties["MODEL_PROPERTIES"] = {"language_model": {"adapters": role_adapter}}
-    pipe = genai.VLMPipeline(language, "CPU", **properties)
-    defaults = pipe.get_generation_config()
+    defaults = active.get_generation_config()
     assert defaults.adapters is not None
-    assert len(defaults.adapters.get_adapters()) == (0 if top_level == "active" else 1)
+    assert len(defaults.adapters.get_adapters()) == 1
 
     image = ov.Tensor(np.zeros((1, 48, 64, 3), dtype=np.uint8))
     config = {"max_new_tokens": 4, "do_sample": False, "ignore_eos": True}
@@ -1338,12 +1332,12 @@ def test_gguf_vlm_language_adapter_overlay(tiny_gguf_vlm_model, tmp_path, prompt
     without_adapter = baseline.generate("Describe.", images=[image], **config).texts
     with_adapter = active.generate("Describe.", images=[image], **config).texts
     assert with_adapter != without_adapter
-    assert pipe.generate("Describe.", images=[image], **config).texts == (
-        without_adapter if top_level == "active" else with_adapter
-    )
-    if top_level != "active":
-        assert pipe.generate("Describe.", images=[image], adapters=empty_adapter, **config).texts == without_adapter
-        assert pipe.generate("Describe.", images=[image], **config).texts == with_adapter
+    assert active.generate("Describe.", images=[image], adapters=empty_adapter, **config).texts == without_adapter
+    assert active.generate("Describe.", images=[image], **config).texts == with_adapter
+
+    properties["MODEL_PROPERTIES"] = {"language_model": {"adapters": adapter}}
+    with pytest.raises(RuntimeError, match="LoRA adapters can't be set for a single model role"):
+        genai.VLMPipeline(language, "CPU", **properties)
 
 
 def test_gguf_vlm_gemma3_chat_cache_after_cancel(tiny_gguf_vlm_model, tmp_path):

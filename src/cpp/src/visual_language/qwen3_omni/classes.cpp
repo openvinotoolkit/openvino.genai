@@ -455,8 +455,9 @@ InputsEmbedderQwen3Omni::InputsEmbedderQwen3Omni(const VLMConfig& vlm_config,
                                                  const VLMModelSource& source,
                                                  const Tokenizer& tokenizer,
                                                  const std::string& device,
-                                                 const ov::AnyMap device_config)
-    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config),
+                                                 const ov::AnyMap device_config,
+                                                 const std::optional<AdapterConfig>& adapters)
+    : InputsEmbedderQwen3VL(vlm_config, source, tokenizer, device, device_config, adapters),
       m_audio_token_id(vlm_config.audio_token_id),
       m_tokenizer_encodes_audio_pad(encodes_audio_pad_as_single_token(m_tokenizer, m_audio_token_id)) {
     // Audio encoder is optional — check is_available() / has_audio_encoder() before encoding

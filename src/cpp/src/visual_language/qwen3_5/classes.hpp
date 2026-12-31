@@ -23,7 +23,8 @@ public:
                           const VLMModelSource& source,
                           const Tokenizer& tokenizer,
                           const std::string& device,
-                          const ov::AnyMap device_config);
+                          const ov::AnyMap device_config,
+                          const std::optional<AdapterConfig>& adapters);
 
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const override;
 

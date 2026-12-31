@@ -37,6 +37,7 @@
 #include "visual_language/lfm3_vl/classes.hpp"
 
 #include "continuous_batching/timer.hpp"
+#include "lora/helper.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -319,26 +320,34 @@ const std::set<int64_t>& InputsEmbedder::IInputsEmbedder::get_suppressed_token_i
 
 InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
                                const std::string& device,
-                               const ov::AnyMap device_config) :
-    InputsEmbedder(model_dir, Tokenizer(model_dir, device_config), device, device_config) {}
+                               const ov::AnyMap device_config,
+                               const std::optional<AdapterConfig>& adapters) :
+    InputsEmbedder(model_dir, [&] {
+        validate_no_nested_adapters(device_config);
+        return Tokenizer(model_dir, device_config);
+    }(), device, device_config, adapters) {}
 
 InputsEmbedder::InputsEmbedder(const std::filesystem::path& model_dir,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap device_config)
-    : InputsEmbedder(VLMDirectoryModelSource(model_dir), tokenizer, device, device_config) {}
+                               const ov::AnyMap device_config,
+                               const std::optional<AdapterConfig>& adapters)
+    : InputsEmbedder(VLMDirectoryModelSource(model_dir), tokenizer, device, device_config, adapters) {}
 
 InputsEmbedder::InputsEmbedder(const ModelsMap& models_map,
                                const Tokenizer& tokenizer,
                                const std::filesystem::path& config_dir_path,
                                const std::string& device,
-                               const ov::AnyMap device_config)
-    : InputsEmbedder(VLMModelsMapSource(models_map, config_dir_path), tokenizer, device, device_config) {}
+                               const ov::AnyMap device_config,
+                               const std::optional<AdapterConfig>& adapters)
+    : InputsEmbedder(VLMModelsMapSource(models_map, config_dir_path), tokenizer, device, device_config, adapters) {}
 
 InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
                                const Tokenizer& tokenizer,
                                const std::string& device,
-                               const ov::AnyMap device_config) {
+                               const ov::AnyMap properties,
+                               std::optional<AdapterConfig> adapters) {
+    const auto device_config = split_adapters_from_properties(properties, adapters);
     auto vlm_config = utils::from_config_json_if_exists<VLMConfig>(source.get_config_dir(), "config.json");
 
     if (vlm_config.model_type == VLMModelType::MINICPM) {
@@ -367,21 +376,21 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
     } else if (vlm_config.model_type == VLMModelType::PHI4MM) {
         m_impl = std::make_shared<InputsEmbedderPhi4MM>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2VL>(vlm_config, source, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN2_5_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen2_5_VL>(vlm_config, source, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_VL) {
-        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3VL>(vlm_config, source, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_5 || vlm_config.model_type == VLMModelType::QWEN3_5_MOE) {
-        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3_5>(vlm_config, source, tokenizer, device, device_config, adapters);
     } else if (
         vlm_config.model_type == VLMModelType::QWEN4 ||
         vlm_config.model_type == VLMModelType::QWEN4_EXP ||
         vlm_config.model_type == VLMModelType::QWEN4_MOE
     ) {
-        m_impl = std::make_shared<InputsEmbedderQwen4>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen4>(vlm_config, source, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_OMNI) {
-        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config);
+        m_impl = std::make_shared<InputsEmbedderQwen3Omni>(vlm_config, source, tokenizer, device, device_config, adapters);
     } else if (vlm_config.model_type == VLMModelType::QWEN3_ASR) {
         m_impl = std::make_shared<InputsEmbedderQwen3ASR>(vlm_config, source, tokenizer, device, device_config);
     } else if (vlm_config.model_type == VLMModelType::GEMMA3) {
@@ -406,6 +415,8 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
     } else {
         OPENVINO_THROW("Unsupported model type in VLM InputsEmbedder class. Please, create feature request on new model support");
     }
+
+    validate_vlm_lora_targets(adapters);
 }
 
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings, const std::vector<size_t>& image_sequence) {
@@ -518,6 +529,7 @@ EmbeddingsModel::Ptr InputsEmbedder::get_embedding_model() const {
 }
 
 void InputsEmbedder::set_adapters(const std::optional<AdapterConfig>& adapters) {
+    validate_vlm_lora_targets(adapters);
     m_impl->set_adapters(adapters);
 }
 

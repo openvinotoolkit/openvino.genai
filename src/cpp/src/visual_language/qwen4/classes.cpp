@@ -40,8 +40,9 @@ InputsEmbedderQwen4::InputsEmbedderQwen4(
     const VLMModelSource& source,
     const Tokenizer& tokenizer,
     const std::string& device,
-    const ov::AnyMap device_config
-) : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config) {
+    const ov::AnyMap device_config,
+    const std::optional<AdapterConfig>& adapters
+) : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config, adapters) {
     set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
 
     m_has_ngram_embeddings = source.has_model("ngram_embeddings");

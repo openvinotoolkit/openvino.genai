@@ -99,6 +99,25 @@ See [Supported Models](/docs/supported-models/) for the list of models that supp
     </TabItemCpp>
 </LanguageTabs>
 
+### Using Adapters with VLMPipeline
+
+Pass `adapters` to `VLMPipeline` as a top-level property, in the constructor or in `generate()`. Setting `adapters` for a single model role in `MODEL_PROPERTIES` or for a single device in `DEVICE_PROPERTIES` isn't supported and raises an error. The pipeline applies each adapter tensor to the model component it targets.
+
+<LanguageTabs>
+    <TabItemPython>
+        ```python
+        pipe = ov_genai.VLMPipeline(model_path, "CPU", adapters=adapter_config)
+        ```
+    </TabItemPython>
+    <TabItemCpp>
+        ```cpp
+        #include "openvino/genai/visual_language/pipeline.hpp"
+
+        ov::genai::VLMPipeline pipe(model_path, "CPU", ov::genai::adapters(adapter_config));
+        ```
+    </TabItemCpp>
+</LanguageTabs>
+
 ## LoRA Adapters Sources
 
 1. **Hugging Face:** Browse adapters for various models at [huggingface.co/models](https://huggingface.co/models?other=lora) using "LoRA" filter.

@@ -355,8 +355,9 @@ InputsEmbedderQwen3VL::InputsEmbedderQwen3VL(const VLMConfig& vlm_config,
                                              const VLMModelSource& source,
                                              const Tokenizer& tokenizer,
                                              const std::string& device,
-                                             const ov::AnyMap device_config)
-    : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config),
+                                             const ov::AnyMap device_config,
+                                             const std::optional<AdapterConfig>& adapters)
+    : InputsEmbedderQwen2VL(vlm_config, source, tokenizer, device, device_config, adapters),
       m_use_patched_pos_model(!is_cpp_pos_embeds_fallback_requested()) {
     auto pos_model = source.read_model("vision_embeddings_pos");
     if (m_use_patched_pos_model) {
@@ -581,7 +582,7 @@ std::pair<ov::Tensor, ov::Tensor> InputsEmbedderQwen3VL::run_video_image_embeddi
 
     CircularBufferQueueElementGuard<ov::InferRequest> infer_request_guard(m_ireq_queue_vision_embeddings_merger.get());
     ov::InferRequest& vision_embeddings_merger = infer_request_guard.get();
-    apply_vision_adapters(vision_embeddings_merger);
+    m_vision_lora.apply(vision_embeddings_merger);
 
     vision_embeddings_merger.set_tensor("hidden_states", concatenated_embeds);
 
