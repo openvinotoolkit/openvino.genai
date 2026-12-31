@@ -85,6 +85,13 @@ public:
         bool normalize = true;
 
         /**
+         * @brief Number of leading embedding dimensions to keep (Matryoshka truncation).
+         * Applied after pooling and before L2 normalization, so truncated embeddings are re-normalized.
+         * Should be greater than 0 and not exceed the model hidden size.
+         */
+        std::optional<size_t> matryoshka_size;
+
+        /**
          * @brief Instruction to use for embedding a query
          */
         std::optional<std::string> query_instruction;
@@ -202,6 +209,11 @@ private:
  * @brief If 'true', L2 normalization applied to embeddings
  */
 static constexpr ov::Property<bool> normalize{"normalize"};
+
+/**
+ * @brief Number of leading embedding dimensions to keep (Matryoshka truncation)
+ */
+static constexpr ov::Property<size_t> matryoshka_size{"matryoshka_size"};
 
 /**
  * @brief Pooling strategy applied to model output tensor

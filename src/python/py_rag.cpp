@@ -42,6 +42,9 @@ Attributes:
         Pooling strategy applied to the model output tensor. Defaults to PoolingType.CLS.
     normalize (bool, optional):
         If True, L2 normalization is applied to embeddings. Defaults to True.
+    matryoshka_size (int, optional):
+        Number of leading embedding dimensions to keep (Matryoshka truncation).
+        Applied after pooling and before normalization. Should not exceed the model hidden size.
     query_instruction (str, optional):
         Instruction to use for embedding a query.
     embed_instruction (str, optional):
@@ -228,6 +231,7 @@ void init_rag_pipelines(py::module_& m) {
         .def_readwrite("batch_size", &TextEmbeddingPipeline::Config::batch_size)
         .def_readwrite("pooling_type", &TextEmbeddingPipeline::Config::pooling_type)
         .def_readwrite("normalize", &TextEmbeddingPipeline::Config::normalize)
+        .def_readwrite("matryoshka_size", &TextEmbeddingPipeline::Config::matryoshka_size)
         .def_readwrite("query_instruction", &TextEmbeddingPipeline::Config::query_instruction)
         .def_readwrite("embed_instruction", &TextEmbeddingPipeline::Config::embed_instruction)
         .def_readwrite("padding_side", &TextEmbeddingPipeline::Config::padding_side);

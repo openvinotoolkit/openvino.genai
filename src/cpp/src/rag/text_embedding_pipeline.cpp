@@ -51,6 +51,7 @@ TextEmbeddingPipeline::Config::Config(const ov::AnyMap& properties) {
     read_anymap_param(properties, ov::genai::batch_size.name(), batch_size);
     read_anymap_param(properties, ov::genai::pooling_type.name(), pooling_type);
     read_anymap_param(properties, ov::genai::normalize.name(), normalize);
+    read_anymap_param(properties, ov::genai::matryoshka_size.name(), matryoshka_size);
     read_anymap_param(properties, ov::genai::embed_instruction.name(), embed_instruction);
     read_anymap_param(properties, ov::genai::query_instruction.name(), query_instruction);
     read_anymap_param(properties, ov::genai::padding_side.name(), padding_side);
@@ -63,6 +64,10 @@ void TextEmbeddingPipeline::Config::validate() const {
 
     if (batch_size.has_value()) {
         OPENVINO_ASSERT(batch_size.value() > 0, "batch_size should be greater than 0");
+    }
+
+    if (matryoshka_size.has_value()) {
+        OPENVINO_ASSERT(matryoshka_size.value() > 0, "matryoshka_size should be greater than 0");
     }
 }
 
