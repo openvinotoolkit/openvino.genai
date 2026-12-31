@@ -280,11 +280,11 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
                 };
                 if (py::isinstance<py::str>(it)) {
                     check_type(PY_TYPE::STR);
-                } else if (py::isinstance<py::int_>(it)) {
+                } else if (py::isinstance<py::int_>(it) || py::isinstance(it, numpy.attr("integer"))) {
                     check_type(PY_TYPE::INT);
-                } else if (py::isinstance<py::float_>(it)) {
+                } else if (py::isinstance<py::float_>(it) || py::isinstance(it, numpy.attr("floating"))) {
                     check_type(PY_TYPE::FLOAT);
-                } else if (py::isinstance<py::bool_>(it)) {
+                } else if (py::isinstance<py::bool_>(it) || py::isinstance(it, numpy.attr("bool_"))) {
                     check_type(PY_TYPE::BOOL);
                 } else if (py::isinstance<ov::PartialShape>(it)) {
                     check_type(PY_TYPE::PARTIAL_SHAPE);
@@ -374,13 +374,14 @@ ov::Any py_object_to_any(const py::object& py_obj, std::string property_name) {
                 }
                 OPENVINO_THROW("Incorrect value in \"" + property_name + "\". Mixed types in the set are not allowed.");
             };
+            // NumPy scalars are accepted as in a single value, e.g. token ids taken from a Tokenizer.encode() result.
             if (py::isinstance<py::str>(it)) {
                 check_type(PY_TYPE::STR);
-            } else if (py::isinstance<py::int_>(it)) {
+            } else if (py::isinstance<py::int_>(it) || py::isinstance(it, numpy.attr("integer"))) {
                 check_type(PY_TYPE::INT);
-            } else if (py::isinstance<py::float_>(it)) {
+            } else if (py::isinstance<py::float_>(it) || py::isinstance(it, numpy.attr("floating"))) {
                 check_type(PY_TYPE::FLOAT);
-            } else if (py::isinstance<py::bool_>(it)) {
+            } else if (py::isinstance<py::bool_>(it) || py::isinstance(it, numpy.attr("bool_"))) {
                 check_type(PY_TYPE::BOOL);
             }
         }
