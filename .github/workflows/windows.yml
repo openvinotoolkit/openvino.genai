@@ -1102,7 +1102,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: 'pip'
 
       # JS pacakges uses the OpenVINO and OpenVINO GenAI libraries from the bin directory.
@@ -1131,6 +1131,95 @@ jobs:
       - name: Run npm package tests
         working-directory: ${{ env.SRC_DIR }}/src/js
         run: npm test
+
+  # Windows gate of the GenAI extension: builds the host tests, the mock extensions and the extension SDK tests, then runs
+  # the OV_EXT tests (GA-17). The tests are registered whenever ENABLE_TESTS=ON and need no reference extension library.
+  genai_extension_compile:
+    name: Extension tests (${{ matrix.build-type }})
+    strategy:
+      fail-fast: false
+      matrix:
+        build-type: [Release]
+    needs: [ openvino_download ]
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    runs-on: aks-win-8-cores-16gb-build
+    env:
+      CMAKE_GENERATOR: 'Ninja'
+      OV_INSTALL_DIR: ${{ github.workspace }}\install\ov
+      SRC_DIR: ${{ github.workspace }}\src\genai
+      BUILD_DIR: ${{ github.workspace }}\build\extension
+
+    steps:
+      - name: Clone genai
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          path: ${{ env.SRC_DIR }}
+
+      - name: Download OpenVINO package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.openvino_download.outputs.ov_artifact_name }}
+          path: ${{ env.OV_INSTALL_DIR }}
+          merge-multiple: true
+
+      - name: Download and install ninja
+        run: |
+          Invoke-WebRequest https://github.com/ninja-build/ninja/releases/download/v1.11.1/ninja-win.zip -OutFile ninja-win.zip -MaximumRetryCount 10
+          Expand-Archive -Force ninja-win.zip
+          Add-Content -Path $env:GITHUB_PATH -Value "${{ github.workspace }}/ninja-win"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # The Python OV_EXT tests (GenericPipeline, genai-cli export) need numpy next to the built bindings.
+      - name: Install numpy (Python extension tests)
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check numpy
+
+      - name: Configure Developer Command Prompt for Microsoft Visual C++
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          toolset: 14.42 # v2022
+
+      # Builds the host tests, the mock extensions and the extension SDK tests against the OpenVINO package.
+      # ENABLE_PYTHON is on: the Python OV_EXT tests run too.
+      - name: CMake Configure
+        run: |
+          & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
+          cmake -G "${{ env.CMAKE_GENERATOR }}" `
+            -DOpenVINODeveloperPackage_DIR="${{ env.OV_INSTALL_DIR }}/developer_package/cmake" `
+            -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} `
+            -DENABLE_PYTHON=ON `
+            -DENABLE_TESTS=ON `
+            -S ${{ env.SRC_DIR }} `
+            -B ${{ env.BUILD_DIR }}
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # A full build: the target list of an earlier compile gate missed some test binaries and mocks.
+      - name: CMake Build
+        shell: pwsh
+        run: |
+          & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
+          cmake --build ${{ env.BUILD_DIR }} --config ${{ matrix.build-type }} --parallel $ENV:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # --no-tests=error: a build that registered no test must not pass as a green run.
+      - name: Run OV_EXT tests
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          & "${{ env.OV_INSTALL_DIR }}/setupvars.ps1"
+          # BUILD_RPATH has no effect on Windows: the fixtures and the GenAI DLL are found through PATH.
+          $env:PATH = "${{ env.BUILD_DIR }}\genai_ext_fixtures;${{ env.BUILD_DIR }}\openvino_genai;$env:PATH"
+          ctest -L OV_EXT --no-tests=error --output-on-failure -C ${{ matrix.build-type }}
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
   # Installs WWB alone, the way a user does, so that its requirements resolve without the pins from tests/python_tests/requirements.txt (CVS-199281).
   genai_wwb_standalone_install:
@@ -1161,7 +1250,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_windows
-    needs: [smart_ci, openvino_download, prepare_test_matrices, genai_build_cpack, genai_build_wheels, genai_build_genai_wheel, genai_build_samples, genai_tests_wheel, genai_misaki_parity, genai_tools_tests, genai_samples_tests, genai_build_nodejs, genai_nodejs_tests, genai_wwb_standalone_install]
+    needs: [smart_ci, openvino_download, prepare_test_matrices, genai_build_cpack, genai_build_wheels, genai_build_genai_wheel, genai_build_samples, genai_tests_wheel, genai_misaki_parity, genai_tools_tests, genai_samples_tests, genai_build_nodejs, genai_nodejs_tests, genai_extension_compile, genai_wwb_standalone_install]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:

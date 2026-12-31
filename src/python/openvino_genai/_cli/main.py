@@ -21,6 +21,7 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from openvino_genai._cli.args import add_export_openvino_args
+from openvino_genai._cli.extension_export import export_with_extensions, strip_extension_args
 
 logger = logging.getLogger("openvino_genai._cli")
 
@@ -132,6 +133,20 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.extension:
+        # Models of the loaded GenAI extensions are converted by them, without the requirements of genai-cli below.
+        # `--extension` is explicit: export_with_extensions() exits with code 2 when no loaded extension converts the
+        # model instead of silently falling back to optimum-intel.
+        try:
+            extension_config = _read_model_config(args.model, args.cache_dir)
+        except ImportError:  # huggingface_hub is missing: the model is not a local checkpoint
+            parser.error(
+                "--extension converts a local checkpoint with the extension, but huggingface_hub is not installed: "
+                "pip install openvino-genai[export], or drop --extension"
+            )
+        exit_code = export_with_extensions(parser, args, extension_config)
+        if exit_code is not None:
+            return exit_code
     # Without the export extra, genai-cli export would fail later on a generic ModuleNotFoundError.
     if missing := _missing_export_requirements():
         parser.error(f"genai-cli export needs {', '.join(missing)}: pip install openvino-genai[export]")
@@ -142,4 +157,5 @@ def main(argv: list[str] | None = None) -> int:
 
     # Arguments after `export`, forwarded to `optimum-cli export openvino` as is.
     export_argv = argv[argv.index("export") + 1 :]
+    export_argv = strip_extension_args(export_argv)
     return _export_openvino(parser, args, argv, export_argv)

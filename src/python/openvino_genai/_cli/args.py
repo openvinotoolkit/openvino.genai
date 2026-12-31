@@ -272,6 +272,18 @@ def add_export_openvino_args(parser: ArgumentParser) -> None:
         type=json.loads,
         help="Any kwargs passed to the model forward, or used to customize the export for a given model.",
     )
+    optional_group.add_argument(
+        "--extension",
+        action="append",
+        default=None,
+        metavar="LIBRARY",
+        help=(
+            "Library of an OpenVINO / OpenVINO GenAI extension to load before exporting (repeatable; usually only the "
+            "GenAI extension is needed, it registers the OpenVINO runtime extension it links against). Models whose model "
+            "type a loaded GenAI extension converts are "
+            "converted by the extension, with the options it supports; all other models are converted by genai-cli."
+        ),
+    )
 
 
 def no_compression_parameter_provided(args) -> bool:

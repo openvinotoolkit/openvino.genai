@@ -41,7 +41,7 @@ set_target_properties(${TARGET_NAME} PROPERTIES
 )
 file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/__init__.py"
           "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/__init__.pyi"
-          "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai.pyi"
+          "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai"
      DESTINATION "${CMAKE_BINARY_DIR}/openvino_genai/")
 file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/_cli"
      DESTINATION "${CMAKE_BINARY_DIR}/openvino_genai/"
@@ -71,7 +71,9 @@ endif()
 
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/__init__.py"
               "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/__init__.pyi"
-              "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai.pyi"
+        DESTINATION python/openvino_genai
+        COMPONENT pygenai_${Python3_VERSION_MAJOR}_${Python3_VERSION_MINOR})
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai"
         DESTINATION python/openvino_genai
         COMPONENT pygenai_${Python3_VERSION_MAJOR}_${Python3_VERSION_MINOR})
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/_cli"
@@ -169,7 +171,8 @@ if(pybind11_stubgen_AVAILABLE)
     set(stub_files_location "${OpenVINOGenAI_BINARY_DIR}/src/python")
     set(init_pyi_file "${stub_files_location}/openvino_genai/__init__.pyi")
     set(generated_files ${init_pyi_file}
-                        ${stub_files_location}/openvino_genai/py_openvino_genai.pyi)
+                        ${stub_files_location}/openvino_genai/py_openvino_genai/__init__.pyi
+                        ${stub_files_location}/openvino_genai/py_openvino_genai/dev.pyi)
     set_source_files_properties(${generated_files} PROPERTIES GENERATED ON)
 
     if(COMMAND find_host_program)
@@ -186,10 +189,13 @@ if(pybind11_stubgen_AVAILABLE)
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/compare_pyi.cmake")
         set(validation_dependencies
             "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/__init__.pyi"
-            "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai.pyi")
+            "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai/__init__.pyi"
+            "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai/dev.pyi")
     else()
         set(copy_to_source_command
-            COMMAND "${CMAKE_COMMAND}" -E copy ${generated_files} "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/")
+            COMMAND "${CMAKE_COMMAND}" -E copy "${init_pyi_file}" "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/"
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory "${stub_files_location}/openvino_genai/py_openvino_genai"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/openvino_genai/py_openvino_genai")
     endif()
 
     set(os_specific_list_separator ":")
@@ -205,8 +211,9 @@ if(pybind11_stubgen_AVAILABLE)
     endif()
     set(output_file pybind11_stub_gen_completed.txt)
     add_custom_command(OUTPUT ${output_file}
-        COMMAND "${CMAKE_COMMAND}" -E rm -f "${CMAKE_BINARY_DIR}/openvino_genai/__init__.pyi"
-                                            "${CMAKE_BINARY_DIR}/openvino_genai/py_openvino_genai.pyi"
+        COMMAND "${CMAKE_COMMAND}" -E rm -rf "${CMAKE_BINARY_DIR}/openvino_genai/__init__.pyi"
+                                             "${CMAKE_BINARY_DIR}/openvino_genai/py_openvino_genai.pyi"
+                                             "${CMAKE_BINARY_DIR}/openvino_genai/py_openvino_genai"
         COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${pybind11_stubgen_pythonpath}"
                 ${pybind11_stubgen} --output-dir ${stub_files_location} openvino_genai
         COMMAND "${CMAKE_COMMAND}"
@@ -217,7 +224,9 @@ if(pybind11_stubgen_AVAILABLE)
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/remove_abi_specific_info.cmake"
         ${validation_command}
         ${copy_to_source_command}
-        COMMAND "${CMAKE_COMMAND}" -E copy ${generated_files} "${CMAKE_BINARY_DIR}/openvino_genai/"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${init_pyi_file}" "${CMAKE_BINARY_DIR}/openvino_genai/"
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory "${stub_files_location}/openvino_genai/py_openvino_genai"
+                "${CMAKE_BINARY_DIR}/openvino_genai/py_openvino_genai"
         COMMAND "${CMAKE_COMMAND}" -E touch ${output_file}
         DEPENDS
             ${python_sources}

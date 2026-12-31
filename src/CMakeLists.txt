@@ -76,6 +76,10 @@ endif()
 
 add_subdirectory(cpp)
 
+# GenAI extension SDK (SPI headers shared by the host and extension libraries)
+add_subdirectory(extension_sdk)
+target_link_libraries(openvino_genai_obj PRIVATE openvino_genai_extension_sdk)
+
 if(NOT DEFINED PY_BUILD_CMAKE_PACKAGE_NAME)
     add_subdirectory(c)
 endif()
@@ -86,4 +90,10 @@ endif()
 
 if(ENABLE_JS)
     add_subdirectory(js)
+endif()
+
+# Host tests of the extension SDK do not need the extension library: the host layer they exercise is compiled into
+# libopenvino_genai, so they are built and registered whenever tests are enabled (GA-1).
+if(ENABLE_TESTS)
+    add_subdirectory(extension_sdk/tests)
 endif()

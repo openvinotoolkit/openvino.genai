@@ -171,6 +171,7 @@ jobs:
           source ${{ env.OV_INSTALL_DIR }}/setupvars.sh
           cmake -DOpenVINODeveloperPackage_DIR=${{ env.OV_INSTALL_DIR }}/developer_package/cmake \
                 -DENABLE_PYTHON=ON \
+                -DENABLE_TESTS=ON \
                 -DCMAKE_BUILD_TYPE=${{ matrix.build-type }} \
                 -S ${{ env.SRC_DIR }} \
                 -B ${{ env.BUILD_DIR }}
@@ -181,6 +182,14 @@ jobs:
 
       - name: Show ccache stats
         run: ccache --show-stats
+
+      # Host layer tests of the GenAI extension (macOS has no extension library: no GPU runtime extension). --no-tests=error
+      # keeps a build that registered no test from passing as a green run.
+      - name: Run OV_EXT host tests
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          source ${{ env.OV_INSTALL_DIR }}/setupvars.sh
+          ctest -L OV_EXT --no-tests=error --output-on-failure -C ${{ matrix.build-type }}
 
       - name: Save ccache
         if: always() && github.event_name == 'push'
