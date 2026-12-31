@@ -103,6 +103,8 @@ export class LLMPipeline {
     type RejectFunction = (reason?: unknown) => void;
     let resolvePromise: ResolveFunction | null;
     let rejectPromise: RejectFunction | null;
+    // Error that arrived while no next() call was waiting; returned after queued chunks.
+    let pendingError: unknown = null;
 
     const callback = (
       error: Error | null,
@@ -121,7 +123,7 @@ export class LLMPipeline {
           resolvePromise = null;
           rejectPromise = null;
         } else {
-          throw error;
+          pendingError = error;
         }
       } else {
         const decodedResult = new DecodedResults(
@@ -169,6 +171,12 @@ export class LLMPipeline {
 
         if (data !== undefined) {
           return { value: data.subword, done: data.done };
+        }
+
+        if (pendingError) {
+          const error = pendingError;
+          pendingError = null;
+          throw error;
         }
 
         return new Promise((resolve: ResolveFunction, reject: RejectFunction) => {
