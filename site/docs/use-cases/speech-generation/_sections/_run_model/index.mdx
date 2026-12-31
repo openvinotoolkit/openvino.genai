@@ -143,6 +143,16 @@ python create_speaker_embedding.py
     </TabItemJS>
 </LanguageTabs>
 
+### Qwen3-TTS Attention Backends
+
+For Qwen3-TTS on CPU and GPU, `Text2SpeechPipeline` uses PagedAttention by default. Pass all texts in one synchronous
+`generate()` call to process them as a batch. The call returns one waveform per input, in input order.
+
+Set `ATTENTION_BACKEND="SDPA"` in the pipeline constructor to select the stateful backend, or set
+`ATTENTION_BACKEND="PA"` to require PagedAttention. If default PagedAttention initialization fails, the pipeline falls
+back to SDPA. Explicitly requiring PagedAttention disables that fallback. Qwen3-TTS on NPU uses SDPA and rejects
+explicit requests for PagedAttention. Qwen3-TTS PagedAttention does not support prefix caching.
+
 ### Performance Metrics
 
 `Text2SpeechPipeline` returns `Text2SpeechDecodedResults` with a `perf_metrics` field of type `SpeechGenerationPerfMetrics`, which extends [`PerfMetrics`](/docs/guides/performance-metrics).

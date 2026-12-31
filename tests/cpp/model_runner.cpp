@@ -19,7 +19,7 @@ using namespace ov::genai;
 
 namespace {
 
-std::shared_ptr<ov::Model> create_dummy_la_paging_model() {
+std::shared_ptr<ov::Model> create_dummy_la_paging_model(bool embedding_input = false) {
     ov::ParameterVector params;
 
     auto add_input = [&](const std::string& name, const ov::element::Type& type, const ov::PartialShape& pshape) {
@@ -29,6 +29,9 @@ std::shared_ptr<ov::Model> create_dummy_la_paging_model() {
     };
 
     add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    if (embedding_input) {
+        add_input("inputs_embeds", ov::element::f32, ov::PartialShape{-1, 2});
+    }
     add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
     add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
     add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
@@ -88,6 +91,28 @@ std::vector<int32_t> tensor_to_i32_vector(const ov::Tensor& tensor) {
 }
 
 }  // namespace
+
+TEST(TestModelRunnerExternalEmbeddings, forwards_prefill_without_inputs_embedder) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(create_dummy_la_paging_model(true), "CPU").create_infer_request();
+    ModelRunner runner(request, 4, 1);
+    ov::Tensor embeddings(ov::element::f32, {1, 1, 2});
+    embeddings.data<float>()[0] = 1.0f;
+    embeddings.data<float>()[1] = 2.0f;
+    ov::Tensor positions(ov::element::i64, {1, 1});
+    positions.data<int64_t>()[0] = 7;
+    auto group = std::make_shared<SequenceGroup>(0, embeddings, utils::get_greedy_config(), std::nullopt, positions);
+    group->schedule_tokens(1);
+    const auto sequence_id = group->get_running_sequences()[0]->get_id();
+    auto output = make_output_for_single_sequence(sequence_id, 1, {std::make_shared<CacheBlock>(0)});
+
+    ASSERT_NO_THROW(runner.forward({group}, output));
+    const ov::Tensor forwarded_embeddings = runner.get_infer_request().get_tensor("inputs_embeds");
+    EXPECT_EQ(forwarded_embeddings.data<const float>()[0], 1.0f);
+    EXPECT_EQ(forwarded_embeddings.data<const float>()[1], 2.0f);
+    const ov::Tensor forwarded_positions = runner.get_infer_request().get_tensor("position_ids");
+    EXPECT_EQ(forwarded_positions.data<const int64_t>()[0], 7);
+}
 
 TEST(TestModelRunnerLinearAttentionPaging, prefill_uses_read_plus_interval_write_blocks_layout) {
     ov::Core core;
