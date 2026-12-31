@@ -424,8 +424,14 @@ def run_video_generation_benchmark(model_path, framework, device, args, num_iter
     mem_consumption.update_marker("model")
 
     if args.get("static_reshape", False):
+        # reshape to the same default sizes as the ones used for generation
         input_args = collect_input_args(
-            text_list[0], args["width"], args["height"], args["num_steps"], args["num_frames"], args["frame_rate"]
+            text_list[0],
+            args["width"] or DEFAULT_WIDTH,
+            args["height"] or DEFAULT_HEIGHT,
+            args["num_steps"],
+            args["num_frames"] or DEFAULT_NUM_FRAMES,
+            args["frame_rate"],
         )
         args |= input_args
 
