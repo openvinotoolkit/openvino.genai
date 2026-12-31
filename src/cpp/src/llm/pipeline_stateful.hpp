@@ -5,7 +5,9 @@
 
 
 #include <limits>
+#include <optional>
 
+#include "gguf_utils/gguf_utils.hpp"
 #include "llm/pipeline_base.hpp"
 #include "lm_encoding.hpp"
 #include "sampling/sampler.hpp"
@@ -25,6 +27,9 @@ class StatefulLLMPipeline final : public LLMPipelineImplBase {
     bool m_is_npu = false;
     // include reflection of tokens contained in the kv cache and amount of tokens, which are needed to trim from kv cache on the next step of chat
     utils::CacheState m_cache_state;
+
+    // Split GGUF hashed n-gram lookup (Qwen4), run on CPU.
+    std::unique_ptr<gguf_utils::GGUFNgramLookup> m_ngram_lookup;
 
     void reset_state();
     void drop_cached_history();

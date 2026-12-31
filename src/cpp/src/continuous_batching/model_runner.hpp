@@ -12,6 +12,7 @@
 
 #include "visual_language/embedding_model.hpp"
 #include "visual_language/inputs_embedder.hpp"
+#include "gguf_utils/gguf_utils.hpp"
 #include "sequence_group.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/timer.hpp"
@@ -423,6 +424,27 @@ class ModelRunner {
     std::unordered_map<size_t, ov::Tensor> m_initial_hidden_states; // shape: [N, seq_len, hidden_size]
 
     std::shared_ptr<InputsEmbedder> m_inputs_embedder;
+    std::unique_ptr<gguf_utils::GGUFNgramLookup> m_token_ngram_lookup;
+
+    // Writes the n-gram history row of each scheduled token: the tokens that precede it in the sequence.
+    void _fill_token_ngram_history(int64_t* history,
+                                   const SequenceGroup::CPtr& sequence_group,
+                                   const Sequence::CPtr& sequence,
+                                   size_t first_position,
+                                   size_t num_tokens) {
+        const size_t context = m_token_ngram_lookup->context_length();
+        const size_t prompt_len = sequence_group->get_prompt_len();
+        const auto& prompt_ids = sequence_group->get_prompt_ids();
+        const auto& generated_ids = sequence->get_generated_ids();
+        const size_t start = first_position > context ? first_position - context : 0;
+        std::vector<int64_t> tokens;
+        tokens.reserve(first_position + num_tokens - start);
+        for (size_t position = start; position < first_position + num_tokens; ++position)
+            tokens.push_back(position < prompt_len ? prompt_ids[position] : generated_ids[position - prompt_len]);
+        const std::span<const int64_t> window(tokens);
+        for (size_t i = 0; i < num_tokens; ++i)
+            m_token_ngram_lookup->fill_history(window.first(first_position - start + i), history + i * context);
+    }
 
     // Cached pre-allocated tensors to avoid CPU->GPU copy
     ov::Tensor m_cached_input_ids;
@@ -551,6 +573,13 @@ public:
         m_dflash_candidate_position_offset = candidate_position_offset;
     }
 
+    // Token-input models with a split hashed n-gram lookup (GGUF Qwen4): one CPU lookup per step, each
+    // scheduled token a row with the preceding tokens of its sequence as history.
+    void set_token_ngram_model(const std::shared_ptr<ov::Model>& ngram_model, const ov::AnyMap& properties) {
+        if (ngram_model)
+            m_token_ngram_lookup = std::make_unique<gguf_utils::GGUFNgramLookup>(ngram_model, properties);
+    }
+
     void set_inputs_embedder(const std::shared_ptr<InputsEmbedder>& inputs_embedder) {
         m_inputs_embedder = inputs_embedder;
         m_embedding = inputs_embedder->get_embedding_model();
@@ -618,6 +647,7 @@ public:
         DeepstackContext deepstack_context;
         PerLayerInputsContext per_layer_inputs_context;
         NgramEmbeddingsContext ngram_embeddings_context;
+        ov::Tensor token_ngram_history;
 
         OPENVINO_ASSERT(sequence_groups.size() > 0);
         auto sequence_group_type = sequence_groups[0]->get_sequence_group_type();
@@ -756,6 +786,10 @@ public:
             }
         } else if (sequence_group_type == SequenceGroupType::TOKENS) {
             input_ids_data = input_ids.data<int64_t>();
+            if (m_token_ngram_lookup) {
+                token_ngram_history =
+                    ov::Tensor(ov::element::i64, {total_num_tokens, m_token_ngram_lookup->context_length()});
+            }
             position_ids = _get_or_resize_tensor(m_cached_position_ids, "position_ids", {total_num_tokens}, ov::element::i64);
         }
 
@@ -905,6 +939,14 @@ public:
                                                                             current_token_idx,
                                                                             hidden_state_input,
                                                                             dflash_token_type_ids_data + current_token_idx);
+                }
+                if (token_ngram_history) {
+                    _fill_token_ngram_history(token_ngram_history.data<int64_t>() +
+                                                  current_token_idx * m_token_ngram_lookup->context_length(),
+                                              sequence_group,
+                                              sequence,
+                                              group_position_id,
+                                              num_scheduled_tokens);
                 }
                 for (size_t token_id = 0, position_id = group_position_id; token_id < num_scheduled_tokens; ++token_id, ++position_id, ++gathering_current_index) {
                     // compute token for current sequence
@@ -1077,6 +1119,10 @@ public:
             if (ngram_embeddings_context.has_ngram_embeddings && !m_cached_ngram_embeddings) {
                 m_request.set_tensor("ngram_embeddings", ngram_embeddings);
             }
+        }
+        if (token_ngram_history) {
+            const ov::Tensor ids(ov::element::i64, {total_num_tokens, 1}, input_ids.data<int64_t>());
+            m_request.set_tensor("ngram_embeddings", m_token_ngram_lookup->lookup(ids, token_ngram_history));
         }
         if (hidden_state_input && hidden_state_input.get_size() > 0) {
             m_request.set_tensor("hidden_states", hidden_state_input);

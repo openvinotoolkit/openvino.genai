@@ -159,8 +159,11 @@ std::shared_ptr<ov::frontend::FrontEnd> load_gguf_frontend(ov::frontend::FrontEn
 
 ov::frontend::gguf::ModelMap convert_gguf_with_frontend(ov::frontend::FrontEnd& frontend,
                                                         const std::string& model_path,
-                                                        const ov::frontend::gguf::GenAIAdaptOptions& options) {
-    auto converted_model = frontend.convert(frontend.load(model_path));
+                                                        const ov::frontend::gguf::GenAIAdaptOptions& options,
+                                                        const ov::frontend::gguf::LoadOptions& load_options) {
+    const auto input_model = load_options.include_mtp_draft ? frontend.load(model_path, load_options)
+                                                            : frontend.load(model_path);
+    auto converted_model = frontend.convert(input_model);
     OPENVINO_ASSERT(!converted_model->has_rt_info("gguf_mmproj"),
                     "GGUF file '",
                     model_path,
@@ -209,7 +212,14 @@ std::shared_ptr<ov::Model> create_from_gguf(const std::string& model_path,
 
         ov::frontend::FrontEndManager manager;
         auto frontend = load_gguf_frontend(manager, frontend_extensions);
-        model = get_gguf_language_model(convert_gguf_with_frontend(*frontend, model_path), model_path);
+        // A saved IR has no place for the n-gram lookup, so it stays in the language model.
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.split_ngram_embeddings = !enable_save_ov_model;
+        const auto models = convert_gguf_with_frontend(*frontend, model_path, options);
+        model = get_gguf_language_model(models, model_path);
+        // The n-gram lookup runs on CPU apart from the language model, keeping its table off the device.
+        if (const auto ngram = models.find("text_embeddings_ngram"); ngram != models.end())
+            model->get_rt_info()[ov::genai::gguf_utils::NGRAM_EMBEDDINGS_MODEL_RT_KEY] = ngram->second;
     }
 
     if (enable_save_ov_model) {
