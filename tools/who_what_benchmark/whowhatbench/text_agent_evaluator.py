@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import urllib.parse
 import urllib.request
 
@@ -328,29 +329,55 @@ class TextAgentEvaluator(BaseEvaluator):
 
         return None
 
-    def _render_messages_to_prompt(self, messages, tools, chat_template):
+    @staticmethod
+    def _tojson(value, ensure_ascii=False, indent=None, separators=None, sort_keys=False) -> str:
+        # Same as in transformers. The built-in jinja filter escapes HTML characters and sorts keys.
+        return json.dumps(value, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+
+    @staticmethod
+    def _uses_wwb_only_filters(chat_template: str) -> bool:
+        return re.search(r"\|\s*(from_json|strftime_now)\b", chat_template) is not None
+
+    def _render_with_wwb_filters(self, tokenizer, messages, tools, chat_template, **chat_template_kwargs) -> str:
+        """Renders templates that need filters which transformers does not provide."""
         from jinja2.sandbox import SandboxedEnvironment
 
-        jinja_env = SandboxedEnvironment()
-        jinja_env.policies["json.dumps_kwargs"]["ensure_ascii"] = False
+        jinja_env = SandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        jinja_env.filters["tojson"] = self._tojson
         jinja_env.globals["raise_exception"] = self._raise_exception
         jinja_env.filters["from_json"] = json.loads
         jinja_env.filters["strftime_now"] = self._strftime_now
 
+        return jinja_env.from_string(chat_template).render(
+            messages=messages,
+            tools=tools,
+            strftime_now=self._strftime_now,
+            **{**tokenizer.special_tokens_map, **chat_template_kwargs},
+        )
+
+    def _render_messages_to_prompt(self, tokenizer, messages, tools, chat_template: Optional[str]) -> str:
+        if tokenizer is None or not hasattr(tokenizer, "apply_chat_template"):
+            raise ValueError("Tokenizer with apply_chat_template is required for text-agent prompt rendering")
+
+        if not self.chat_template_source and isinstance(getattr(tokenizer, "chat_template", None), dict):
+            # The tokenizer has several named templates, the right one depends on whether the record has tools.
+            chat_template = tokenizer.get_chat_template(tools=tools)
+
         chat_template_kwargs = {"add_generation_prompt": True}
-        if "enable_thinking" in chat_template:
+        if chat_template and "enable_thinking" in chat_template:
             chat_template_kwargs["enable_thinking"] = False
-        if "reasoning_effort" in chat_template:
+        if chat_template and "reasoning_effort" in chat_template:
             chat_template_kwargs["reasoning_effort"] = "low"
 
-        compiled_template = jinja_env.from_string(chat_template)
         try:
-            return compiled_template.render(
-                messages=messages,
-                tools=tools,
-                strftime_now=self._strftime_now,
-                **chat_template_kwargs,
-            )
+            if chat_template and self._uses_wwb_only_filters(chat_template):
+                prompt = self._render_with_wwb_filters(
+                    tokenizer, messages, tools, chat_template, **chat_template_kwargs
+                )
+            else:
+                prompt = tokenizer.apply_chat_template(
+                    messages, tools=tools, chat_template=chat_template, tokenize=False, **chat_template_kwargs
+                )
         except Exception:
             logger.error(
                 "Template render failed. Messages: %s",
@@ -362,38 +389,20 @@ class TextAgentEvaluator(BaseEvaluator):
             )
             raise
 
-    @staticmethod
-    def _apply_tokenizer_chat_template_to_prompt(tokenizer, messages, tools):
-        if tokenizer is None or not hasattr(tokenizer, "apply_chat_template"):
-            raise ValueError("Tokenizer with apply_chat_template is required for text-agent prompt rendering")
-
-        chat_kwargs = {
-            "tokenize": False,
-            "add_generation_prompt": True,
-        }
-        if tools is not None:
-            chat_kwargs["tools"] = tools
-
-        prompt = tokenizer.apply_chat_template(messages, **chat_kwargs)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError(
                 "Rendered prompt is empty after chat template application; check/fix the template or messages"
             )
         return prompt
 
-    def _build_templated_prompt(self, tokenizer, messages, tools, chat_template, backend_name: str) -> str:
-        if chat_template is not None:
-            return self._render_messages_to_prompt(messages, tools, chat_template)
-
-        return self._apply_tokenizer_chat_template_to_prompt(tokenizer, messages, tools)
-
     def _generate_non_genai(self, model, tokenizer, record: Dict[str, Any], chat_template: Optional[str]) -> str:
         messages = record["messages"]
 
         tools = record.get("tools")
         device = getattr(model, "device", "cpu")
-        prompt = self._build_templated_prompt(tokenizer, messages, tools, chat_template, backend_name="HF")
-        inputs = tokenizer(prompt, return_tensors="pt").to(device)
+        prompt = self._render_messages_to_prompt(tokenizer, messages, tools, chat_template)
+        # The chat template already adds special tokens such as BOS.
+        inputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt").to(device)
 
         if "input_ids" not in inputs or inputs["input_ids"].shape[-1] == 0:
             raise ValueError("Prompt tokenization produced empty input_ids; prompt cannot be empty")
