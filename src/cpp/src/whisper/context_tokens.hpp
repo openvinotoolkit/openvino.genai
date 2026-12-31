@@ -5,6 +5,7 @@
 
 #include "openvino/genai/perf_metrics.hpp"
 #include "openvino/genai/whisper_generation_config.hpp"
+#include "whisper/config.hpp"
 
 namespace ov {
 namespace genai {
@@ -15,6 +16,7 @@ struct WhisperContextTokens {
 };
 
 std::pair<WhisperContextTokens, float> prepare_context_tokens(const WhisperGenerationConfig& config,
+                                                              const WhisperConfig& model_config,
                                                               Tokenizer& tokenizer);
 
 std::vector<int64_t> get_prompt_tokens(const WhisperContextTokens& context_tokens,

@@ -154,6 +154,8 @@ auto whisper_generation_config_docstring = R"(
 
     :param initial_prompt: Initial prompt tokens passed as a previous transcription (after `<|startofprev|>` token) to the first processing
     window. Can be used to steer the model to use particular spellings or styles.
+    For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. When their
+    combined length exceeds it, tokens are removed from the beginning of `initial_prompt` first.
 
     Example:
       auto result = pipeline.generate(raw_speech);
@@ -165,6 +167,8 @@ auto whisper_generation_config_docstring = R"(
 
     :param hotwords:  Hotwords tokens passed as a previous transcription (after `<|startofprev|>` token) to the all processing windows.
     Can be used to steer the model to use particular spellings or styles.
+    For models with 448 decoder positions, `initial_prompt` and `hotwords` share a budget of 223 tokens. If `hotwords`
+    alone exceeds it, `initial_prompt` is omitted and only the last 223 tokens of `hotwords` are used.
 
     Example:
       auto result = pipeline.generate(raw_speech);
