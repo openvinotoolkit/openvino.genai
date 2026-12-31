@@ -395,6 +395,65 @@ TEST(GGUFTokenizer, GPT4OSplitsCombiningMarksLikeLlamaCPU) {
     }
 }
 
+TEST(GGUFTokenizer, JoyaiLlmSplitsLikeLlamaCPU) {
+    // GPT-2 byte-level alphabet after two special tokens, then the merged pieces.
+    std::vector<std::string> vocab{"<bos>", "<eos>"};
+    std::vector<int> printable;
+    for (int b = '!'; b <= '~'; ++b)
+        printable.push_back(b);
+    for (int b = 0xA1; b <= 0xAC; ++b)
+        printable.push_back(b);
+    for (int b = 0xAE; b <= 0xFF; ++b)
+        printable.push_back(b);
+    int shifted = 0;
+    for (int b = 0; b < 256; ++b) {
+        const int code = std::find(printable.begin(), printable.end(), b) != printable.end() ? b : 256 + shifted++;
+        std::string utf8;
+        if (code < 0x80) {
+            utf8 = std::string(1, static_cast<char>(code));
+        } else {
+            utf8 = {static_cast<char>(0xC0 | (code >> 6)), static_cast<char>(0x80 | (code & 0x3F))};
+        }
+        vocab.push_back(utf8);
+    }
+    const std::vector<std::pair<std::string, std::string>> pairs{
+        {"!", "a"}, {"!a", "b"}, {"!ab", "c"}, {"a", "b"}, {"ab", "c"}, {"1", "2"}, {"12", "3"}, {"4", "5"},
+        {"\xC4\xA0", "a"}};
+    std::vector<std::string> merges;
+    for (const auto& [left, right] : pairs) {
+        merges.push_back(left + " " + right);
+        vocab.push_back(left + right);
+    }
+    std::vector<int32_t> types(vocab.size(), 1);
+    types[0] = types[1] = 3;
+    ov::Tensor type_tensor(ov::element::i32, {types.size()});
+    std::memcpy(type_tensor.data(), types.data(), type_tensor.get_byte_size());
+    ov::Tensor bos(ov::element::u32, {}), eos(ov::element::u32, {}), add_bos(ov::element::boolean, {});
+    bos.data<uint32_t>()[0] = 0;
+    eos.data<uint32_t>()[0] = 1;
+    add_bos.data<bool>()[0] = false;
+    ov::genai::GGUFTokenizer tokenizer(ov::genai::GGUFTokenizerParameters({{"model", std::string("gpt2")},
+                                                                           {"pre", std::string("joyai-llm")},
+                                                                           {"tokens", vocab},
+                                                                           {"token_type", type_tensor},
+                                                                           {"merges", merges},
+                                                                           {"bos_token_id", bos},
+                                                                           {"eos_token_id", eos},
+                                                                           {"add_bos_token", add_bos}}));
+    // Token ids from llama.cpp 9835ebd03 on the same vocabulary.
+    const std::vector<std::pair<std::string, std::vector<int64_t>>> cases{
+        {"!abc", {260}},
+        {"x!abc", {122, 260}},
+        {"12345", {264, 265}},
+        {"\xE4\xB8\xAD\xE6\x96\x87" "abc", {230, 186, 175, 232, 152, 137, 262}},
+        {" a!b", {266, 35, 100}},
+    };
+    for (const auto& [text, expected] : cases) {
+        const auto ids = tokenizer.encode(text, ov::genai::add_special_tokens(false)).input_ids;
+        EXPECT_EQ(std::vector<int64_t>(ids.data<int64_t>(), ids.data<int64_t>() + ids.get_size()), expected) << text;
+    }
+}
+
 TEST(GGUFTokenizer, Gemma4UsesMergesForOrdinaryVocabularyEntries) {
     auto config = combining_marks_config("gemma4");
     config.config["model"] = std::string("gemma4");

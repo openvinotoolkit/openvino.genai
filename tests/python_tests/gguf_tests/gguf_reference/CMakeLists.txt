@@ -8,8 +8,8 @@ include(FetchContent)
 
 # Keep generator, converter, and oracle on the same reviewed revision, independent of installed llama.cpp wheels.
 FetchContent_Declare(llama_cpp
-    URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/604cc430239c76ff636c443e3400bf552b750421
-    URL_HASH SHA256=2a8953ce354bc1c5a4a4feb03ed39c72b03c05f39fd2c57704ba67eb8c7afda2
+    URL https://codeload.github.com/ggml-org/llama.cpp/tar.gz/9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe
+    URL_HASH SHA256=6f8b87cc1933debb9c0090b3a14c7033b19b4b946ba478228ecd9797aaea5aa2
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)

@@ -216,6 +216,15 @@ std::vector<std::string> get_split_regex(const std::string& pre) {
          }},
         {"gpt-4o", {gpt4o}},
         {"llama4", {gpt4o}},
+        // llama.cpp LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM (DeepSeek-V4.1), the DeepSeek-V3 LLM pre-tokenizer
+        {"joyai-llm",
+         {
+             "\\p{N}{1,3}",
+             // [U+4E00-U+9FA5 U+3040-U+309F U+30A0-U+30FF]+ as UTF-8 bytes, independent of the MSVC code page
+             "[\xe4\xb8\x80-\xe9\xbe\xa5\xe3\x81\x80-\xe3\x82\x9f\xe3\x82\xa0-\xe3\x83\xbf]+",
+             "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| "
+             "?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+         }},
     };
 
     if (regex_map.count(pre)) {

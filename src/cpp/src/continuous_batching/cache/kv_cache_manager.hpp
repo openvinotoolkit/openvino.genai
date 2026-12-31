@@ -31,8 +31,14 @@ class KVCacheManager : public ICacheManager {
     std::vector<QSAIndexCache> m_qsa_index_caches;
 
     static bool is_qsa_index_cache_input(const std::string& name) {
-        // Per-layer caches of sparse attention (PagedQSAIndexer), paged by the same block table as the KV cache.
-        for (const char* prefix : {"index_key_cache.", "index_block_rope_cache.", "block_index_keys_cache."}) {
+        // Per-layer caches of sparse attention (PagedQSAIndexer, paged DeepSeek-V4 ops), paged by the same block table
+        // as the KV cache.
+        for (const char* prefix : {"index_key_cache.",
+                                   "index_block_rope_cache.",
+                                   "block_index_keys_cache.",
+                                   "dsv4_compress_cache.",
+                                   "dsv4_raw_cache.",
+                                   "dsv4_comp_cache."}) {
             if (name.find(prefix) == 0) {
                 return true;
             }
@@ -89,12 +95,14 @@ public:
     /**
      * @brief Check whether the compiled model has KV cache inputs (key_cache.* / value_cache.*).
      * @param compiled_model The compiled model to inspect.
-     * @return true if at least one key_cache and one value_cache input are found.
+     * @return true if at least one key_cache and one value_cache input, or a sparse attention cache, are found.
      */
     static bool has_cache_inputs(const ov::CompiledModel& compiled_model) {
         bool has_key = false, has_value = false;
         for (const auto& input : compiled_model.inputs()) {
             for (const auto& name : input.get_names()) {
+                if (is_qsa_index_cache_input(name))
+                    return true;
                 if (name.find("key_cache.") == 0)
                     has_key = true;
                 else if (name.find("value_cache.") == 0)
@@ -164,7 +172,7 @@ public:
         const size_t cpu_block_size = 32, gpu_block_size = 16, gpu_block_size_xattn = 256;
         bool has_xattention = false;
         if (all_gpu_device) {
-            if (m_value_shapes[0][2].get_length() == gpu_block_size_xattn) {
+            if (!m_value_shapes.empty() && m_value_shapes[0][2].get_length() == gpu_block_size_xattn) {
                 has_xattention = true;
             }
             if (utils::env_setup_for_print_debug_info()) {
@@ -196,7 +204,8 @@ public:
     // --- ICacheManager interface ---
 
     size_t get_num_layers() const override {
-        return m_num_layers;
+        // A model with sparse attention caches only (DeepSeek-V4) still has one shared block table.
+        return std::max<size_t>(m_num_layers, 1);
     }
 
     size_t get_num_cache_tensors() const override {
