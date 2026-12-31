@@ -70,6 +70,15 @@ MULTILINGUAL_PROMPT_CASES = [
     ("नमस्ते यह वाक संश्लेषण परीक्षण है।", "hi"),
     ("Ciao questo e un test di sintesi vocale.", "it"),
     ("Ola isto e um teste de sintese de voz.", "pt-br"),
+    ("Él dijo: '...no sé.'", "es"),
+    ("'Tu viens ?', demanda Ana.", "fr-fr"),
+    ("Hola. – (Dijo 'mundo.') 'Adiós.' (Fin.)", "es"),
+    ('Él dijo: "Hola."', "es"),
+    ("¿Qué tal? ¡Muy bien!", "es"),
+    ("L’été – « Tu viens ? », demanda Ana…", "fr-fr"),
+    ("राम ने कहा — “नमस्ते।”", "hi"),
+    ('"Ciao." Poi…silenzio—e basta.', "it"),
+    ("Ele disse: “Olá” — e saiu.", "pt-br"),
 ]
 MULTILINGUAL_CASE_IDS = [f"multilingual-{language}" for _, language in MULTILINGUAL_PROMPT_CASES]
 

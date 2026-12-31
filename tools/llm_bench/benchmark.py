@@ -182,7 +182,8 @@ def get_argparser():
         default=None,
         required=False,
         type=str,
-        help="Path to store memory consumption logs and chart.",
+        help="Path to store memory consumption logs and chart. "
+        "Defaults to ./memory_consumption for process-based monitoring (--memory_consumption 3 or 4).",
     )
     parser.add_argument(
         "--memory_sampler",
@@ -190,7 +191,7 @@ def get_argparser():
         choices=["base", "win-gpu", "full", "mac"],
         type=str.lower,  # normalise e.g. 'WIN-GPU'/'Full' -> 'win-gpu'/'full' before choices validation
         required=False,
-        help="Memory sampler implementation to use when process-based monitoring is active\n"
+        help="Memory sampler implementation to use when process-based monitoring is active.\n"
         "(--memory_consumption 3 or 4).\n"
         "Possible values:\n"
         "  base (default) — MemorySamplerBase: cross-platform sampler built on\n"
@@ -213,7 +214,9 @@ def get_argparser():
         "                   Activity Monitor shows: incl. compressed and GPU/Metal\n"
         "                   memory). macOS only; falls back to base on other platforms.",
     )
-    parser.add_argument("-bs", "--batch_size", type=int, default=1, required=False, help="Batch size value")
+    parser.add_argument(
+        "-bs", "--batch_size", type=greater_than_zero, default=1, required=False, help="Batch size value"
+    )
     parser.add_argument(
         "--num_beams",
         type=int,
@@ -262,8 +265,10 @@ def get_argparser():
     parser.add_argument(
         "--subsequent",
         action="store_true",
-        help="if the value is True, input prompts are processed in subsequent manner"
-        "if the value is False (default), input prompts are processed in interleave manner",
+        help="Run all iterations of one prompt before moving to the next (prompt-major).\n"
+        "When absent (default), every prompt is run once per iteration (interleaved).\n"
+        "Applies to all tasks; see 'Iteration order' in README.md — video generation\n"
+        "and super-resolution did not follow this before and their ordering changed.",
     )
     parser.add_argument("-od", "--output_dir", help="Save the input text and generated text, images to files")
     parser.add_argument(
@@ -285,6 +290,15 @@ def get_argparser():
         "--lora_mode", choices=["auto", "fuse", "static", "static_rank", "dynamic"], help="LoRA adapters loading mode"
     )
     parser.add_argument("--empty_lora", action="store_true", help="Inference with empty LoRA config")
+    parser.add_argument(
+        "--les_predictor",
+        required=False,
+        default=None,
+        help="Path to the LES (lookahead expert scheduling) predictor file (.safetensors) of a Mixture-of-Experts model "
+        "for OpenVINO GenAI text generation. The GPU uses it with MoE offloading "
+        '(e.g. --load_config with {"OFFLOAD_RATIO": 50}) '
+        "to prefetch the experts of the next MoE layer; devices without LES support ignore it.",
+    )
     parser.add_argument(
         "--taylorseer_config",
         required=False,

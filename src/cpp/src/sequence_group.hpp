@@ -62,6 +62,9 @@ class Sequence {
 
     TokenIds m_generated_ids;
     LogProbs m_generated_log_probs;
+    // Each is empty or has a row per generated token.
+    std::vector<TokenLogprobs> m_top_logprobs;
+    std::vector<std::vector<float>> m_token_id_logprobs;
     // Empty until a proposal is recorded, then aligned with m_generated_ids.
     std::vector<DraftProposalPtr> m_draft_proposals;
     uint64_t m_grouped_id;
@@ -103,6 +106,8 @@ class Sequence {
     Sequence(const Sequence& seq, const uint64_t id) :
         m_generated_ids(seq.m_generated_ids),
         m_generated_log_probs(seq.m_generated_log_probs),
+        m_top_logprobs(seq.m_top_logprobs),
+        m_token_id_logprobs(seq.m_token_id_logprobs),
         m_draft_proposals(seq.m_draft_proposals),
         m_grouped_id(id),
         m_hidden_state(seq.m_hidden_state),
@@ -187,6 +192,15 @@ public:
         }
     }
 
+    // Rows of the last appended token.
+    void append_top_logprobs(TokenLogprobs&& top_logprobs) {
+        m_top_logprobs.push_back(std::move(top_logprobs));
+    }
+
+    void append_token_id_logprobs(std::vector<float>&& token_id_logprobs) {
+        m_token_id_logprobs.push_back(std::move(token_id_logprobs));
+    }
+
     // first_position is the token position of the first row.
     void update_hidden_state(const ov::Tensor& tensor, size_t first_position = 0) {
         m_hidden_state = tensor;
@@ -267,6 +281,12 @@ public:
             m_cumulative_log_prob -= m_generated_log_probs.back();
             m_generated_log_probs.pop_back();
             m_generated_ids.pop_back();
+            if (!m_top_logprobs.empty()) {
+                m_top_logprobs.pop_back();
+            }
+            if (!m_token_id_logprobs.empty()) {
+                m_token_id_logprobs.pop_back();
+            }
             if (!m_draft_proposals.empty()) {
                 m_draft_proposals.pop_back();
             }
@@ -304,6 +324,13 @@ public:
                 output.generated_ids = std::move(token_id);
                 output.generated_log_probs = std::move(log_probs);
                 output.finish_reason = get_finish_reason();
+                if (!m_top_logprobs.empty()) {
+                    output.top_logprobs.assign(m_top_logprobs.begin() + offset, m_top_logprobs.begin() + offset_back);
+                }
+                if (!m_token_id_logprobs.empty()) {
+                    output.token_id_logprobs.assign(m_token_id_logprobs.begin() + offset,
+                                                    m_token_id_logprobs.begin() + offset_back);
+                }
             }
         }
         return output;
@@ -315,6 +342,14 @@ public:
 
     const TokenIds & get_generated_ids() const {
         return m_generated_ids;
+    }
+
+    const std::vector<TokenLogprobs>& get_top_logprobs() const {
+        return m_top_logprobs;
+    }
+
+    const std::vector<std::vector<float>>& get_token_id_logprobs() const {
+        return m_token_id_logprobs;
     }
 
     const LogProbs & get_generated_log_probs() const {
@@ -520,6 +555,11 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     ov::Tensor m_ngram_history;
 
     std::vector<float> m_prompt_log_probs;
+    // GenerationConfig::top_logprobs and logprob_token_ids results of the prompt tokens for echo, by prompt position.
+    // Each is empty if not requested.
+    std::vector<TokenLogprobs> m_prompt_top_logprobs;
+    std::vector<std::vector<float>> m_prompt_token_id_logprobs;
+    bool m_skip_prompt_token_logprobs_in_handle_outputs = false;
     GenerationStream::Ptr m_generation_stream;
     size_t m_num_evicted_tokens = 0;
     bool m_has_echoed = false;
@@ -564,6 +604,23 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
 
     void stream_output() {
         deliver_notification(prepare_notification());
+    }
+
+    // Puts the top_logprobs and logprob_token_ids results of the prompt tokens [first, last) in front of the output's.
+    void prepend_prompt_token_logprobs(GenerationOutput& output, size_t first, size_t last) const {
+        if (m_skip_prompt_token_logprobs_in_handle_outputs) {
+            return;
+        }
+        if (!m_prompt_top_logprobs.empty()) {
+            output.top_logprobs.insert(output.top_logprobs.begin(),
+                                       m_prompt_top_logprobs.begin() + first,
+                                       m_prompt_top_logprobs.begin() + last);
+        }
+        if (!m_prompt_token_id_logprobs.empty()) {
+            output.token_id_logprobs.insert(output.token_id_logprobs.begin(),
+                                            m_prompt_token_id_logprobs.begin() + first,
+                                            m_prompt_token_id_logprobs.begin() + last);
+        }
     }
 
 public:
@@ -651,6 +708,11 @@ public:
             OPENVINO_THROW("Unknown tensor format.");
         }
         m_prompt_log_probs.reserve(prompt_len);
+        if (m_sampling_params.echo) {
+            // The first prompt token keeps empty results: no token precedes it.
+            m_prompt_top_logprobs.resize(m_sampling_params.top_logprobs > 0 ? prompt_len : 0);
+            m_prompt_token_id_logprobs.resize(m_sampling_params.logprob_token_ids.empty() ? 0 : prompt_len);
+        }
 
         auto sequence = Sequence::create(m_next_sequence_id++, m_sequence_group_type, hidden_size);
 
@@ -1009,6 +1071,28 @@ public:
         m_prompt_log_probs.push_back(log_prob);
     }
 
+    void set_prompt_logprobs(size_t position, TokenLogprobs&& top_logprobs, std::vector<float>&& token_id_logprobs) {
+        if (!m_prompt_top_logprobs.empty()) {
+            m_prompt_top_logprobs[position] = std::move(top_logprobs);
+        }
+        if (!m_prompt_token_id_logprobs.empty()) {
+            m_prompt_token_id_logprobs[position] = std::move(token_id_logprobs);
+        }
+    }
+
+    const std::vector<TokenLogprobs>& get_prompt_top_logprobs() const {
+        return m_prompt_top_logprobs;
+    }
+
+    const std::vector<std::vector<float>>& get_prompt_token_id_logprobs() const {
+        return m_prompt_token_id_logprobs;
+    }
+
+    // For a caller that reads get_prompt_top_logprobs() and get_prompt_token_id_logprobs() instead of the handle.
+    void skip_prompt_token_logprobs_in_handle_outputs() {
+        m_skip_prompt_token_logprobs_in_handle_outputs = true;
+    }
+
     SequenceGroupType get_sequence_group_type() const {
         return m_sequence_group_type;
     }
@@ -1164,9 +1248,12 @@ public:
             GenerationOutput output;
             output.generated_ids = sequence->get_generated_ids();
             output.generated_log_probs = sequence->get_generated_log_probs();
+            output.top_logprobs = sequence->get_top_logprobs();
+            output.token_id_logprobs = sequence->get_token_id_logprobs();
             if (m_sampling_params.echo) {
                 output.generated_ids.insert(output.generated_ids.begin(), m_prompt_ids.begin(), m_prompt_ids.end());
                 output.generated_log_probs.insert(output.generated_log_probs.begin(), m_prompt_log_probs.begin(), m_prompt_log_probs.end());
+                prepend_prompt_token_logprobs(output, 0, get_prompt_len());
             }
             output.score = m_sampling_params.is_beam_search() ? sequence->get_beam_search_score(m_sampling_params) : sequence->get_cumulative_log_prob();
             output.finish_reason = sequence->get_finish_reason();
@@ -1185,6 +1272,7 @@ public:
             if (m_sampling_params.echo && !m_has_echoed) {
                 output.generated_ids.insert(output.generated_ids.begin(), m_prompt_ids.begin(), m_prompt_ids.end());
                 output.generated_log_probs.insert(output.generated_log_probs.begin(), m_prompt_log_probs.begin(), m_prompt_log_probs.end());
+                prepend_prompt_token_logprobs(output, 0, get_prompt_len());
             }
             // Hidden states are complete only once the sequence finishes; ride them out on the
             // terminal streaming push so the add_request() handle receives them too.
@@ -1324,6 +1412,7 @@ public:
         GenerationOutput output;
         output.generated_ids = std::vector<int64_t>(m_prompt_ids.begin() + first_token_position, m_prompt_ids.begin() + last_token_position);
         output.generated_log_probs = std::vector<float>(m_prompt_log_probs.begin() + first_token_position, m_prompt_log_probs.begin() + last_token_position);
+        prepend_prompt_token_logprobs(output, first_token_position, last_token_position);
         output.score = 0.0; // Should we accumulate prompt log probs here?
         output.finish_reason = GenerationFinishReason::NONE;
 

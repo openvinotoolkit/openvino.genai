@@ -3,7 +3,11 @@
 
 #include "include/omni_pipeline/omni_pipeline_wrapper.hpp"
 
+#include <optional>
+#include <type_traits>
+
 #include "include/base/inference_thread.hpp"
+#include "include/chat_history.hpp"
 
 OmniPipelineWrapper::OmniPipelineWrapper(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<OmniPipelineWrapper>(info) {}
@@ -27,6 +31,7 @@ Napi::Value OmniPipelineWrapper::generate(const Napi::CallbackInfo& info) {
             state, PipelineOperation::GENERATE, "Another generation is already in progress");
         VALIDATE_ARGS_COUNT(info, 10, "generate()");
         auto inputs = js_to_cpp<VLMGenerateInputs>(env, info[0]);
+        auto js_history = unwrap_shared_chat_history(env, info[0]);
         std::vector<ov::Tensor> images, videos, audios;
         std::vector<ov::genai::VideoMetadata> videos_metadata;
         set_if_defined(env, info[1], images);
@@ -51,6 +56,7 @@ Napi::Value OmniPipelineWrapper::generate(const Napi::CallbackInfo& info) {
         context->run_generate = [context = context.get(),
                                  pipe = pipe,
                                  inputs = std::move(inputs),
+                                 js_history = std::move(js_history),
                                  images = std::move(images),
                                  videos = std::move(videos),
                                  audios = std::move(audios),
@@ -77,6 +83,7 @@ Napi::Value OmniPipelineWrapper::generate(const Napi::CallbackInfo& info) {
                 };
             }
             ov::genai::OmniDecodedResults result;
+            std::optional<ov::genai::ChatHistory> generated_history;
             std::visit(
                 [&](const auto& prompt) {
                     result = pipe->generate(prompt,
@@ -88,9 +95,18 @@ Napi::Value OmniPipelineWrapper::generate(const Napi::CallbackInfo& info) {
                                             speech_config,
                                             streamer,
                                             speech_streamer);
+                    if constexpr (std::is_same_v<std::decay_t<decltype(prompt)>, ov::genai::ChatHistory>) {
+                        generated_history = prompt;
+                    }
                 },
                 inputs);
-            return [result = std::move(result)](Napi::Env env) -> Napi::Value {
+            return [result = std::move(result),
+                    js_history = std::move(js_history),
+                    generated_history = std::move(generated_history)](Napi::Env env) -> Napi::Value {
+                if (js_history && generated_history) {
+                    // Runs in the JS thread, which owns the JS ChatHistory.
+                    adopt_chat_history_state(*js_history, *generated_history);
+                }
                 return to_omni_decoded_result(env, result);
             };
         };

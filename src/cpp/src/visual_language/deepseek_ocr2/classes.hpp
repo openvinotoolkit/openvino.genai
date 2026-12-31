@@ -12,16 +12,7 @@ namespace ov::genai {
 
 class VisionEncoderDeepseekOCR2 : public VisionEncoder {
 public:
-    VisionEncoderDeepseekOCR2(
-        const std::filesystem::path& model_dir,
-        const std::string& device,
-        const ov::AnyMap properties);
-
-    VisionEncoderDeepseekOCR2(
-        const ModelsMap& models_map,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap properties);
+    VisionEncoderDeepseekOCR2(const VLMModelSource& source, const std::string& device, const ov::AnyMap& properties);
 
     EncodedImage encode(const ov::Tensor& image, const ov::AnyMap& config_map) override;
 
@@ -32,20 +23,11 @@ private:
 
 class InputsEmbedderDeepseekOCR2 : public InputsEmbedder::IInputsEmbedder {
 public:
-    InputsEmbedderDeepseekOCR2(
-        const VLMConfig& vlm_config,
-        const std::filesystem::path& model_dir,
-        const Tokenizer& tokenizer,
-        const std::string& device,
-        const ov::AnyMap device_config);
-
-    InputsEmbedderDeepseekOCR2(
-        const VLMConfig& vlm_config,
-        const ModelsMap& models_map,
-        const Tokenizer& tokenizer,
-        const std::filesystem::path& config_dir_path,
-        const std::string& device,
-        const ov::AnyMap device_config);
+    InputsEmbedderDeepseekOCR2(const VLMConfig& vlm_config,
+                               const VLMModelSource& source,
+                               const Tokenizer& tokenizer,
+                               const std::string& device,
+                               const ov::AnyMap device_config);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt,
                                  const std::vector<ov::genai::EncodedImage>& images,

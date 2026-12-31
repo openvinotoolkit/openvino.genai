@@ -551,14 +551,6 @@ ov::genai::Tokenizer ov::genai::LLMPipeline::get_tokenizer() {
     return m_pimpl->get_tokenizer();
 }
 
-void ov::genai::LLMPipeline::start_chat(const std::string& system_message) {
-    m_pimpl->start_chat(system_message);
-}
-
-void ov::genai::LLMPipeline::finish_chat() {
-    m_pimpl->finish_chat();
-}
-
 void ov::genai::LLMPipeline::set_generation_config(const GenerationConfig& config) {
     m_pimpl->set_generation_config(config);
 }

@@ -194,8 +194,6 @@ export interface LLMPipeline {
       },
     ) => void,
   ): void;
-  startChat(systemMessage: string, callback: (err: Error | null) => void): void;
-  finishChat(callback: (err: Error | null) => void): void;
   getTokenizer(): ITokenizer;
   getGenerationConfig(): GenerationConfig;
   setGenerationConfig(config: GenerationConfig): void;
@@ -284,8 +282,6 @@ export interface VLMPipeline {
       },
     ) => void,
   ): void;
-  startChat(systemMessage: string, callback: (err: Error | null) => void): void;
-  finishChat(callback: (err: Error | null) => void): void;
   getTokenizer(): ITokenizer;
   setChatTemplate(template: string): void;
   setGenerationConfig(config: GenerationConfig): void;
