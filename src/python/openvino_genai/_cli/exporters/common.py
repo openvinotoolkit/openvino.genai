@@ -104,8 +104,27 @@ def make_stateful(ov_model: ov.Model, batch_dim: int = 0) -> None:
             consumer.replace_source_output(gather.output(0))
     ov_model.validate_nodes_and_infer_types()
 
+    kv_input_map = {
+        name.removeprefix("past_key_values"): name
+        for port in ov_model.inputs
+        if (name := port.get_any_name()).startswith("past_key_values")
+    }
+    kv_output_map = {
+        name.removeprefix("present"): name
+        for port in ov_model.outputs
+        if (name := port.get_any_name()).startswith("present")
+    }
+
+    if kv_input_map.keys() != kv_output_map.keys():
+        unmatched_inputs = sorted(kv_input_map[k] for k in kv_input_map.keys() - kv_output_map.keys())
+        unmatched_outputs = sorted(kv_output_map[k] for k in kv_output_map.keys() - kv_input_map.keys())
+        raise ValueError(
+            "Mismatched KV-cache inputs and outputs: "
+            f"unmatched inputs={unmatched_inputs}, unmatched outputs={unmatched_outputs}."
+        )
+
     apply_make_stateful_transformation(
-        ov_model, {kv_in.get_any_name(): kv_out.get_any_name() for kv_in, kv_out in zip(kv_inputs, kv_outputs)}
+        ov_model, {kv_input_map[suffix]: kv_output_map[suffix] for suffix in kv_input_map}
     )
 
     # Initialize the states with zero-sized caches of the current batch size.
