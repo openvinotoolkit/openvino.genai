@@ -174,16 +174,17 @@ EmbedResult MultimodalEmbeddingPipelineImpl::multimodal_embed(
                                                     encoded_videos);
 
             BatchItem item;
-            item.inputs_embeds = m_inputs_embedder->get_inputs_embeds(
-                normalized_prompt.unified_prompt,
-                encoded_images,
-                encoded_videos,
-                metrics,
-                true,
-                normalized_prompt.images_sequence,
-                normalized_prompt.videos_sequence
-            );
-            
+            {
+                CacheStateResetGuard cache_state_guard(m_inputs_embedder->get_cache_state());
+                item.inputs_embeds = m_inputs_embedder->get_inputs_embeds(normalized_prompt.unified_prompt,
+                                                                          encoded_images,
+                                                                          encoded_videos,
+                                                                          metrics,
+                                                                          true,
+                                                                          normalized_prompt.images_sequence,
+                                                                          normalized_prompt.videos_sequence);
+            }
+
             const auto& lm_extra_inputs = m_inputs_embedder->get_lm_extra_inputs();
             if (auto it = lm_extra_inputs.find("token_type_ids"); it != lm_extra_inputs.end()) {
                 item.token_type_ids = it->second;
