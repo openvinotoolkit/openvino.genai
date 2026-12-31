@@ -24,6 +24,23 @@ QWEN4_SORT_TEMPLATE = """
 {%- endfor -%}
 """
 
+# Constructs of the Muse Glimmer chat template that minja does not support: a multi-line "| replace()" filter chain,
+# "is sameas false" and the code point sort of the tool recipient names.
+MUSE_GLIMMER_TEMPLATE = """
+{%- macro esc(value) -%}
+    {{- value | string
+        | replace('<|', '< |')
+        | replace('<image>', '< image>') -}}
+{%- endmacro -%}
+{%- set rt = namespace(names=['b', 'B', 'a', 'b']) -%}
+{%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}
+    {{- name ~ ',' -}}
+{%- endfor -%}
+{%- set d = messages[0]['content'] -%}
+{{- ('n' if d is sameas false else 'y') ~ '|' ~ esc(d) -}}
+"""
+MUSE_GLIMMER_MODEL = "optimum-intel-internal-testing/tiny-random-muse-glimmer"
+
 GEMMA3_LEGACY_TRANSFORMERS = [
     pytest.mark.transformers_lower_v5,
     pytest.mark.skipif(
@@ -31,6 +48,10 @@ GEMMA3_LEGACY_TRANSFORMERS = [
         reason="Gemma 3 tiny-model export is unsupported with Transformers >=5",
     ),
 ]
+MUSE_GLIMMER_TRANSFORMERS = pytest.mark.skipif(
+    is_transformers_version("<", "5.15.0"),
+    reason="Muse Glimmer tiny-model export requires Transformers >=5.15",
+)
 QWEN35_TRANSFORMERS = pytest.mark.skipif(
     not (is_transformers_version(">=", "5.2.0") and is_transformers_version("<", "5.3.0")),
     reason="Qwen 3.5 tiny-model export is covered by the Transformers 5.2.x VLM job",
@@ -80,6 +101,17 @@ VLM_TEMPLATE_CASES = (
         )
         for backend in ("PA", "SDPA")
     ]
+    + [
+        pytest.param(
+            (MUSE_GLIMMER_MODEL, backend, False),
+            MUSE_GLIMMER_TEMPLATE,
+            "hi <|x|> <image>",
+            "B,a,b,y|hi < |x|> < image>",
+            marks=MUSE_GLIMMER_TRANSFORMERS,
+            id=f"muse-glimmer-{backend.lower()}",
+        )
+        for backend in ("PA", "SDPA")
+    ]
 )
 
 CB_TEMPLATE_CASES = [
@@ -105,6 +137,14 @@ CB_TEMPLATE_CASES = [
         "A",
         "AB1B2",
         id="qwen38-flash-next-sort",
+    ),
+    pytest.param(
+        MUSE_GLIMMER_MODEL,
+        MUSE_GLIMMER_TEMPLATE,
+        "hi <|x|> <image>",
+        "B,a,b,y|hi < |x|> < image>",
+        marks=MUSE_GLIMMER_TRANSFORMERS,
+        id="muse-glimmer",
     ),
 ]
 
