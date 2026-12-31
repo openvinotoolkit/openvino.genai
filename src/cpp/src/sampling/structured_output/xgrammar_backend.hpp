@@ -63,8 +63,8 @@ public:
     /**
      * @brief Constructs an XGrammarStructuredOutput instance with the given tokenizer and optional vocabulary size.
      *
-     * This constructor initializes m_grammar_compiler with the provided tokenizer, which is used to compile the grammar.
-     * Instantiating m_grammar_compiler can be expensive, so it is done only once per instance of XGrammarStructuredOutput.
+     * This constructor initializes m_grammar_compiler, and m_byte_fallback_compiler for byte fallback tokenizers.
+     * Instantiating a compiler can be expensive, so it is done only once per instance of XGrammarStructuredOutput.
      * @param tokenizer The tokenizer to be used for grammar compilation.
      * @param vocab_size Optional vocabulary size; if not provided, it will be determined from the tokenizer.
      */
@@ -84,6 +84,8 @@ public:
     void validate_grammar(const std::optional<StructuredOutputConfig>& structured_output_config) override;
 private:
     std::unique_ptr<xgrammar::GrammarCompiler> m_grammar_compiler;
+    // Set only for byte fallback tokenizers. Used for json_schema, regex and grammar.
+    std::unique_ptr<xgrammar::GrammarCompiler> m_byte_fallback_compiler;
 
     static xgrammar::Grammar parse_structural_tag(const StructuredOutputConfig::CompoundGrammar& compound_grammar);
     xgrammar::Grammar create_grammar(const std::optional<StructuredOutputConfig>& structured_output_config);

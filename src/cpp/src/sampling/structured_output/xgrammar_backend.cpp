@@ -20,15 +20,21 @@ XGrammarStructuredOutput::XGrammarStructuredOutput(const ov::genai::Tokenizer::T
     if (!vocab_size.has_value()) {
         vocab_size = vocab_vector.size();
     }
-    
-    auto tokenizer_info = xgrammar::TokenizerInfo(
-        std::move(vocab_vector),
-        xgrammar::VocabType::RAW,
-        vocab_size,
-        std::vector<int32_t>{static_cast<int32_t>(tokenizer_impl.m_eos_token_id)},
-        true
-    );
-    m_grammar_compiler = std::make_unique<xgrammar::GrammarCompiler>(std::move(tokenizer_info));
+
+    const auto make_compiler = [&](xgrammar::VocabType vocab_type) {
+        return std::make_unique<xgrammar::GrammarCompiler>(
+            xgrammar::TokenizerInfo(vocab_vector,
+                                    vocab_type,
+                                    vocab_size,
+                                    std::vector<int32_t>{static_cast<int32_t>(tokenizer_impl.m_eos_token_id)},
+                                    true));
+    };
+    m_grammar_compiler = make_compiler(xgrammar::VocabType::RAW);
+    // Vocabularies of tokenizers with byte fallback still spell bytes as "<0xNN>" and spaces as U+2581,
+    // so xgrammar has to decode them. Vocabularies without "<0x00>" are left as they are.
+    if (std::find(vocab_vector.begin(), vocab_vector.end(), "<0x00>") != vocab_vector.end()) {
+        m_byte_fallback_compiler = make_compiler(xgrammar::VocabType::BYTE_FALLBACK);
+    }
 }
 
 
@@ -69,7 +75,15 @@ xgrammar::Grammar XGrammarStructuredOutput::create_grammar(const std::optional<S
     }
 
     if (structured_output_config.value().json_schema.has_value()) {
-        return xgrammar::Grammar::FromJSONSchema(structured_output_config.value().json_schema.value());
+        const auto& json_schema = structured_output_config.value().json_schema.value();
+        if (m_byte_fallback_compiler) {
+            // Spaces and newlines are reachable tokens here, and small models can repeat them until
+            // max_new_tokens, so allow at most one between JSON tokens. Banning them completely makes
+            // some models start strings with punctuation. In xgrammar 0.1.31 parts with no schema,
+            // like {"type": "array"}, don't get this limit.
+            return xgrammar::Grammar::FromJSONSchema(json_schema, true, std::nullopt, std::nullopt, true, 1);
+        }
+        return xgrammar::Grammar::FromJSONSchema(json_schema);
     } else if (structured_output_config.value().regex.has_value()) {
         return xgrammar::Grammar::FromRegex(structured_output_config.value().regex.value());
     } else if (structured_output_config.value().grammar.has_value()) {
@@ -125,7 +139,13 @@ XGrammarStructuredOutput::get_logits_transformer(const ov::genai::GenerationConf
     }
     sampling_parameters.structured_output_config.value().validate();
     auto grammar = create_grammar(sampling_parameters.structured_output_config);
-    auto compiled_grammar = m_grammar_compiler->CompileGrammar(grammar);
+    const auto& config = sampling_parameters.structured_output_config.value();
+    // Structural tags stay on the RAW compiler: their whitespace cannot be restricted, so decoding
+    // byte tokens would let them fill the output with it.
+    const bool use_byte_fallback = m_byte_fallback_compiler && (config.json_schema.has_value() ||
+                                                                config.regex.has_value() || config.grammar.has_value());
+    auto& compiler = use_byte_fallback ? *m_byte_fallback_compiler : *m_grammar_compiler;
+    auto compiled_grammar = compiler.CompileGrammar(grammar);
     std::vector<int> override_stop_tokens(sampling_parameters.stop_token_ids.begin(), sampling_parameters.stop_token_ids.end());
     return std::make_shared<LogitTransformers::XGrammarLogitsTransformer>(std::move(compiled_grammar), override_stop_tokens);
 }

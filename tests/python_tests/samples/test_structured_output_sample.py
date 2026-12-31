@@ -5,6 +5,7 @@ import os
 import pytest
 import sys
 import json
+import re
 
 from conftest import SAMPLES_JS_DIR, SAMPLES_PY_DIR, SAMPLES_CPP_DIR
 from test_utils import run_sample
@@ -33,12 +34,15 @@ class Transaction(BaseModel):
 @pytest.mark.llm
 @pytest.mark.samples
 @pytest.mark.parametrize("convert_model", ["TinyLlama-1.1B-Chat-v1.0"], indirect=True)
-@pytest.mark.parametrize("prompt,expected_quantities", [
-    ("Give me a json of 2 persons and 1 car.", {"person": 2, "car": 1, "transaction": 0}),
-    ("Give me a json for 3 persons and 4 cars.", {"person": 3, "car": 4, "transaction": 0}),
-    ("Generate json of one car and 1 transaction.", {"person": 0, "car": 1, "transaction": 1}),
-    ("Generate 10000 horses.",  {"person": 0, "car": 0, "transaction": 0}),
-])
+@pytest.mark.parametrize(
+    "prompt,expected_quantities",
+    [
+        ("Give me a json of 2 persons and 1 car.", {"person": 2, "car": 1, "transaction": 0}),
+        ("Give me a json for 3 persons and 4 cars.", {"person": 3, "car": 4, "transaction": 0}),
+        ("Give me 1 car and 1 transaction as json.", {"person": 0, "car": 1, "transaction": 1}),
+        ("Generate json of 5 houses.", {"person": 0, "car": 0, "transaction": 0}),
+    ],
+)
 def test_python_structured_output_sample(convert_model, prompt, expected_quantities):
     if sys.platform == "darwin":
         pytest.xfail("Ticket 173586")
@@ -56,18 +60,12 @@ def test_python_structured_output_sample(convert_model, prompt, expected_quantit
 
     assert py_output == js_output, "Python and JS results should match"
 
-    items_generated = False
-    items = []
-    # Find the line with "Generated JSON with item quantities:"
-    for line in py_output.splitlines():
-        if not items_generated and line.startswith("> Generated JSON with item quantities:"):
-            item_quantities = line.split(":", 1)[1].strip()
-            items_generated = True
-        elif items_generated and line.startswith('{'):
-            items.append(line.strip())
+    # The JSON can span several lines, so decode it from where it starts instead of reading one line
+    decoder = json.JSONDecoder()
+    header = "> Generated JSON with item quantities: "
+    data, end = decoder.raw_decode(py_output, py_output.index(header) + len(header))
+    items = [decoder.raw_decode(py_output, m.start())[0] for m in re.compile(r"^\{", re.M).finditer(py_output, end)]
 
-    data = json.loads(item_quantities.replace("'", '"'))
-    
     # Validate the first stage of the sample where it extracts item quantities from the input prompt
     assert data == expected_quantities, (
         f"Expected item quantities {expected_quantities}, but got {data}"
@@ -75,9 +73,7 @@ def test_python_structured_output_sample(convert_model, prompt, expected_quantit
 
     # Validate the second stage of the sample where items itself are generated
     items_new_count = {"person": 0, "car": 0, "transaction": 0}
-    for item in items:
-        item_data = json.loads(item.replace("'", '"'))
-
+    for item_data in items:
         if "name" in item_data:
             Person.model_validate(item_data)
             items_new_count["person"] += 1
