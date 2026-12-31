@@ -13,6 +13,12 @@ if TYPE_CHECKING:
     from transformers.image_utils import VideoInput
 
 
+def minicpmo_image_tag(config: Optional[PretrainedConfig]) -> str:
+    # MiniCPM-o 2.6 processors consume the parentheses; 4.5 matches the bare tag and would keep them as text.
+    version = getattr(config, "version", None)
+    return "<image>./</image>" if version is not None and float(version) >= 4 else "(<image>./</image>)"
+
+
 class MiniCPMOInputsPreprocessor(VLMInputsPreprocessor):
     def __init__(self, chat_mode: bool = False, model: Optional[Any] = None):
         super().__init__(chat_mode)
@@ -46,7 +52,7 @@ class MiniCPMOInputsPreprocessor(VLMInputsPreprocessor):
         if image:
             if not isinstance(image, list):
                 image = [image]
-            im_suffix = "(<image>./</image>)" * len(image) + "\n"
+            im_suffix = minicpmo_image_tag(config) * len(image) + "\n"
 
         new_message = {"role": "user", "content": im_suffix + text}
         if self.chat_mode:
