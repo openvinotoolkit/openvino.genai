@@ -1,6 +1,7 @@
 """Tests for .github/scripts/build_test_matrices.py and the matrix definition files."""
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -121,6 +122,16 @@ def test_matrix_file_entry_schema(path):
             assert entry.get("marker"), f"missing marker in {entry['name']} ({path})"
         else:
             assert isinstance(entry.get("timeout"), int), f"missing timeout in {entry['name']} ({path})"
+
+
+@pytest.mark.parametrize("path", MATRIX_FILES, ids=matrix_file_id)
+def test_matrix_keeps_dependency_installation_separate(path):
+    for entry in load_yaml(path):
+        assert bool(entry.get("second_install_cmd")) == bool(entry.get("second_cmd")), entry["name"]
+        for key in ("cmd", "second_cmd"):
+            assert not re.search(r"\bpip3?\s+install\b", entry.get(key, "")), entry["name"]
+        for key in ("install_cmd", "second_install_cmd"):
+            assert not re.search(r"(?m)^\s*(?:python3?\s+-m\s+)?pytest\b", entry.get(key, "")), entry["name"]
 
 
 @pytest.mark.parametrize("path", MATRIX_FILES, ids=matrix_file_id)

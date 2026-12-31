@@ -31112,14 +31112,14 @@ var exec_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arg
  */
 function exec_exec(commandLine, args, options) {
     return exec_awaiter(this, void 0, void 0, function* () {
-        const commandArgs = tr.argStringToArray(commandLine);
+        const commandArgs = argStringToArray(commandLine);
         if (commandArgs.length === 0) {
             throw new Error(`Parameter 'commandLine' cannot be null or empty.`);
         }
         // Path to tool to execute should be first arg
         const toolPath = commandArgs[0];
         args = commandArgs.slice(1).concat(args || []);
-        const runner = new tr.ToolRunner(toolPath, args, options);
+        const runner = new ToolRunner(toolPath, args, options);
         return runner.exec();
     });
 }
@@ -31417,7 +31417,7 @@ function setCommandEcho(enabled) {
  */
 function setFailed(message) {
     process.exitCode = ExitCode.Failure;
-    core_error(message);
+    error(message);
 }
 //-----------------------------------------------------------------------
 // Logging Commands
@@ -31440,7 +31440,7 @@ function core_debug(message) {
  * @param message error issue message. Errors will be converted to string via toString()
  * @param properties optional properties to add to the annotation.
  */
-function core_error(message, properties = {}) {
+function error(message, properties = {}) {
     command_issueCommand('error', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
@@ -31449,7 +31449,7 @@ function core_error(message, properties = {}) {
  * @param properties optional properties to add to the annotation.
  */
 function warning(message, properties = {}) {
-    issueCommand('warning', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    command_issueCommand('warning', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Adds a notice issue
@@ -31464,7 +31464,7 @@ function notice(message, properties = {}) {
  * @param message info message
  */
 function info(message) {
-    process.stdout.write(message + os.EOL);
+    process.stdout.write(message + external_os_namespaceObject.EOL);
 }
 /**
  * Begin an output group.
@@ -31474,13 +31474,13 @@ function info(message) {
  * @param name The name of the output group
  */
 function startGroup(name) {
-    issue('group', name);
+    command_issue('group', name);
 }
 /**
  * End an output group.
  */
 function endGroup() {
-    issue('endgroup');
+    command_issue('endgroup');
 }
 /**
  * Wrap an asynchronous function call in a group.
@@ -31562,6 +31562,7 @@ var external_util_ = __nccwpck_require__(9023);
 
 
 
+
 const execAsync = (0,external_util_.promisify)(external_child_process_namespaceObject.exec);
 
 async function getPythonVersion() {
@@ -31578,15 +31579,11 @@ async function getPythonVersion() {
   }
 }
 
-async function installPackages(packages, localWheelDir, requirementsFiles) {
-  core_debug(`Packages to install: ${packages}`);
-  core_debug(`Local wheel directory: ${localWheelDir}`);
-  core_debug(`Requirements files: ${requirementsFiles}`);
-
-  const pythonVersion = await getPythonVersion();
-  core_debug(`Detected Python version: ${JSON.stringify(pythonVersion)}`);
-
-  // Resolve local wheels
+async function resolveWheels(packages, localWheelDir, pythonVersion) {
+  const pythonTag = `${pythonVersion.major}${pythonVersion.minor}`;
+  info(
+    `Looking for cp${pythonTag} and generic wheels in ${localWheelDir}`
+  );
   const localWheels = {};
   if (localWheelDir) {
     const entries = await (0,promises_namespaceObject.readdir)(localWheelDir);
@@ -31605,55 +31602,36 @@ async function installPackages(packages, localWheelDir, requirementsFiles) {
       }
     }
   }
-  core_debug(`Resolved local wheels: ${JSON.stringify(localWheels)}`);
 
-  // Collect wheel paths
-  const wheelPaths = [];
-  for (const pkg of packages) {
+  return packages.map(pkg => {
     const packageName = pkg.split('[')[0];
-    if (localWheels[packageName]) {
-      const wheelPath = localWheels[packageName];
-      wheelPaths.push(`"${wheelPath}${pkg.slice(packageName.length)}"`);
-    } else {
-      setFailed(`Package ${pkg} not found locally.`);
-      return;
+    const wheelPath = localWheels[packageName];
+    if (!wheelPath) {
+      throw new Error(`Package ${pkg} not found locally.`);
     }
-  }
-  core_debug(`Collected wheel paths: ${wheelPaths}`);
+    info(`${pkg}: ${wheelPath}`);
+    return wheelPath + pkg.slice(packageName.length);
+  });
+}
 
-  // Collect requirements files
-  const requirementsArgs = requirementsFiles.map(reqFile => `-r ${reqFile}`);
-  core_debug(`Requirements arguments: ${requirementsArgs}`);
-
-  // Install all wheels and requirements in one command
-  const installArgs = [...wheelPaths, ...requirementsArgs];
-  if (installArgs.length > 0) {
-    core_debug(`Installing packages with arguments: ${installArgs.join(' ')}`);
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        core_debug(`Attempt ${attempt} of 3`);
-        const { stdout, stderr } = await execAsync(
-          `python -m pip install ${installArgs.join(' ')}`,
-          {
-            stdio: 'inherit'
-          }
-        );
-        if (stdout) {
-          core_debug('stdout:', stdout);
-        }
-        if (stderr) {
-          core_error('stderr:', stderr);
-        }
-        break;
-      } catch (error) {
-        core_error(`Attempt ${attempt + 1} failed:`, error.message);
-        if (attempt === 2) {
-          throw error;
-        }
-        const sleepTime = Math.pow(2, attempt) * 1000;
-        core_debug(`Waiting ${sleepTime / 1000} seconds before retry...`);
-        await new Promise(resolve => setTimeout(resolve, sleepTime));
-      }
+async function installPackages(args) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const label = `pip install (attempt ${attempt}/${maxAttempts})`;
+    const start = performance.now();
+    const elapsed = () => `${((performance.now() - start) / 1000).toFixed(1)}s`;
+    try {
+      await group(label, () =>
+        exec_exec('python', ['-m', 'pip', 'install', ...args])
+      );
+      info(`${label} succeeded in ${elapsed()}`);
+      return;
+    } catch (error) {
+      const message = `${label} failed after ${elapsed()}: ${error.message}`;
+      if (attempt === maxAttempts) throw new Error(message);
+      const delay = 2 ** (attempt - 1);
+      warning(`${message}. Retrying in ${delay}s.`);
+      await new Promise(resolve => setTimeout(resolve, delay * 1000));
     }
   }
 }
@@ -31662,16 +31640,33 @@ async function run() {
   try {
     const packagesInput = getInput('packages');
     const localWheelDir = getInput('local_wheel_dir') || null;
-    const requirementsInput = getInput('requirements_files') || '';
     const packages = packagesInput.split(';');
-    const requirementsFiles = requirementsInput
+    const requirementsFiles = getInput('requirements_files')
       .split(';')
       .filter(Boolean)
       .map(reqFile => external_path_namespaceObject.normalize(reqFile));
     const normalizedLocalWheelDir = localWheelDir
       ? external_path_namespaceObject.normalize(localWheelDir)
       : null;
-    await installPackages(packages, normalizedLocalWheelDir, requirementsFiles);
+
+    const pythonVersion = await group(
+      'Detect Python version',
+      async () => {
+        const version = await getPythonVersion();
+        info(`Python ${version.major}.${version.minor}.${version.patch}`);
+        return version;
+      }
+    );
+    const wheelPaths = await group(
+      'Resolve local wheels and requirements',
+      async () => {
+        for (const file of requirementsFiles)
+          info(`Requirements: ${file}`);
+        return resolveWheels(packages, normalizedLocalWheelDir, pythonVersion);
+      }
+    );
+    const requirementsArgs = requirementsFiles.flatMap(file => ['-r', file]);
+    await installPackages([...wheelPaths, ...requirementsArgs]);
   } catch (error) {
     setFailed(error.message);
   }

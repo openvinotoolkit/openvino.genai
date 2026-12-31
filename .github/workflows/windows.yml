@@ -489,38 +489,48 @@ jobs:
         with:
           toolset: 14.42 # v2022
 
-      - name: Build genai wheel
+      - name: Install GenAI wheel build dependencies
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $pythonCommand = "py -${{ matrix.python-version }} -c `"import sys; print(f'{sys.executable}')`""
           $pythonExecutablePath = & cmd /c $pythonCommand
+          "WHEEL_PYTHON=$pythonExecutablePath" >> $env:GITHUB_ENV
 
           # Install build requirements read from pyproject so the list isn't duplicated here; --no-build-isolation skips pip's auto build-deps and a stable OpenVINO path keeps ccache warm.
           & $pythonExecutablePath -m pip install tomli
           $buildReqs = @(& $pythonExecutablePath -c "import sys, tomli; print('\n'.join(tomli.load(open(sys.argv[1], 'rb'))['build-system']['requires']))" "${{ env.SRC_DIR }}/pyproject.toml")
           & $pythonExecutablePath -m pip install @buildReqs ${{ needs.openvino_download.outputs.ov_wheel_source }}
 
+          if ('${{ matrix.python-version }}'.EndsWith('t')) {
+            # Windows ships a single pyconfig.h for both ABIs, so only CMake >= 3.30 resolves pythonXYt.lib
+            & $pythonExecutablePath -m pip install "cmake>=3.30"
+          }
+        working-directory: ${{ env.OV_INSTALL_DIR }}
+
+      - name: Build genai wheel
+        run: |
           # Free-threaded interpreters ship without the GIL, so the bindings must be built accordingly.
           # py-build-cmake only reads the `local`, `cross` and `override` config settings, any other
           # key (`cmake.args`, ...) is silently ignored, hence the `override=` form below.
           $gilOption = if ('${{ matrix.python-version }}'.EndsWith('t')) { 'OFF' } else { 'ON' }
-          if ($gilOption -eq 'OFF') {
-            # Windows ships a single pyconfig.h for both ABIs, so only CMake >= 3.30 resolves pythonXYt.lib
-            & $pythonExecutablePath -m pip install "cmake>=3.30"
-          }
-
-          & $pythonExecutablePath -m pip wheel -v --no-deps --no-build-isolation --wheel-dir ${{ env.WHEELS_DIR }} `
+          & $env:WHEEL_PYTHON -m pip wheel -v --no-deps --no-build-isolation --wheel-dir ${{ env.WHEELS_DIR }} `
             --config-settings=override=cmake.generator='Ninja' `
             --config-settings=override=cmake.build_path='${{ env.BUILD_DIR }}/genai' `
             --config-settings=override=cmake.options.ENABLE_GIL_PYTHON_API="$gilOption" `
             --config-settings='override=wheel.build_tag="${{ github.run_number }}"' `
             ${{ needs.openvino_download.outputs.ov_wheel_source }} `
             ${{ env.SRC_DIR }}
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        working-directory: ${{ env.OV_INSTALL_DIR }}
 
-          # Downstream tests run on Python 3.11 only, so make sure the wheel loads in its own interpreter
-          & $pythonExecutablePath -m pip install --no-deps (Get-ChildItem "${{ env.WHEELS_DIR }}\openvino_genai-*.whl").FullName
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $pythonExecutablePath -c "import openvino_genai; print(openvino_genai.__version__)"
+      - name: Install GenAI wheel for smoke test
+        run: |
+          & $env:WHEEL_PYTHON -m pip install --no-deps (Get-ChildItem "${{ env.WHEELS_DIR }}\openvino_genai-*.whl").FullName
+        working-directory: ${{ env.OV_INSTALL_DIR }}
+
+      # Downstream tests run on Python 3.11 only, so check each wheel in its own interpreter.
+      - name: Smoke test GenAI wheel
+        run: |
+          & $env:WHEEL_PYTHON -c "import openvino_genai; print(openvino_genai.__version__)"
         working-directory: ${{ env.OV_INSTALL_DIR }}
 
       - name: Show ccache stats
@@ -821,18 +831,40 @@ jobs:
           requirements_files: "${{ env.SRC_DIR }}/tests/python_tests/requirements.txt"
           local_wheel_dir: ${{ env.INSTALL_DIR }}/wheels
 
-      - name: Tests
+      - name: Install test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
         run: |
           # Fail on the first native command with a non-zero exit code, not only on the last one.
           $PSNativeCommandUseErrorActionPreference = $true
+          ${{ matrix.test.install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           ${{ matrix.test.cmd }}
         working-directory: ${{ env.SRC_DIR }}
-        env:
+        env: &wheel_test_env
           # Reruns tests that fail on Hugging Face Hub rate limits and network errors. Keep the pattern in sync with
           # WWB_TRANSIENT_ERROR in tools/who_what_benchmark/tests/conftest.py, which retries the failed wwb command.
           PYTEST_ADDOPTS: >-
             --reruns 2 --reruns-delay 30 --max-suite-reruns 2
             --only-rerun "Too Many Requests|\b5\d\d Server Error|Gateway Time-?out|Temporary failure in name resolution|Name or service not known|nodename nor servname provided|getaddrinfo failed|Connection reset by peer|forcibly closed by the remote host|Server disconnected without sending a response|Read timed out|The read operation timed out"
+
+      - name: Install dependencies for second test phase
+        if: ${{ matrix.test.second_install_cmd != '' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ${{ matrix.test.second_install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Tests (second phase)
+        if: ${{ matrix.test.second_cmd != '' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ${{ matrix.test.second_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+        env: *wheel_test_env
 
   genai_misaki_parity:
     name: Misaki C++ Parity (Windows)
@@ -958,13 +990,18 @@ jobs:
           New-Item -ItemType Junction -Path node_modules/openvino-node/bin -Target ${{ env.INSTALL_DIR }}/openvino_node_npm_package/bin | Out-Null
           npm install --verbose
 
+      - name: Install sample test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ${{ matrix.test.install_cmd }}
+
       - name: Test Samples (Python and C++)
         run: |
-          # Required for C++ samples. `env.PATH: "%PATH%"` is not expanded by GHA, produces `PATH: "%PATH%"` literally. Expansion required for `pip install git+https`. If `PATH` not expanded correctly `git` is not found and installation fails.
+          # Prepend the C++ runtime directories without replacing the existing PATH.
           $env:PATH = "${{ env.INSTALL_DIR }}/runtime/bin/intel64/${{ matrix.build-type }};${{ env.INSTALL_DIR }}/runtime/3rdparty/tbb/bin;$env:PATH"
           # Fail on the first native command with a non-zero exit code, not only on the last one.
           $PSNativeCommandUseErrorActionPreference = $true
-          ${{ matrix.test.extra_cmd }}
           python -m pytest -vs ${{ env.SRC_DIR }}/${{ matrix.test.cmd }} -m "${{ matrix.test.marker }}"
         env:
           SAMPLES_PY_DIR: "${{ env.INSTALL_DIR }}/samples/python"

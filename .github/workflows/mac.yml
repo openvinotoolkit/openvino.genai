@@ -294,13 +294,16 @@ jobs:
               ${{ env.SRC_DIR }}/thirdparty/openvino_tokenizers
         working-directory: ${{ env.OV_INSTALL_DIR }}
 
-      - name: Build GenAI Wheel
+      - name: Install GenAI wheel build dependencies
         run: |
           # Install build requirements read from pyproject so the list isn't duplicated here; --no-build-isolation skips pip's auto build-deps and a stable OpenVINO path keeps ccache warm.
           build_reqs=()
           while IFS= read -r req; do build_reqs+=("$req"); done < <(python -c "import sys, tomllib; print('\n'.join(tomllib.load(open(sys.argv[1], 'rb'))['build-system']['requires']))" "${{ env.SRC_DIR }}/pyproject.toml")
           python -m pip install "${build_reqs[@]}" ${{ needs.openvino_download.outputs.ov_wheel_source }}
+        working-directory: ${{ env.OV_INSTALL_DIR }}
 
+      - name: Build GenAI Wheel
+        run: |
           python -m pip wheel -v --no-deps --no-build-isolation --wheel-dir ${{ env.WHEELS_DIR }} \
               --config-settings=cmake.args="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_COMPILER_LAUNCHER=ccache" \
               --config-settings=override=cmake.generator="Ninja" \
@@ -523,15 +526,31 @@ jobs:
           CMAKE_C_COMPILER_LAUNCHER: ""
         run: python -m pip install --prefer-binary -c "${{ env.SRC_DIR }}/tests/python_tests/constraints-wwb.txt" llama-cpp-python
 
+      - name: Install test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
+        run: ${{ matrix.test.install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
       - name: Tests
         run: ${{ matrix.test.cmd }}
         working-directory: ${{ env.SRC_DIR }}
-        env:
+        env: &wheel_test_env
           # Reruns tests that fail on Hugging Face Hub rate limits and network errors. Keep the pattern in sync with
           # WWB_TRANSIENT_ERROR in tools/who_what_benchmark/tests/conftest.py, which retries the failed wwb command.
           PYTEST_ADDOPTS: >-
             --reruns 2 --reruns-delay 30 --max-suite-reruns 2
             --only-rerun "Too Many Requests|\b5\d\d Server Error|Gateway Time-?out|Temporary failure in name resolution|Name or service not known|nodename nor servname provided|getaddrinfo failed|Connection reset by peer|forcibly closed by the remote host|Server disconnected without sending a response|Read timed out|The read operation timed out"
+
+      - name: Install dependencies for second test phase
+        if: ${{ matrix.test.second_install_cmd != '' }}
+        run: ${{ matrix.test.second_install_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+
+      - name: Tests (second phase)
+        if: ${{ matrix.test.second_cmd != '' }}
+        run: ${{ matrix.test.second_cmd }}
+        working-directory: ${{ env.SRC_DIR }}
+        env: *wheel_test_env
 
   genai_samples_tests:
     name: Samples ${{ matrix.test.name }} (${{ matrix.build-type }})
@@ -612,10 +631,15 @@ jobs:
           rm -rf node_modules/openvino-node/bin && ln -sfn ${{ env.INSTALL_DIR }}/openvino_node_npm_package/bin node_modules/openvino-node/bin
           npm install --verbose
 
+      - name: Install sample test dependencies
+        if: ${{ matrix.test.install_cmd != '' }}
+        run: |
+          source ${{ env.INSTALL_DIR }}/setupvars.sh
+          ${{ matrix.test.install_cmd }}
+
       - name: Test Samples (Python and C++)
         run: |
           source ${{ env.INSTALL_DIR }}/setupvars.sh
-          ${{ matrix.test.extra_cmd }}
           python -m pytest -vs ${{ env.SRC_DIR }}/${{ matrix.test.cmd }} -m "${{ matrix.test.marker }}"
         env:
           SAMPLES_PY_DIR: "${{ env.INSTALL_DIR }}/samples/python"
