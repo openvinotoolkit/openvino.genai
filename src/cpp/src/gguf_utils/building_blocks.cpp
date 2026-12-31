@@ -620,12 +620,12 @@ ov::Output<ov::Node> make_int8_weights(
     return std::make_shared<ov::op::v0::Convert>(w_zp_s_r, ov::element::f32);
 }
 
-ov::Output<ov::Node> make_int4_weights(
-    const std::string& key,
-    const std::unordered_map<std::string, ov::Tensor>& consts,
-    bool reorder,
-    int head_size,
-    size_t group_size = 32) { // Assuming GGML_QUANTIZATION_GROUP_SIZE = 32
+ov::Output<ov::Node> make_int4_weights(const std::string& key,
+                                       const std::unordered_map<std::string, ov::Tensor>& consts,
+                                       bool reorder,
+                                       int head_size,
+                                       bool fractional_zero_points = false,
+                                       size_t group_size = 32) {  // Assuming GGML_QUANTIZATION_GROUP_SIZE = 32
 
     ov::Tensor weight = get_tensor(consts, key + ".weight");
 
@@ -661,19 +661,35 @@ ov::Output<ov::Node> make_int4_weights(
     weights_node->get_rt_info()["__gguf_tensor_holde"] = weight;
     auto weights_f16 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f16);
 
-    // Pack zero points: two subsequent values into one
     const ov::float16* bias_data = biases.data<ov::element_type_traits<ov::element::f16>::value_type>();
     const ov::float16* scale_data = scales.data<ov::element_type_traits<ov::element::f16>::value_type>();
-    ov::Tensor zero_point_tensor(ov::element::u4, scale_bias_shape);
-    uint8_t* zero_point_data = static_cast<uint8_t*>(zero_point_tensor.data());
-    for (size_t i = 0; i < zero_point_tensor.get_byte_size(); ++i) {
-        uint8_t bias1 = (uint8_t)std::round(-1.f * static_cast<float>(bias_data[i * 2]) / static_cast<float>(scale_data[i * 2]));
-        uint8_t bias2 = (uint8_t)std::round(-1.f * static_cast<float>(bias_data[i * 2 + 1]) / static_cast<float>(scale_data[i * 2 + 1]));
-        zero_point_data[i] = (bias2 << 4) | (bias1 & 0x0F);
+    ov::Output<ov::Node> zero_points_f16;
+    if (fractional_zero_points) {
+        // The offset of a block is usually not a whole number of scale steps, so a rounded zero point
+        // shifts every weight of the block. With zp = -bias / scale kept fractional,
+        // (q - zp) * scale == q * scale + bias, which is how llama.cpp dequantizes these blocks.
+        ov::Tensor zero_point_tensor(ov::element::f16, scale_bias_shape);
+        ov::float16* zero_point_data = zero_point_tensor.data<ov::element_type_traits<ov::element::f16>::value_type>();
+        for (size_t i = 0; i < zero_point_tensor.get_size(); ++i) {
+            const float scale = static_cast<float>(scale_data[i]);
+            zero_point_data[i] =
+                scale == 0.f ? ov::float16(0.f) : ov::float16(-1.f * static_cast<float>(bias_data[i]) / scale);
+        }
+        zero_points_f16 = std::make_shared<ov::op::v0::Constant>(zero_point_tensor);
+    } else {
+        // Pack zero points: two subsequent values into one
+        ov::Tensor zero_point_tensor(ov::element::u4, scale_bias_shape);
+        uint8_t* zero_point_data = static_cast<uint8_t*>(zero_point_tensor.data());
+        for (size_t i = 0; i < zero_point_tensor.get_byte_size(); ++i) {
+            uint8_t bias1 = (uint8_t)std::round(-1.f * static_cast<float>(bias_data[i * 2]) /
+                                                static_cast<float>(scale_data[i * 2]));
+            uint8_t bias2 = (uint8_t)std::round(-1.f * static_cast<float>(bias_data[i * 2 + 1]) /
+                                                static_cast<float>(scale_data[i * 2 + 1]));
+            zero_point_data[i] = (bias2 << 4) | (bias1 & 0x0F);
+        }
+        auto zero_points_node = std::make_shared<ov::op::v0::Constant>(zero_point_tensor);
+        zero_points_f16 = std::make_shared<ov::op::v0::Convert>(zero_points_node, ov::element::f16);
     }
-
-    auto zero_points_node = std::make_shared<ov::op::v0::Constant>(zero_point_tensor);
-    auto zero_points_f16 = std::make_shared<ov::op::v0::Convert>(zero_points_node, ov::element::f16);
 
     auto scales_f16 = std::make_shared<ov::op::v0::Constant>(scales);
 
@@ -707,7 +723,9 @@ ov::Output<ov::Node> make_weights_subgraph(const std::string& key,
     case gguf_tensor_type::GGUF_TYPE_Q4_0:
         return make_int4_weights(key, consts, reorder, head_size);
     case gguf_tensor_type::GGUF_TYPE_Q4_1:
-        return make_int4_weights(key, consts, reorder, head_size);
+        // An integer zero point is faster on CPU, but it can't hold the offset of a Q4_1 block exactly.
+        // Q4_1 is a legacy format and not the performance-critical one, so keep the exact value.
+        return make_int4_weights(key, consts, reorder, head_size, /*fractional_zero_points=*/true);
     case gguf_tensor_type::GGUF_TYPE_Q4_K:
         return make_int4_weights(key, consts, reorder, head_size);
     case gguf_tensor_type::GGUF_TYPE_Q6_K:

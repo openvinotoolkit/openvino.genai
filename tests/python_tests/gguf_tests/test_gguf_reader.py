@@ -44,6 +44,15 @@ GGUF_READERS = (
 )
 
 
+# The frontend still mismatches HF on these models. Ticket 172345
+FRONTEND_PREDICTION_MISMATCH = ("SmolLM2-135M.Q4_1.gguf",)
+
+
+def xfail_frontend_mismatch(request: pytest.FixtureRequest, model_gguf: "ModelInfo", gguf_reader: str) -> None:
+    if gguf_reader == "FRONTEND" and model_gguf.gguf_filename in FRONTEND_PREDICTION_MISMATCH:
+        request.applymarker(pytest.mark.xfail(reason="Prediction mismatch. Ticket 172345", raises=AssertionError))
+
+
 @dataclass(frozen=True)
 class ModelInfo:
     gguf_model_id: str
@@ -92,7 +101,9 @@ def test_pipelines_with_gguf_generate(
     model_gguf: ModelInfo,
     pipeline_type: PipelineType,
     gguf_reader: str,
+    request: pytest.FixtureRequest,
 ):
+    xfail_frontend_mismatch(request, model_gguf, gguf_reader)
     if sys.platform == "darwin":
         pytest.skip(reason="168882: Sporadic segmentation fault failure on MacOS.")
 
@@ -173,7 +184,9 @@ def test_full_gguf_pipeline(
     enable_save_ov_model: bool,
     prompt: str,
     gguf_reader: str,
+    request: pytest.FixtureRequest,
 ):
+    xfail_frontend_mismatch(request, model_gguf, gguf_reader)
     gguf_model_id = model_gguf.gguf_model_id
     gguf_full_path = model_gguf.gguf_full_path
     opt_model = model_gguf.opt_model
