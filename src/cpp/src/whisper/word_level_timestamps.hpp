@@ -14,7 +14,8 @@
 namespace ov::genai {
 
 std::vector<ov::genai::WhisperWordTiming> add_word_level_timestamps(const SotTokensResult& sot_result,
-                                                                    const std::vector<int64_t>& text_tokens,
+                                                                    const std::vector<int64_t>& input_tokens,
+                                                                    const std::vector<int64_t>& retained_tokens,
                                                                     ov::genai::Tokenizer& tokenizer,
                                                                     std::shared_ptr<ov::genai::WhisperDecoder> decoder,
                                                                     const ov::Tensor& hidden_state_tensor,
