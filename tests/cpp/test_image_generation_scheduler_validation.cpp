@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <vector>
 
 #include "image_generation/schedulers/ddim.hpp"
 #include "image_generation/schedulers/euler_ancestral_discrete.hpp"
@@ -49,4 +50,26 @@ TEST(ImageGenerationSchedulerValidation, LCMStepRejectsZeroImagesPerPrompt) {
     ov::Tensor latents(ov::element::f32, ov::Shape{0, 4, 8, 8});
     ov::Tensor noise_pred(ov::element::f32, ov::Shape{0, 4, 8, 8});
     EXPECT_THROW(scheduler.step(noise_pred, latents, 0, nullptr), ov::Exception);
+}
+
+template <typename SchedulerT>
+std::vector<int64_t> trailing_timesteps(typename SchedulerT::Config config, size_t num_inference_steps) {
+    config.timestep_spacing = TimestepSpacing::TRAILING;
+    SchedulerT scheduler{config};
+    scheduler.set_timesteps(num_inference_steps, 1.0f);
+    return scheduler.get_timesteps();
+}
+
+// 1000 / 9 is not exact in float, which must not add an extra step at timestep -1.
+TEST(ImageGenerationSchedulerValidation, TrailingSpacingReturnsRequestedNumberOfTimesteps) {
+    const std::vector<int64_t> expected{999, 888, 777, 666, 555, 443, 332, 221, 110};
+    EXPECT_EQ(trailing_timesteps<DDIMScheduler>({}, 9), expected);
+    EXPECT_EQ(trailing_timesteps<EulerAncestralDiscreteScheduler>({}, 9), expected);
+    EXPECT_EQ(trailing_timesteps<EulerDiscreteScheduler>({}, 9), expected);
+
+    // PNDM with skip_prk_steps repeats the second timestep for its PLMS warm-up.
+    PNDMScheduler::Config pndm_config{};
+    pndm_config.skip_prk_steps = true;
+    const std::vector<int64_t> expected_pndm{999, 888, 888, 777, 666, 555, 443, 332, 221, 110};
+    EXPECT_EQ(trailing_timesteps<PNDMScheduler>(pndm_config, 9), expected_pndm);
 }
