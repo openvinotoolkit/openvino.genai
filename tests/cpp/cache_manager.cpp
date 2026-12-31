@@ -3,6 +3,8 @@
 //
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <numeric>
 #include "openvino/runtime/core.hpp"
 #include "continuous_batching/scheduler.hpp"
 #include "continuous_batching/cache/cache_orchestrator.hpp"
@@ -156,4 +158,63 @@ TEST(TestCacheManager, hidden_states_count_against_available_memory_for_explicit
     EXPECT_NO_THROW(CacheOrchestrator::create(request, kv_only, exactly_kv_memory));
     SchedulerConfig with_hidden_states = make_prefix_caching_config(0, num_kv_blocks);
     EXPECT_THROW(CacheOrchestrator::create(request, with_hidden_states, exactly_kv_memory, 1), ov::Exception);
+}
+
+// Chunked mode adds one chunk per growth step, sized from the shortfall (rounded up to the granule) and at least 1/16 of
+// the blocks already allocated, so chunk sizes differ between steps.
+TEST(TestCacheManager, test_gpu_chunked_grow_by_variable_sized_chunks) {
+    ov::Core core;
+    auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "No GPU device available on this machine.";
+    }
+
+    ov::InferRequest request =
+        core.compile_model(get_dummy_model_with_kv_chunk_table(core, /*num_layers=*/2), "GPU").create_infer_request();
+    auto cache_manager = std::make_shared<KVCacheManager>(request,
+                                                          /*use_chunked_kv_cache=*/true,
+                                                          /*granule_blocks=*/2);
+
+    cache_manager->allocate_cache_if_needed(6);   // shortfall 6, already a multiple of 2
+    EXPECT_EQ(cache_manager->get_num_allocated_blocks(), 6);
+    cache_manager->allocate_cache_if_needed(6);   // already satisfied
+    EXPECT_EQ(cache_manager->get_num_allocated_blocks(), 6);
+    cache_manager->allocate_cache_if_needed(7);   // shortfall 1, rounded up to the granule: 2
+    EXPECT_EQ(cache_manager->get_num_allocated_blocks(), 8);
+    cache_manager->allocate_cache_if_needed(64);  // shortfall 56
+    EXPECT_EQ(cache_manager->get_num_allocated_blocks(), 64);
+    cache_manager->allocate_cache_if_needed(65);  // shortfall 1, but the floor is 64 / 16 = 4
+    EXPECT_EQ(cache_manager->get_num_allocated_blocks(), 68);
+}
+
+TEST(TestCacheManager, test_gpu_chunked_preserve_and_copy_data_across_unequal_chunks) {
+    ov::Core core;
+    auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "No GPU device available on this machine.";
+    }
+
+    ov::InferRequest request =
+        core.compile_model(get_dummy_model_with_kv_chunk_table(core, /*num_layers=*/2), "GPU").create_infer_request();
+    auto cache_manager = std::make_shared<KVCacheManager>(request,
+                                                          /*use_chunked_kv_cache=*/true,
+                                                          /*granule_blocks=*/2);
+
+    // Chunks of 4, 2 and 6 blocks: blocks [0,4), [4,6) and [6,12).
+    cache_manager->allocate_cache_if_needed(3);
+    cache_manager->allocate_cache_if_needed(5);
+    std::vector<uint8_t> first(cache_manager->get_block_size_in_bytes()), second(cache_manager->get_block_size_in_bytes());
+    std::iota(first.begin(), first.end(), static_cast<uint8_t>(1));
+    std::iota(second.begin(), second.end(), static_cast<uint8_t>(101));
+    cache_manager->write_block(/*block_id=*/3, first);    // last block of chunk 0
+    cache_manager->write_block(/*block_id=*/4, second);   // first block of chunk 1
+
+    cache_manager->allocate_cache_if_needed(11);
+    EXPECT_EQ(cache_manager->get_num_allocated_blocks(), 12);
+    EXPECT_EQ(cache_manager->read_block(3), first);
+    EXPECT_EQ(cache_manager->read_block(4), second);
+
+    cache_manager->copy_blocks({{3, {9}}, {4, {11}}});    // into the middle and last block of chunk 2
+    EXPECT_EQ(cache_manager->read_block(9), first);
+    EXPECT_EQ(cache_manager->read_block(11), second);
 }

@@ -244,7 +244,9 @@ public:
 
     void allocate_cache_if_needed() {
         for (auto& [type, block_mgr] : m_block_managers) {
-            m_cache_managers.at(type)->allocate_cache_if_needed(block_mgr->get_total_block_count());
+            auto& cache_mgr = m_cache_managers.at(type);
+            cache_mgr->allocate_cache_if_needed(block_mgr->get_total_block_count());
+            block_mgr->set_chunk_boundaries(cache_mgr->get_chunk_first_blocks());
         }
         for (auto& [type, block_indices] : m_pending_zero_blocks) {
             m_cache_managers.at(type)->zero_blocks(block_indices);
@@ -289,7 +291,16 @@ public:
         size_t prompt_size = 0) {
         std::map<CacheType, std::map<size_t, std::list<size_t>>> per_type;
         for (auto& [type, block_mgr] : m_block_managers) {
+            const size_t free_before = block_mgr->num_free_blocks();
             auto copy_map = block_mgr->allocate_tokens(sequence, seq_group, num_tokens, prompt_size);
+            const size_t free_after = block_mgr->num_free_blocks();
+            if (free_after < free_before) {
+                GENAI_INFO("[KV_TRACE] logical_pool_allocate type=%d seq=%llu free_before=%zu free_after=%zu",
+                           static_cast<int>(type),
+                           static_cast<unsigned long long>(sequence->get_id()),
+                           free_before,
+                           free_after);
+            }
             queue_linear_attention_initial_state_zero(type, *block_mgr, seq_group);
             if (!copy_map.empty()) {
                 per_type[type] = std::move(copy_map);
@@ -712,7 +723,14 @@ public:
         bool grew_capacity = false;
         for (auto& [type, block_mgr] : m_block_managers) {
             if (!block_mgr->is_fixed_size_per_sequence()) {
-                grew_capacity = block_mgr->grow_capacity_by_tokens(num_tokens) || grew_capacity;
+                const size_t old_blocks = block_mgr->get_total_block_count();
+                const size_t free_before = block_mgr->num_free_blocks();
+                const bool grew = block_mgr->grow_capacity_by_tokens(num_tokens);
+                if (grew) {
+                    GENAI_INFO("[KV_TRACE] capacity_grow reason=token_quantum type=%d tokens=%zu old_blocks=%zu new_blocks=%zu free_before=%zu free_after=%zu",
+                               static_cast<int>(type), num_tokens, old_blocks, block_mgr->get_total_block_count(), free_before, block_mgr->num_free_blocks());
+                }
+                grew_capacity = grew || grew_capacity;
             }
         }
         return grew_capacity;
@@ -727,7 +745,19 @@ public:
     void ensure_sequence_token_capacity(const std::vector<std::pair<size_t, size_t>>& sequence_token_targets) {
         for (auto& [type, block_mgr] : m_block_managers) {
             if (!block_mgr->is_fixed_size_per_sequence()) {
+                const size_t old_blocks = block_mgr->get_total_block_count();
+                const size_t free_before = block_mgr->num_free_blocks();
                 block_mgr->ensure_sequence_token_capacity(sequence_token_targets);
+                const size_t new_blocks = block_mgr->get_total_block_count();
+                const size_t free_after = block_mgr->num_free_blocks();
+                if (new_blocks > old_blocks) {
+                    GENAI_INFO("[KV_TRACE] capacity_grow reason=sequence_targets type=%d old_blocks=%zu new_blocks=%zu free_before=%zu free_after=%zu",
+                               static_cast<int>(type),
+                               old_blocks,
+                               new_blocks,
+                               free_before,
+                               free_after);
+                }
             }
         }
     }
@@ -741,8 +771,13 @@ public:
         for (auto& [type, block_mgr] : m_block_managers) {
             if (block_mgr->is_fixed_size_per_sequence()) {
                 const size_t additional_blocks = num_seqs * block_mgr->get_fixed_blocks_per_sequence();
-                block_mgr->increase_block_count_up_to(
-                    block_mgr->get_total_block_count() + additional_blocks);
+                const size_t old_blocks = block_mgr->get_total_block_count();
+                const size_t free_before = block_mgr->num_free_blocks();
+                block_mgr->increase_block_count_up_to(old_blocks + additional_blocks);
+                if (additional_blocks != 0) {
+                    GENAI_INFO("[KV_TRACE] capacity_grow reason=initial_sequences type=%d sequences=%zu old_blocks=%zu new_blocks=%zu free_before=%zu free_after=%zu",
+                               static_cast<int>(type), num_seqs, old_blocks, block_mgr->get_total_block_count(), free_before, block_mgr->num_free_blocks());
+                }
             }
         }
     }
@@ -776,8 +811,13 @@ public:
             const size_t required_blocks = block_mgr->required_blocks_count(seq_group);
             const size_t free_blocks = block_mgr->num_free_blocks();
             if (required_blocks > free_blocks) {
-                grew_capacity = block_mgr->increase_block_count_up_to(
-                    block_mgr->get_total_block_count() + required_blocks - free_blocks) || grew_capacity;
+                const size_t old_blocks = block_mgr->get_total_block_count();
+                const bool grew = block_mgr->increase_block_count_up_to(old_blocks + required_blocks - free_blocks);
+                if (grew) {
+                    GENAI_INFO("[KV_TRACE] capacity_grow reason=sequence_capacity type=%d old_blocks=%zu new_blocks=%zu free_before=%zu free_after=%zu",
+                               static_cast<int>(type), old_blocks, block_mgr->get_total_block_count(), free_blocks, block_mgr->num_free_blocks());
+                }
+                grew_capacity = grew || grew_capacity;
             }
         }
         return grew_capacity;
@@ -1101,7 +1141,7 @@ private:
 
         std::unique_ptr<KVCacheManager> kv_manager;
         if (KVCacheManager::has_cache_inputs(compiled_model)) {
-            kv_manager = std::make_unique<KVCacheManager>(infer_request);
+            kv_manager = std::make_unique<KVCacheManager>(infer_request, config.use_chunked_kv_cache);
         }
 
         std::unique_ptr<LinearAttentionCacheManager> la_manager;
@@ -1261,7 +1301,11 @@ private:
             config.num_kv_blocks,
             config.enable_prefix_caching,
             kv_manager->get_block_size(),
-            num_block_table_layers);
+            num_block_table_layers,
+            /* fixed_blocks_per_sequence = */ 0,
+            /* restore_latest_prefix_block_only = */ false,
+            /* max_total_blocks = */ 0,
+            /* lowest_block_first = */ config.use_chunked_kv_cache);
 
         register_cache_type(CacheType::KV_CACHE, std::move(kv_manager), std::move(block_manager),
                             per_layer_control);
