@@ -509,6 +509,10 @@ wwb --target-model fun-asr-openvino --gt-data gt.csv --model-type speech-recogni
 `--speech-language` forces the transcription language as a code (Fun-ASR-Nano-2512 supports `en`, `zh`,
 and `ja`). WWB defaults to `en`.
 
+You can also pass a local `.csv`, `.json`, or `.jsonl` manifest via `--dataset` containing audio file
+paths (default column/field `audio`, customizable with `--dataset-field`). Relative paths resolve
+against the manifest directory, and `--split` is ignored for local files.
+
 > **NOTE**: when overriding the default, pass the same `--speech-language` to the baseline and to the targets.
 
 ### API
