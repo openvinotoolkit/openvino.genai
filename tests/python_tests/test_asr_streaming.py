@@ -212,6 +212,16 @@ def test_asr_streaming_config_defaults_and_setters():
     assert (config.chunk_size_sec, config.window_max_chunk_num, config.window_rollback_chunk_num) == (0.5, 4, 1)
     assert (config.warmup_pass_num, config.context_rollback_token_num) == (0, 3)
 
+    kw_config = ov_genai.ASRStreamingConfig(chunk_size_sec=1.0, warmup_pass_num=2)
+    assert kw_config.chunk_size_sec == 1.0
+    assert kw_config.warmup_pass_num == 2
+    assert kw_config.window_max_chunk_num == 8
+    assert "ASRStreamingConfig(" in repr(kw_config)
+    assert "warmup_pass_num=2" in repr(kw_config)
+
+    with pytest.raises(TypeError):
+        ov_genai.ASRStreamingConfig(1.0)
+
 
 STREAMING_CHUNK_SAMPLES = 8000  # chunk_size_sec = 0.5 at 16 kHz.
 
