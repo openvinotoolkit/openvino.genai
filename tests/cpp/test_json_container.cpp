@@ -380,6 +380,28 @@ TEST(JsonContainerTest, object_operations) {
     EXPECT_EQ(jc.size(), 0);
 }
 
+TEST(JsonContainerTest, object_keys_with_json_pointer_special_characters) {
+    for (const std::string key : {"image/png", "/", "a/b/c", "~", "a~b", "~1", "~0"}) {
+        SCOPED_TRACE(key);
+
+        // Read a key that came from parsed JSON
+        const JsonContainer parsed = JsonContainer::from_json_string("{\"" + key + "\": \"value\"}");
+        ASSERT_TRUE(parsed.contains(key));
+        EXPECT_EQ(parsed[key].get_string(), "value");
+
+        // Write creates this exact key instead of nested objects
+        JsonContainer jc;
+        jc[key] = "value";
+        EXPECT_EQ(jc, parsed);
+
+        // Nested access goes through the escaped path as well
+        JsonContainer nested;
+        nested["outer"][key]["inner"] = 1;
+        EXPECT_TRUE(nested["outer"].contains(key));
+        EXPECT_EQ(nested["outer"][key]["inner"].get_int(), 1);
+    }
+}
+
 TEST(JsonContainerTest, container_conversion) {
     JsonContainer jc = "primitive";
     EXPECT_TRUE(jc.is_string());
