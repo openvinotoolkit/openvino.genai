@@ -114,6 +114,15 @@ LoRATensors group_lora_tensors(const ConstantMap& tensors, const LoRAPartsParser
         } else if(auto parsed = parts_parser.alpha(named_tensor.first)) {
             result[*parsed].alpha = named_tensor.second;
         } else {
+            // Unlike other ignored tensors, these belong to a layer that LoRA is applied to and change its output.
+            for (const char* unsupported :
+                 {"lora_magnitude_vector", "dora_scale", "lora_B.bias", "lora_embedding_A", "lora_embedding_B"}) {
+                OPENVINO_ASSERT(named_tensor.first.find(unsupported) == std::string::npos,
+                                "LoRA adapter has tensor \"",
+                                named_tensor.first,
+                                "\" that GenAI can't apply. DoRA, LoRA bias and LoRA for embedding layers "
+                                "aren't supported.");
+            }
             DEBUG_PRINT("Ignored LoRA tensor \"" << named_tensor.first << "\" because couldn't recognize expected name pattern." );
         }
     }
