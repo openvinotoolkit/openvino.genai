@@ -33,9 +33,7 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
         # optional metrics
         tokenization_time = iter_data.get("tokenization_time")
         detokenization_time = iter_data.get("detokenization_time")
-        tts_output_duration = iter_data.get("tts_output_duration_s")
         tts_sample_rate = iter_data.get("tts_sample_rate")
-        tts_rtf = iter_data.get("tts_rtf")
         max_rss_mem = iter_data.get("max_rss_mem_consumption")
         max_sys_mem = iter_data.get("max_sys_mem_consumption")
         rss_mem_increase = iter_data.get("max_rss_mem_increase")
@@ -83,12 +81,8 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
             "end": timestamp_end,
         }
 
-        if tts_output_duration is not None and tts_output_duration != "":
-            res_data["tts_output_duration"] = round(tts_output_duration, 5)
         if tts_sample_rate is not None and tts_sample_rate != "":
             res_data["tts_sample_rate"] = int(tts_sample_rate)
-        if tts_rtf is not None and tts_rtf != "":
-            res_data["tts_rtf"] = round(tts_rtf, 5)
         if "audio_duration_s" in iter_data:
             res_data["audio_duration"] = round(iter_data["audio_duration_s"], 5)
         if "rtf" in iter_data:
@@ -125,8 +119,6 @@ def write_result(report_file, model, framework, device, model_args, iter_data_li
         "second_infer_avg_latency",
         "tokenization_time",
         "detokenization_time",
-        "tts_output_duration",
-        "tts_rtf",
         "audio_duration",
         "rtf",
     ]

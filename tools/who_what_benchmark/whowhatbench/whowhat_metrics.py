@@ -241,9 +241,14 @@ def parse_alignment(answer) -> list:
 class AlignmentSimilarity:
     """Word-timestamp agreement between reference and target forced alignments.
 
-    Each answer is a list of (text, start_s, end_s) words. Words are compared by position: a boundary
-    (start or end) matches when the words have the same text and the times, rounded to whole milliseconds,
-    differ by at most `tolerance_ms`. Missing, extra or different words count as unmatched boundaries.
+    Each answer is a list of (text, start_s, end_s) words. The word texts are aligned as sequences, so a
+    missing, extra or different word does not shift the comparison of the words after it. For aligned words with
+    the same text, a boundary (start or end) matches when the times, rounded to whole milliseconds, differ by at
+    most `tolerance_ms`. Each missing, extra or different word adds two unmatched boundaries as a penalty, and the
+    result is normalized by the boundary count of the longer alignment.
+
+    Per sample, `first_mismatch_word` is the 0-based reference word index of the first word with an unmatched
+    boundary (-1 if all match), and `longest_matched_run` is the longest run of consecutive fully matched words.
     """
 
     def __init__(self, tolerance_ms: int = 1) -> None:
@@ -252,27 +257,51 @@ class AlignmentSimilarity:
     def _compare(self, reference, hypothesis):
         errors_ms = []
         matched = 0
-        for (ref_text, *ref_times), (hyp_text, *hyp_times) in zip(reference, hypothesis):
-            if ref_text != hyp_text:
-                continue
-            for ref_time, hyp_time in zip(ref_times, hyp_times):
-                # Compare integer milliseconds so that float subtraction cannot push an exact tolerance over it.
-                error_ms = abs(round(float(ref_time) * 1000) - round(float(hyp_time) * 1000))
-                errors_ms.append(float(error_ms))
-                matched += error_ms <= self.tolerance_ms
+        word_matched = [False] * len(reference)
+        matcher = SequenceMatcher(None, [w[0] for w in reference], [w[0] for w in hypothesis], autojunk=False)
+        for ref_start, hyp_start, size in matcher.get_matching_blocks():
+            for offset in range(size):
+                ref_idx = ref_start + offset
+                (_, *ref_times), (_, *hyp_times) = reference[ref_idx], hypothesis[hyp_start + offset]
+                boundaries_matched = 0
+                for ref_time, hyp_time in zip(ref_times, hyp_times):
+                    # Compare integer milliseconds so that float subtraction cannot push an exact tolerance over it.
+                    error_ms = abs(round(float(ref_time) * 1000) - round(float(hyp_time) * 1000))
+                    errors_ms.append(float(error_ms))
+                    boundaries_matched += error_ms <= self.tolerance_ms
+                matched += boundaries_matched
+                word_matched[ref_idx] = boundaries_matched == 2
         total = 2 * max(len(reference), len(hypothesis))
-        return matched, total, errors_ms
+        # Extra hypothesis words have no reference index, so they show up only in the similarity.
+        first_mismatch = next((i for i, ok in enumerate(word_matched) if not ok), -1)
+        if first_mismatch == -1 and len(hypothesis) > len(reference):
+            first_mismatch = len(reference)
+        longest_run = run = 0
+        for ok in word_matched:
+            run = run + 1 if ok else 0
+            longest_run = max(longest_run, run)
+        return matched, total, errors_ms, first_mismatch, longest_run
 
     def evaluate(self, gt, prediction):
-        per_prompt = {"similarity": [], "mean_boundary_error_ms": [], "max_boundary_error_ms": []}
+        per_prompt = {
+            "similarity": [],
+            "mean_boundary_error_ms": [],
+            "max_boundary_error_ms": [],
+            "first_mismatch_word": [],
+            "longest_matched_run": [],
+        }
         all_matched, all_total, all_errors = 0, 0, []
         for reference, hypothesis in zip(gt["answers"].values, prediction["answers"].values):
-            matched, total, errors_ms = self._compare(parse_alignment(reference), parse_alignment(hypothesis))
+            matched, total, errors_ms, first_mismatch, longest_run = self._compare(
+                parse_alignment(reference), parse_alignment(hypothesis)
+            )
             all_matched, all_total = all_matched + matched, all_total + total
             all_errors.extend(errors_ms)
             per_prompt["similarity"].append(matched / total if total else 1.0)
             per_prompt["mean_boundary_error_ms"].append(float(np.mean(errors_ms)) if errors_ms else float("nan"))
             per_prompt["max_boundary_error_ms"].append(float(np.max(errors_ms)) if errors_ms else float("nan"))
+            per_prompt["first_mismatch_word"].append(first_mismatch)
+            per_prompt["longest_matched_run"].append(longest_run)
 
         metric = {
             "similarity": all_matched / all_total if all_total else 1.0,

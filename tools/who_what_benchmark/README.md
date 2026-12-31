@@ -506,12 +506,18 @@ transcript of each audio sample. The audio and the transcript come from `--datas
 the transcript column is detected automatically (`raw_transcription`, `transcription`, `text`, `sentence` or
 `normalized_text`).
 
-Words are compared by position, and each word has a start and an end boundary. The metrics are:
+Word texts are aligned as sequences, so a missing, extra, or different word does not shift the comparison of the
+words after it. Each word has a start and an end boundary. The metrics are:
 
 * `similarity` - share of boundaries whose word text matches and whose time, rounded to whole milliseconds, differs
-  from `--base-model` by at most 1 ms. Missing, extra, or different words count as unmatched. The best is 1.0, higher-better.
+  from `--base-model` by at most 1 ms. Each missing, extra, or different word adds two unmatched boundaries, and the
+  result is normalized by the boundary count of the longer alignment. The best is 1.0, higher-better.
 * `mean_boundary_error_ms` and `max_boundary_error_ms` - absolute boundary time difference over words with
   matching text. The best is 0, lower-better. Qwen3-ForcedAligner predicts timestamps in steps of 80 ms.
+* Per sample, `first_mismatch_word` is the index of the first reference word with an unmatched boundary (-1 if none)
+  and `longest_matched_run` is the longest run of consecutive fully matched words.
+
+If the ground truth and the target have a different number of rows, the first rows common to both are compared.
 
 The OpenVINO backends need the split export of optimum-intel>=2.3.0. The `qwen-asr` package provides the `--hf`
 reference and the pre- and post-processing for the Optimum backend. `qwen-asr==0.0.6` pins `transformers==4.57.6` and
@@ -536,7 +542,9 @@ wwb --target-model qwen3-forced-aligner-int8 --gt-data gt.csv --model-type force
 wwb --target-model qwen3-forced-aligner-int8 --gt-data gt.csv --model-type forced-alignment --genai
 ```
 
-`--speech-language` sets the transcript language name, for example `English` (default) or `Chinese`.
+`--speech-language` sets the transcript language name, for example `English` or `Chinese`, for all samples. Without
+it, the dataset `language` column (FLEURS provides one) is used, then the `speech_language` column of `--gt-data`,
+then `English`. The language used is saved in the `speech_language` column of the ground truth and target CSVs.
 
 ### API
 The API provides a way to access to investigate the worst generated text examples.

@@ -1792,6 +1792,8 @@ def print_alignment_results(evaluator):
         logger.info("## similarity: %s", _format_score(e["similarity"]))
         logger.info("## mean boundary error, ms: %s", _format_score(e["mean_boundary_error_ms"]))
         logger.info("## max boundary error, ms: %s", _format_score(e["max_boundary_error_ms"]))
+        logger.info("## first mismatch word: %s", e["first_mismatch_word"])
+        logger.info("## longest matched run, words: %s", e["longest_matched_run"])
         pairs = zip_longest(parse_alignment(e["source_model"]), parse_alignment(e["optimized_model"]))
         for ref, actual in [pair for pair in pairs if pair[0] != pair[1]][:10]:
             logger.info("## Reference word: %s, actual word: %s", ref, actual)

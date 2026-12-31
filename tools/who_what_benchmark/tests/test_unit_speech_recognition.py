@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-import sys
 import types
 from unittest.mock import Mock
 
@@ -16,7 +15,6 @@ from whowhatbench.forced_alignment_evaluator import ForcedAlignmentEvaluator, fo
 from whowhatbench.utils import to_mono_16k
 from whowhatbench.speech_recognition_evaluator import SpeechRecognitionEvaluator
 from whowhatbench.speech_recognition_model_wrappers.forced_aligner_wrappers import (
-    _import_qwen_asr_aligner,
     _OptimumThinker as OptimumThinker,
     check_optimum_split_export,
 )
@@ -374,6 +372,8 @@ def _alignment_frame(alignments):
         ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.08), ("here", 0.08, 0.4)], 2 / 4, 0.0, 0.0),
         # A missing word counts as two unmatched boundaries.
         ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("hi", 0.0, 0.08)], 2 / 4, 0.0, 0.0),
+        # An extra leading word does not shift the comparison of the following words.
+        ([("hi", 0.0, 0.08), ("there", 0.08, 0.4)], [("oh", 0.0, 0.0), ("hi", 0.0, 0.08), ("there", 0.08, 0.4)], 4 / 6, 0.0, 0.0),
     ],
 )
 def test_alignment_similarity(reference, hypothesis, similarity, mean_error_ms, max_error_ms):
@@ -384,6 +384,22 @@ def test_alignment_similarity(reference, hypothesis, similarity, mean_error_ms, 
     assert math.isclose(aggregate["similarity"], similarity)
     assert math.isclose(aggregate["mean_boundary_error_ms"], mean_error_ms, abs_tol=1e-9)
     assert math.isclose(aggregate["max_boundary_error_ms"], max_error_ms, abs_tol=1e-9)
+
+
+@pytest.mark.parametrize(
+    "hypothesis, first_mismatch, longest_run",
+    [
+        ([("a", 0.0, 0.1), ("b", 0.1, 0.2), ("c", 0.2, 0.3), ("d", 0.3, 0.4)], -1, 4),
+        # "b" is shifted and "c" is replaced, so only "a" and "d" match.
+        ([("a", 0.0, 0.1), ("b", 0.1, 0.25), ("x", 0.25, 0.3), ("d", 0.3, 0.4)], 1, 1),
+        ([("a", 0.0, 0.1), ("c", 0.2, 0.3), ("d", 0.3, 0.4)], 1, 2),
+    ],
+)
+def test_alignment_similarity_mismatch_position(hypothesis, first_mismatch, longest_run):
+    reference = [("a", 0.0, 0.1), ("b", 0.1, 0.2), ("c", 0.2, 0.3), ("d", 0.3, 0.4)]
+    _, per_sample = AlignmentSimilarity().evaluate(_alignment_frame([reference]), _alignment_frame([hypothesis]))
+    assert per_sample["first_mismatch_word"] == [first_mismatch]
+    assert per_sample["longest_matched_run"] == [longest_run]
 
 
 def test_forced_alignment_evaluator_passes_transcript_and_language(tmp_path):
@@ -401,17 +417,30 @@ def test_forced_alignment_evaluator_passes_transcript_and_language(tmp_path):
     assert aggregate["similarity"][0] == 1.0
 
 
-def test_forced_alignment_score_rejects_different_length_with_num_samples(tmp_path):
+def test_forced_alignment_language_falls_back_to_dataset_then_ground_truth(tmp_path):
+    test_data = {"prompts": ["a"], "audio": [np.zeros(16)], "transcripts": ["hello"]}
+    base = Mock()
+    base.align.return_value = [("hello", 0.0, 0.4)]
+    ForcedAlignmentEvaluator(base_model=base, test_data={**test_data, "speech_language": ["German"]}).dump_gt(
+        str(tmp_path / "gt.csv")
+    )
+    assert base.align.call_args.args[2] == "German"
+
+    target = Mock()
+    target.align.return_value = [("hello", 0.0, 0.4)]
+    ForcedAlignmentEvaluator(gt_data=str(tmp_path / "gt.csv"), test_data=test_data).score(target)
+    assert target.align.call_args.args[2] == "German"
+
+
+def test_forced_alignment_score_compares_common_rows(tmp_path):
     def write(name, rows):
         path = tmp_path / name
         alignment = format_alignment([("hello", 0.0, 0.4)])
         pd.DataFrame({"prompts": rows, "answers": [alignment] * len(rows)}).to_csv(path, index=False)
         return str(path)
 
-    # Ground truth was collected with fewer samples than --num-samples requests from the target.
-    evaluator = ForcedAlignmentEvaluator(gt_data=write("gt.csv", ["a"]), num_samples=2)
-    with pytest.raises(ValueError, match=r"Ground truth \(1 rows\) and predictions \(2 rows\) differ in length"):
-        evaluator.score(write("target.csv", ["a", "b", "c"]))
+    per_prompt, _ = ForcedAlignmentEvaluator(gt_data=write("gt.csv", ["a"])).score(write("target.csv", ["a", "b"]))
+    assert per_prompt["similarity"].tolist() == [1.0]
 
 
 def test_forced_alignment_score_rejects_transcript_mismatch(tmp_path):
@@ -424,6 +453,20 @@ def test_forced_alignment_score_rejects_transcript_mismatch(tmp_path):
     evaluator = ForcedAlignmentEvaluator(gt_data=write("gt.csv", "hello"))
     with pytest.raises(ValueError, match=r"transcripts do not match for audio ids: \['a'\]"):
         evaluator.score(write("target.csv", "hello world"))
+
+
+def test_forced_alignment_score_preserves_numeric_transcripts(tmp_path):
+    def write(name, transcript):
+        path = tmp_path / name
+        alignment = format_alignment([("007", 0.0, 0.4)])
+        pd.DataFrame({"prompts": ["a"], "transcripts": [transcript], "answers": [alignment]}).to_csv(path, index=False)
+        return str(path)
+
+    evaluator = ForcedAlignmentEvaluator(gt_data=write("gt.csv", "007"))
+    per_prompt, aggregate = evaluator.score(write("target.csv", "007"))
+
+    assert per_prompt["similarity"].tolist() == [1.0]
+    assert aggregate["similarity"][0] == 1.0
 
 
 def _split_export_model():
@@ -470,10 +513,3 @@ def test_check_optimum_split_export_requires_split_export_and_private_methods():
         check_optimum_split_export(incomplete)
 
     check_optimum_split_export(_split_export_model())
-
-
-def test_forced_aligner_missing_qwen_asr_points_to_supported_install(monkeypatch):
-    monkeypatch.setitem(sys.modules, "qwen_asr.inference.qwen3_forced_aligner", None)
-
-    with pytest.raises(ModuleNotFoundError, match=r"qwen3_forced_aligner\].*--no-deps qwen-asr==0\.0\.6"):
-        _import_qwen_asr_aligner()

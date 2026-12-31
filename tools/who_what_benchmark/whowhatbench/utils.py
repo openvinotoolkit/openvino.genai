@@ -534,12 +534,14 @@ def load_audio_dataset(args, with_transcripts=False):
     data = data.cast_column(audio_field, Audio(decode=False))
     data = data.take(num_samples)
 
-    audios, ids, transcripts = [], [], []
+    audios, ids, transcripts, languages = [], [], [], []
     transcript_field = None
     for idx, row in enumerate(data):
         if with_transcripts:
             transcript_field = transcript_field or _find_transcript_field(row)
             transcripts.append(str(row[transcript_field]))
+            # FLEURS provides the language name, such as 'English', which Qwen3-ForcedAligner expects.
+            languages.append(str(row.get("language") or ""))
         raw = row[audio_field]
         if raw.get("bytes"):
             audio, sampling_rate = sf.read(io.BytesIO(raw["bytes"]), dtype="float32")
@@ -549,7 +551,10 @@ def load_audio_dataset(args, with_transcripts=False):
         ids.append(os.path.basename(raw["path"]) if raw.get("path") else str(idx))
 
     if with_transcripts:
-        return {"prompts": ids, "audio": audios, "transcripts": transcripts}
+        data = {"prompts": ids, "audio": audios, "transcripts": transcripts}
+        if any(languages):
+            data["speech_language"] = languages
+        return data
     return {"prompts": ids, "audio": audios}
 
 

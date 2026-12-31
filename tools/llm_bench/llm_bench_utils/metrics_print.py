@@ -199,7 +199,7 @@ def print_average_tts(iter_data_list, prompt_idx_list):
         generation_times = [data["generation_time"] for data in prompt_iters if data.get("generation_time", "") != ""]
         output_samples = [data["output_size"] for data in prompt_iters if data.get("output_size", "") != ""]
         output_durations = [
-            data["tts_output_duration_s"] for data in prompt_iters if data.get("tts_output_duration_s", "") != ""
+            data["audio_duration_s"] for data in prompt_iters if data.get("audio_duration_s", "") != ""
         ]
 
         avg_gen_time = sum(generation_times) / len(generation_times) if len(generation_times) > 0 else -1

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import logging
 import os
 from typing import Any, Union
 
@@ -11,7 +12,11 @@ from tqdm import tqdm
 from .registry import register_evaluator, BaseEvaluator
 from .whowhat_metrics import AlignmentSimilarity
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_ALIGNMENT_LANGUAGE = "English"
+LANGUAGE_COLUMN = "speech_language"
+CSV_DTYPES = {"prompts": str, "transcripts": str, LANGUAGE_COLUMN: str}
 
 
 def format_alignment(words) -> str:
@@ -34,70 +39,87 @@ class ForcedAlignmentEvaluator(BaseEvaluator):
 
         self.test_data = test_data
         self.num_samples = num_samples
-        self.language = speech_language or DEFAULT_ALIGNMENT_LANGUAGE
+        self.language = speech_language
         self.similarity = AlignmentSimilarity()
         self.last_cmp = None
 
         if base_model:
             self.gt_data = self._generate_data(base_model)
         else:
-            self.gt_data = pd.read_csv(gt_data, keep_default_na=False)
+            self.gt_data = pd.read_csv(gt_data, keep_default_na=False, dtype=CSV_DTYPES)
             if num_samples is not None:
                 self.gt_data = self.gt_data.iloc[:num_samples]
 
     def get_generation_fn(self):
         return None
 
-    def _generate_data(self, model):
+    def _languages(self, data, fallback=None):
+        """--speech-language, else the dataset language, else the ground-truth language, else English."""
+        if self.language:
+            return [self.language] * len(data)
+        for source in (data, fallback):
+            if source is not None and LANGUAGE_COLUMN in source.columns and len(source) >= len(data):
+                return [str(lang) or DEFAULT_ALIGNMENT_LANGUAGE for lang in source[LANGUAGE_COLUMN].values[: len(data)]]
+        return [DEFAULT_ALIGNMENT_LANGUAGE] * len(data)
+
+    def _generate_data(self, model, fallback_languages=None):
         if not isinstance(self.test_data, dict) or "transcripts" not in self.test_data:
             raise ValueError("Forced alignment requires audio and transcript test data (provide --dataset).")
         data = pd.DataFrame.from_dict(self.test_data)
         if self.num_samples is not None:
             data = data.iloc[: self.num_samples]
+        languages = self._languages(data, fallback_languages)
 
         answers = [
-            format_alignment(model.align(audio, transcript, self.language))
-            for audio, transcript in tqdm(
-                zip(data["audio"].values, data["transcripts"].values), total=len(data), desc="Evaluate pipeline"
+            format_alignment(model.align(audio, transcript, language))
+            for audio, transcript, language in tqdm(
+                zip(data["audio"].values, data["transcripts"].values, languages),
+                total=len(data),
+                desc="Evaluate pipeline",
             )
         ]
         return pd.DataFrame(
             {
                 "prompts": list(data["prompts"].values),
                 "transcripts": list(data["transcripts"].values),
+                LANGUAGE_COLUMN: languages,
                 "answers": answers,
             }
         )
 
     def score(self, model_or_data, gen_answer_fn=None, output_dir=None, verbose=False, **kwargs):
         if isinstance(model_or_data, str) and os.path.exists(model_or_data):
-            predictions = pd.read_csv(model_or_data, keep_default_na=False)
+            predictions = pd.read_csv(model_or_data, keep_default_na=False, dtype=CSV_DTYPES)
         else:
-            predictions = self._generate_data(model_or_data)
+            predictions = self._generate_data(model_or_data, fallback_languages=self.gt_data)
         if self.num_samples is not None:
             predictions = predictions.iloc[: self.num_samples]
-        if len(self.gt_data) != len(predictions):
-            raise ValueError(
-                f"Ground truth ({len(self.gt_data)} rows) and predictions ({len(predictions)} rows) differ in length"
+        gt_data = self.gt_data
+        if len(gt_data) != len(predictions):
+            num_rows = min(len(gt_data), len(predictions))
+            logger.warning(
+                f"Ground truth ({len(gt_data)} rows) and predictions ({len(predictions)} rows) differ in length; "
+                f"comparing the first {num_rows} rows"
             )
+            gt_data, predictions = gt_data.iloc[:num_rows], predictions.iloc[:num_rows]
         self.predictions = predictions
 
-        self._validate_columns(self.gt_data, "Ground truth")
+        self._validate_columns(gt_data, "Ground truth")
         self._validate_columns(predictions, "Prediction")
-        if not (self.gt_data["prompts"].astype(str).values == predictions["prompts"].astype(str).values).all():
+        if not (gt_data["prompts"].astype(str).values == predictions["prompts"].astype(str).values).all():
             raise ValueError("Ground truth and prediction audio ids ('prompts') do not match")
         # The transcript is an alignment input, so different transcripts would be reported as accuracy differences.
-        if "transcripts" in self.gt_data.columns and "transcripts" in predictions.columns:
-            mismatched = self.gt_data["transcripts"].astype(str).values != predictions["transcripts"].astype(str).values
+        if "transcripts" in gt_data.columns and "transcripts" in predictions.columns:
+            mismatched = gt_data["transcripts"].astype(str).values != predictions["transcripts"].astype(str).values
             if mismatched.any():
-                ids = list(self.gt_data["prompts"].astype(str).values[mismatched])
+                ids = list(gt_data["prompts"].astype(str).values[mismatched])
                 raise ValueError(f"Ground truth and prediction transcripts do not match for audio ids: {ids}")
 
-        metric, per_prompt_metric = self.similarity.evaluate(self.gt_data, predictions)
+        metric, per_prompt_metric = self.similarity.evaluate(gt_data, predictions)
         self.last_cmp = pd.DataFrame(
             {
-                "prompt": self.gt_data["prompts"].values,
-                "source_model": self.gt_data["answers"].values,
+                "prompt": gt_data["prompts"].values,
+                "source_model": gt_data["answers"].values,
                 "optimized_model": predictions["answers"].values,
                 **per_prompt_metric,
             }

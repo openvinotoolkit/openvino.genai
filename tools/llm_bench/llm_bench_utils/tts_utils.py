@@ -359,9 +359,9 @@ def _record_tts_iter(
         **memory_metrics,
     )
     tts_audio_metrics = _build_tts_audio_metrics(out_size, sample_rate, generation_time)
-    iter_data["tts_output_duration_s"] = tts_audio_metrics["duration_s"]
+    iter_data["audio_duration_s"] = tts_audio_metrics["duration_s"]
     iter_data["tts_sample_rate"] = tts_audio_metrics["sample_rate"]
-    iter_data["tts_rtf"] = tts_audio_metrics["rtf"]
+    iter_data["rtf"] = tts_audio_metrics["rtf"]
     iter_data_list.append(iter_data)
     metrics_print.print_metrics(
         iter_num=num,

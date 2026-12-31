@@ -53,11 +53,9 @@ def output_comments(result, use_case, writer):
     comment_list.append("tokenization_time: Tokenizer encode time")
     comment_list.append("detokenization_time: Tokenizer decode time")
     if use_case == "text_to_speech":
-        comment_list.append(
-            "tts_output_duration(s): Generated audio duration in seconds (output_size / tts_sample_rate(hz))"
-        )
+        comment_list.append("audio_duration(s): Generated audio duration in seconds (output_size / tts_sample_rate(hz))")
         comment_list.append("tts_sample_rate(hz): Generated audio sample rate in Hz")
-        comment_list.append("tts_rtf: Real-time factor for TTS (generation_time / tts_output_duration(s))")
+        comment_list.append("rtf: Real-time factor (generation_time / audio_duration(s))")
     if use_case == "forced_alignment":
         comment_list.append("output_size: Number of aligned words")
         comment_list.append("audio_duration(s): Input audio duration in seconds")
@@ -117,7 +115,7 @@ def output_avg_min_median(iter_data_list, include_tts_metrics=False, include_aud
             "throughput_token_count",
         ]
         if include_tts_metrics:
-            key_word.extend(["tts_output_duration_s", "tts_sample_rate", "tts_rtf"])
+            key_word.append("tts_sample_rate")
         if include_audio_input_metrics:
             key_word.extend(["audio_duration_s", "rtf"])
         if len(same_prompt_datas) > 0:
@@ -172,9 +170,7 @@ def gen_data_to_csv(
     sys_mem_increase = iter_data["max_sys_mem_increase"]
     token_time = iter_data["tokenization_time"]
     detoken_time = iter_data["detokenization_time"]
-    tts_output_duration = iter_data.get("tts_output_duration_s", "")
     tts_sample_rate = iter_data.get("tts_sample_rate", "")
-    tts_rtf = iter_data.get("tts_rtf", "")
     result["iteration"] = str(iter_data["iteration"])
     result["pretrain_time(s)"] = pretrain_time
     result["input_size"] = iter_data["input_size"]
@@ -211,11 +207,7 @@ def gen_data_to_csv(
     result["tokenization_time"] = round(token_time, 5) if token_time != "" else token_time
     result["detokenization_time"] = round(detoken_time, 5) if detoken_time != "" else detoken_time
     if include_tts_metrics:
-        result["tts_output_duration(s)"] = (
-            round(tts_output_duration, 5) if tts_output_duration != "" else tts_output_duration
-        )
         result["tts_sample_rate(hz)"] = int(tts_sample_rate) if tts_sample_rate != "" else tts_sample_rate
-        result["tts_rtf"] = round(tts_rtf, 5) if tts_rtf != "" else tts_rtf
     if include_audio_input_metrics:
         audio_duration = iter_data.get("audio_duration_s", "")
         rtf = iter_data.get("rtf", "")
@@ -290,13 +282,7 @@ def write_result(
         "end",
     ]
     if include_tts_metrics:
-        header.extend(
-            [
-                "tts_output_duration(s)",
-                "tts_sample_rate(hz)",
-                "tts_rtf",
-            ]
-        )
+        header.append("tts_sample_rate(hz)")
     if include_audio_input_metrics:
         header.extend(["audio_duration(s)", "rtf"])
     if include_e2e_throughput:
