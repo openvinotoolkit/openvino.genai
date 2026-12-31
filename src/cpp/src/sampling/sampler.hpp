@@ -59,6 +59,9 @@ struct PositionLogprobs {
     std::vector<float> token_ids;
 };
 
+// The results for the token that logits predict. logits are the model output and log_sum_exp is their log(Σ exp(logit_i)).
+PositionLogprobs get_position_logprobs(const Logits& logits, float log_sum_exp, const GenerationConfig& sampling_params);
+
 struct SamplerOutput {
     struct AcceptanceResult {
         size_t accepted_depth = 0;

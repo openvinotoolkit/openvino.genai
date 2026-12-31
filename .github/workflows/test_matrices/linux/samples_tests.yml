@@ -52,6 +52,16 @@
   components:
     - VLM_samples
 
+# Runs the MiniCPM-V-4 case separately while the general VLM job above is disabled.
+# genai-cli exports the model, so changes to it also run this job.
+- name: VLM (MiniCPM-V-4)
+  marker: vlm and minicpmv
+  cmd: tests/python_tests/samples
+  runner: aks-linux-4-cores-16gb
+  components:
+    - VLM_samples
+    - genai_cli
+
 - name: Rag
   marker: rag
   cmd: tests/python_tests/samples
