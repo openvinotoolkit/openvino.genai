@@ -118,7 +118,9 @@ void MultimodalEmbeddingPipelineImpl::init_multimodal(const std::filesystem::pat
         const ov::AnyMap language_model_properties =
             utils::get_model_properties(properties_copy, "language_model", device);
 
-        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_path, device, properties_copy);
+        auto [embedder_device, embedder_properties] =
+            utils::resolve_embedder_device_and_properties(device, properties_copy);
+        m_inputs_embedder = std::make_shared<InputsEmbedder>(models_path, embedder_device, embedder_properties);
         m_inputs_embedder->set_prompt_formatting(PromptFormatting::Raw);
         std::shared_ptr<ov::Model> language_model =
             utils::singleton_core().read_model(models_path / "openvino_language_model.xml");
