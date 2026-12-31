@@ -16,7 +16,7 @@ from requests.packages.urllib3.util.retry import Retry
 from workflow_rerun.argument_parser import get_arguments
 from workflow_rerun.constants import GITHUB_TOKEN, LOGGER
 from workflow_rerun.log_analyzer import LogAnalyzer, NO_CATEGORY
-from workflow_rerun.log_collector import collect_logs_for_run
+from workflow_rerun.log_collector import LogsNotAvailableError, collect_logs_for_run
 
 
 def record_rerun_to_db(
@@ -84,7 +84,12 @@ def analyze_and_rerun(
 ):
     with tempfile.TemporaryDirectory() as temp_dir:
         logs_dir = Path(temp_dir)
-        collect_logs_for_run(run=run, logs_dir=logs_dir, session=session)
+        try:
+            collect_logs_for_run(run=run, logs_dir=logs_dir, session=session)
+        except LogsNotAvailableError as error:
+            # one run without logs (expired/deleted) must not take down the rerunner pass
+            LOGGER.info(f"SKIPPING {run.html_url}: {error}")
+            return
 
         log_analyzer = LogAnalyzer(path_to_logs=logs_dir, path_to_errors_file=errors_file)
         log_analyzer.analyze()
