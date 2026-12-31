@@ -1,7 +1,7 @@
 # Copyright (C) 2023-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-import subprocess  # nosec B404
+import re
 import sys
 from pathlib import Path
 
@@ -9,94 +9,49 @@ import pytest
 
 from conftest import run_wwb
 from huggingface_hub import hf_hub_download
-from whowhatbench import model_loaders
+from whowhatbench import model_loaders, wwb
 
 
 pytestmark = pytest.mark.skipif(sys.platform.startswith("win"), reason="llama.cpp tests run on Linux only")
 
 
-def _assert_wwb_cli_error(args: list[str], expected_message: str) -> str:
-    with pytest.raises(subprocess.CalledProcessError) as error:
-        run_wwb(args)
+@pytest.mark.parametrize(
+    ("args", "expected_message"),
+    [
+        (["--model-type", "text", "--llamacpp-chat"], "--llamacpp-chat requires --llamacpp"),
+        (
+            ["--base-model", "dummy_base_model", "--model-type", "text", "--llamacpp", "--hf"],
+            "Options --hf, --genai and --llamacpp are mutually exclusive",
+        ),
+        (["--model-type", "text-chat", "--llamacpp"], "--llamacpp is supported only with --model-type text"),
+        (["--model-type", "text"], "Ground-truth data file"),
+    ],
+    ids=["llamacpp_chat", "mutually_exclusive", "text_chat", "default_n_ctx_not_blocking"],
+)
+def test_cli_rejects_invalid_args(tmp_path, monkeypatch, args, expected_message):
+    monkeypatch.setattr(sys, "argv", ["wwb", "--gt-data", str(tmp_path / "missing.csv"), *args])
 
-    output = error.value.output
-    assert expected_message in output
-    return output
-
-
-def test_text_llamacpp_chat_requires_llamacpp(tmp_path):
-    gt_data = tmp_path / "gt.csv"
-    gt_data.write_text("stub\n", encoding="utf-8")
-
-    _assert_wwb_cli_error(
-        [
-            "--gt-data",
-            str(gt_data),
-            "--model-type",
-            "text",
-            "--llamacpp-chat",
-        ],
-        "--llamacpp-chat requires --llamacpp",
-    )
+    with pytest.raises(ValueError, match=re.escape(expected_message)):
+        wwb.main()
 
 
-def test_text_llamacpp_n_ctx_requires_llamacpp():
-    with pytest.raises(ValueError, match="--llamacpp-n-ctx requires --llamacpp"):
+@pytest.mark.parametrize(
+    ("use_hf", "use_llamacpp", "expected_message"),
+    [
+        (False, False, "--llamacpp-n-ctx requires --llamacpp"),
+        (True, True, "--llamacpp-n-ctx is supported only when llama.cpp is the selected text backend"),
+    ],
+)
+def test_loader_rejects_llamacpp_n_ctx(use_hf, use_llamacpp, expected_message):
+    with pytest.raises(ValueError, match=re.escape(expected_message)):
         model_loaders.load_model(
             "text",
             "dummy_model",
             "CPU",
             None,
+            use_hf,
             False,
-            False,
-            False,
-            llamacpp_n_ctx=4096,
-        )
-
-
-def test_text_non_llamacpp_run_not_blocked_by_n_ctx_default(tmp_path):
-    output = _assert_wwb_cli_error(
-        [
-            "--gt-data",
-            str(tmp_path / "missing.csv"),
-            "--model-type",
-            "text",
-        ],
-        "Ground-truth data file",
-    )
-
-    assert "--llamacpp-n-ctx requires --llamacpp" not in output
-
-
-def test_cli_rejects_mutually_exclusive_backend_flags():
-    output = _assert_wwb_cli_error(
-        [
-            "--base-model",
-            "dummy_base_model",
-            "--model-type",
-            "text",
-            "--llamacpp",
-            "--hf",
-        ],
-        "Options --hf, --genai and --llamacpp are mutually exclusive",
-    )
-
-    assert "Options --hf, --genai and --llamacpp are mutually exclusive" in output
-
-
-def test_loader_raises_for_llamacpp_n_ctx_when_hf_backend_selected():
-    with pytest.raises(
-        ValueError,
-        match="--llamacpp-n-ctx is supported only when llama.cpp is the selected text backend",
-    ):
-        model_loaders.load_model(
-            "text",
-            "dummy_model",
-            "CPU",
-            None,
-            True,
-            False,
-            True,
+            use_llamacpp,
             llamacpp_n_ctx=4096,
         )
 
@@ -131,22 +86,6 @@ def test_loader_sets_llamacpp_n_ctx_default_for_llamacpp_backend(monkeypatch, ex
     )
 
     assert captured["kwargs"]["llamacpp_n_ctx"] == 8192
-
-
-def test_cli_rejects_llamacpp_for_text_chat(tmp_path):
-    gt_data = tmp_path / "gt.csv"
-    gt_data.write_text("stub\n", encoding="utf-8")
-
-    _assert_wwb_cli_error(
-        [
-            "--gt-data",
-            str(gt_data),
-            "--model-type",
-            "text-chat",
-            "--llamacpp",
-        ],
-        "--llamacpp is supported only with --model-type text",
-    )
 
 
 def _get_tiny_llamacpp_model() -> Path:

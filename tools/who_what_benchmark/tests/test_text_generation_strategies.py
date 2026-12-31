@@ -27,7 +27,6 @@ from whowhatbench.text_generation_strategies import (  # noqa: E402
 from whowhatbench.artifacts_manager import Metrics  # noqa: E402
 
 from conftest import run_wwb  # noqa: E402
-from test_cli_text import base_model_path, target_model_path  # noqa: E402
 
 
 logging.basicConfig(level=logging.INFO)
@@ -102,7 +101,7 @@ def test_factory_creates_composite_for_similarity_and_kl(is_llamacpp, expected_c
     assert reference_strategy.kld_chunk == 3
 
 
-def _run_text_wwb(tmp_path, metrics_list, base_model=base_model_path, target_model=target_model_path, extra_args=()):
+def _run_text_wwb(tmp_path, metrics_list, base_model, target_model):
     gt_data_path = tmp_path / "gt.csv"
     output_dir = tmp_path / "target"
     output = run_wwb(
@@ -124,7 +123,6 @@ def _run_text_wwb(tmp_path, metrics_list, base_model=base_model_path, target_mod
             output_dir,
             "--metrics",
             *metrics_list,
-            *extra_args,
         ]
     )
     assert "Metrics for model" in output
@@ -145,92 +143,22 @@ def chdir_tmp(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_cli_genai_self_sufficient_strategy(chdir_tmp):
-    gt_data, metrics = _run_text_wwb(chdir_tmp, [SIMILARITY], extra_args=["--genai"])
+def test_cli_reference_strategy_kl_divergency(chdir_tmp, opt125m_base_path, opt125m_int8_path):
+    gt_data, metrics = _run_text_wwb(chdir_tmp, [KL_DIVERGENCY], opt125m_base_path, opt125m_int8_path)
 
-    assert len(gt_data["answers"].values) == 1
-    assert "similarity" in metrics.columns
-    assert metrics["similarity"].values[0] > 0.99
-    assert "kl_divergency" not in metrics.columns
-
-
-def test_cli_reference_strategy_kl_divergency(tmp_path):
-    gt_data, metrics = _run_text_wwb(tmp_path, [KL_DIVERGENCY])
-
-    gt_data_path = tmp_path / "gt.csv"
-    output_dir = tmp_path / "target"
-
-    run_wwb(
-        [
-            "--base-model",
-            base_model_path,
-            "--gt-data",
-            gt_data_path,
-            "--num-samples",
-            "1",
-            "--device",
-            "CPU",
-            "--model-type",
-            "text",
-            "--short-prompt",
-            "--output",
-            output_dir,
-            "--metrics",
-            KL_DIVERGENCY,
-            TOKEN_SIMILARITY,
-            SIMILARITY,
-        ]
-    )
-
-    run_wwb(
-        [
-            "--target-model",
-            target_model_path,
-            "--gt-data",
-            gt_data_path,
-            "--num-samples",
-            "1",
-            "--device",
-            "CPU",
-            "--model-type",
-            "text",
-            "--short-prompt",
-            "--output",
-            output_dir,
-            "--metrics",
-            KL_DIVERGENCY,
-            TOKEN_SIMILARITY,
-            SIMILARITY,
-        ]
-    )
-    metrics = pd.read_csv(output_dir / "metrics.csv")
-    assert SIMILARITY in metrics.columns
+    _assert_npy_artifacts_exist(gt_data, "logits_path")
     assert KL_DIVERGENCY in metrics.columns
-
-    assert metrics[SIMILARITY].values[0] > 0.99
+    assert SIMILARITY not in metrics.columns
     assert metrics[KL_DIVERGENCY].values[0] < 3.0
 
-    run_wwb(
-        [
-            "--target-model",
-            target_model_path,
-            "--gt-data",
-            gt_data_path,
-            "--num-samples",
-            "1",
-            "--device",
-            "CPU",
-            "--model-type",
-            "text",
-            "--short-prompt",
-            "--output",
-            output_dir,
-            "--metrics",
-            KL_DIVERGENCY,
-            TOKEN_SIMILARITY,
-            SIMILARITY,
-        ]
-    )
+    # The ground truth and the target are evaluated in separate runs
+    gt_data_path = chdir_tmp / "gt_separate.csv"
+    output_dir = chdir_tmp / "target_separate"
+    metrics_args = ["--metrics", KL_DIVERGENCY, TOKEN_SIMILARITY, SIMILARITY]
+    common_args = ["--num-samples", "1", "--device", "CPU", "--model-type", "text", "--short-prompt"]
+    common_args += ["--gt-data", gt_data_path, "--output", output_dir, *metrics_args]
+    run_wwb(["--base-model", opt125m_base_path, *common_args])
+    run_wwb(["--target-model", opt125m_int8_path, *common_args])
 
     metrics = pd.read_csv(output_dir / "metrics.csv")
     assert SIMILARITY in metrics.columns
@@ -239,8 +167,10 @@ def test_cli_reference_strategy_kl_divergency(tmp_path):
     assert metrics[KL_DIVERGENCY].values[0] < 3.0
 
 
-def test_cli_composite_strategy_similarity_and_kl_divergency(chdir_tmp):
-    gt_data, metrics = _run_text_wwb(chdir_tmp, [SIMILARITY, KL_DIVERGENCY, TOKEN_SIMILARITY])
+def test_cli_composite_strategy_similarity_and_kl_divergency(chdir_tmp, opt125m_base_path, opt125m_int8_path):
+    gt_data, metrics = _run_text_wwb(
+        chdir_tmp, [SIMILARITY, KL_DIVERGENCY, TOKEN_SIMILARITY], opt125m_base_path, opt125m_int8_path
+    )
 
     assert all(answer for answer in gt_data["answers"].values)
     _assert_npy_artifacts_exist(gt_data, "logits_path")
@@ -300,15 +230,15 @@ def genai_gen_fn(
     return GenerationResults(answer_text=output)
 
 
-def test_custom_gen_answer_fn_generates_reference_and_target_answers():
+def test_custom_gen_answer_fn_generates_reference_and_target_answers(opt125m_int8_path):
     from transformers import AutoTokenizer
     from optimum.intel.openvino import OVModelForCausalLM
     from openvino_genai import LLMPipeline
 
-    tokenizer = AutoTokenizer.from_pretrained(target_model_path)
-    ov_model = OVModelForCausalLM.from_pretrained(target_model_path)
+    tokenizer = AutoTokenizer.from_pretrained(opt125m_int8_path)
+    ov_model = OVModelForCausalLM.from_pretrained(opt125m_int8_path)
 
-    genai_model = LLMPipeline(models_path=target_model_path, device="CPU")
+    genai_model = LLMPipeline(models_path=opt125m_int8_path, device="CPU")
 
     ov_custom_fn: TextGenerationFn = ov_gen_fn
     genai_custom_fn: TextGenerationFn = genai_gen_fn

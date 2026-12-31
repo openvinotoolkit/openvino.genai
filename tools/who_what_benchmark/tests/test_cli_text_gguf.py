@@ -23,8 +23,7 @@ import json
 import pytest
 import pandas as pd
 
-from test_cli_image import get_similarity
-from conftest import run_wwb, get_ov_cache_converted_models_dir
+from conftest import run_wwb, get_ov_cache_converted_models_dir, get_similarity
 from ov_utils import download_hf_files_to_cache
 
 

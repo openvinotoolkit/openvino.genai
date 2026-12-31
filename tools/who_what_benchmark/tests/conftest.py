@@ -1,3 +1,7 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+import json
 import os
 import random
 import re
@@ -7,11 +11,14 @@ import shutil
 import subprocess  # nosec B404
 import sys
 import time
+import uuid
 
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict
 
 from ov_utils import AtomicDownloadManager, get_ov_cache_dir, retry_request  # noqa
+from wwb_local_datasets import AUDIO, CAT_IMAGE, INPAINTING_IMAGE, INPAINTING_MASK, VIDEO, WWB_TEST_DATA_DIR
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -201,6 +208,37 @@ def convert_model(model_name: str) -> str:
     return str(model_path)
 
 
+def export_text_model(model_id: str, temp_path: Path, weight_bits: int | None = None, **model_kwargs) -> None:
+    from huggingface_hub import snapshot_download
+    from optimum.exporters.openvino.convert import export_tokenizer
+    from optimum.intel.openvino import OVModelForCausalLM, OVWeightQuantizationConfig
+    from transformers import AutoTokenizer
+
+    model_local = snapshot_download(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_local, trust_remote_code=model_kwargs.get("trust_remote_code", False)
+    )
+    if weight_bits is not None:
+        model_kwargs["quantization_config"] = OVWeightQuantizationConfig(bits=weight_bits)
+    model = OVModelForCausalLM.from_pretrained(model_local, **model_kwargs)
+    model.save_pretrained(temp_path)
+    tokenizer.save_pretrained(temp_path)
+    export_tokenizer(tokenizer, temp_path)
+
+
+OPT_125M_MODEL_ID = "facebook/opt-125m"
+
+
+@pytest.fixture(scope="session")
+def opt125m_base_path() -> str:
+    return convert_text_model(OPT_125M_MODEL_ID, "opt125m", export_text_model)
+
+
+@pytest.fixture(scope="session")
+def opt125m_int8_path() -> str:
+    return convert_text_model(OPT_125M_MODEL_ID, "opt125m_int8", partial(export_text_model, weight_bits=8))
+
+
 def _export_tool(model: str) -> list[str]:
     """genai-cli for the models it converts natively, optimum-cli for all others (same export options).
 
@@ -233,6 +271,90 @@ def session_setup_teardown():
             shutil.rmtree(ov_cache_dir)
         else:
             logger.info(f"Skipped temporary directory cleanup because it doesn't exist: {ov_cache_dir}")
+
+
+# Media of the llm_bench sample tests (tests/python_tests/samples/test_tools_llm_benchmark.py).
+# wwb_local_datasets.py builds the default wwb datasets from them.
+WWB_TEST_FILES = {
+    CAT_IMAGE: "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/diffusers/cat.png",
+    INPAINTING_IMAGE: "https://raw.githubusercontent.com/CompVis/latent-diffusion/main/data/inpainting_examples/"
+    "overture-creations-5sI6fQgYIuo.png",
+    INPAINTING_MASK: "https://raw.githubusercontent.com/CompVis/latent-diffusion/main/data/inpainting_examples/"
+    "overture-creations-5sI6fQgYIuo_mask.png",
+    VIDEO: "https://storage.openvinotoolkit.org/repositories/openvino_notebooks/data/data/video/"
+    "Coco%20Walking%20in%20Berkeley.mp4",
+    AUDIO: "https://storage.openvinotoolkit.org/models_contrib/speech/2021.2/librispeech_s5/how_are_you_doing_today.wav",
+}
+WWB_LAUNCHER = Path(__file__).parent / "wwb_local_datasets.py"
+
+
+def _download_file(url: str, path: Path) -> None:
+    import requests
+
+    # A unique temporary file keeps parallel test workers from reading a partly written file.
+    temp_path = path.with_name(f".tmp_{uuid.uuid4().hex[:8]}_{path.name}")
+    try:
+        with requests.get(url, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            with open(temp_path, "wb") as file:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    file.write(chunk)
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def wwb_default_datasets(*file_names: str):
+    """Returns an autouse module fixture that makes run_wwb use the local default datasets of wwb_local_datasets.py.
+
+    file_names are the keys of WWB_TEST_FILES that the default datasets used by the test module need.
+    """
+
+    @pytest.fixture(scope="module", autouse=True, name="wwb_default_datasets")
+    def fixture():
+        data_dir = get_ov_cache_dir() / "test_data" / "wwb_default_datasets"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        for name in file_names:
+            if not (data_dir / name).exists():
+                retry_request(partial(_download_file, WWB_TEST_FILES[name], data_dir / name))
+
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setenv(WWB_TEST_DATA_DIR, str(data_dir))
+            yield data_dir
+
+    return fixture
+
+
+def write_jsonl_dataset(dataset_dir: Path, field: str, values: list[str]) -> Path:
+    """Writes a local dataset for --dataset with --split train: `datasets` takes the split name from the file name."""
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    with open(dataset_dir / "train.jsonl", "w", encoding="utf-8") as dataset_file:
+        for value in values:
+            dataset_file.write(json.dumps({field: value}) + "\n")
+    return dataset_dir
+
+
+def get_similarity(output: str) -> float:
+    metric_pattern = "INFO:whowhatbench.wwb:   similarity"
+    substr = output[output.find(metric_pattern) + len(metric_pattern) + 1 :]
+    matches = re.findall(r"[-+]?\d*\.\d+", substr)
+    return float(matches[-1])
+
+
+def get_overall_score(output: str) -> float:
+    m = re.search(r"INFO:whowhatbench\.wwb:.*overall similarity", output)
+    assert m, "Could not find metrics header in output"
+
+    next_line = output[m.end() :].lstrip("\r").lstrip("\n").split("\n")[0]
+    matches = re.findall(r"[-+]?\d*\.\d+", next_line)
+    assert matches, f"Could not find scores in line: {next_line!r}"
+    return float(matches[-1])
+
+
+def assert_output_artifacts(output_dir: Path) -> None:
+    """Checks the files that wwb writes to --output after comparing a target with the ground truth."""
+    for name in ("metrics.csv", "metrics_per_question.csv", "target.csv"):
+        assert (output_dir / name).exists(), f"{name} is missing in {output_dir}"
 
 
 # wwb output of a run that failed on a Hugging Face Hub rate limit or a network error, which a later run can pass.
@@ -306,10 +428,13 @@ def write_les_predictor(path: Path, hidden_size: int = 8, num_experts: int = 4, 
 def run_wwb(args: list[str], env=None):
     global _wwb_session_retries
 
-    command = ["wwb"] + args
     base_env = {"TRANSFORMERS_VERBOSITY": "debug", "PYTHONIOENCODING": "utf-8", **os.environ}
     if env:
         base_env.update(env)
+    if base_env.get(WWB_TEST_DATA_DIR):
+        command = [sys.executable, str(WWB_LAUNCHER), *args]
+    else:
+        command = ["wwb", *args]
 
     for attempt in range(1, WWB_MAX_ATTEMPTS + 1):
         try:

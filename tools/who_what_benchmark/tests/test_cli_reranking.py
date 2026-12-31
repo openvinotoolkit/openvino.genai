@@ -3,23 +3,19 @@
 
 import sys
 import pytest
-import shutil
 import ast
 import json
-import subprocess  # nosec B404
 import pandas as pd
 import logging
-from pathlib import Path
-from test_cli_image import get_similarity
-from conftest import convert_model, run_wwb
+from argparse import Namespace
+from conftest import assert_output_artifacts, convert_model, get_similarity, run_wwb, wwb_default_datasets
+from whowhatbench.wwb import load_prompts_reranking
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-
-def remove_artifacts(artifacts_path: Path):
-    shutil.rmtree(artifacts_path)
+local_datasets = wwb_default_datasets()
 
 
 @pytest.mark.parametrize(
@@ -32,105 +28,27 @@ def remove_artifacts(artifacts_path: Path):
 )
 @pytest.mark.xfail(sys.platform == "darwin", reason="Hangs. Ticket 175534", run=False)
 def test_reranking_optimum(model_id, threshold, tmp_path):
-    GT_FILE = Path(tmp_path) / "gt.csv"
-    MODEL_PATH = convert_model(model_id)
+    gt_file = tmp_path / "gt.csv"
+    model_path = convert_model(model_id)
+    common_args = ["--num-samples", "1", "--gt-data", gt_file, "--device", "CPU", "--model-type", "text-reranking"]
 
     # Collect reference with HF model
-    run_wwb(
-        [
-            "--base-model",
-            model_id,
-            "--num-samples",
-            "1",
-            "--gt-data",
-            GT_FILE,
-            "--device",
-            "CPU",
-            "--model-type",
-            "text-reranking",
-            "--hf",
-        ]
-    )
+    run_wwb(["--base-model", model_id, *common_args, "--hf"])
+    assert gt_file.exists()
+    assert (tmp_path / "reference").exists()
 
-    assert GT_FILE.exists()
-    assert Path(tmp_path, "reference").exists()
-
-    outputs_path = tmp_path / "optimum"
-    # test Optimum
-    outputs_optimum = run_wwb(
-        [
-            "--target-model",
-            MODEL_PATH,
-            "--num-samples",
-            "1",
-            "--gt-data",
-            GT_FILE,
-            "--device",
-            "CPU",
-            "--model-type",
-            "text-reranking",
-            "--output",
-            outputs_path,
-        ]
-    )
-
-    assert (outputs_path / "target").exists()
-    assert (outputs_path / "target.csv").exists()
-    assert (outputs_path / "metrics_per_question.csv").exists()
-    assert (outputs_path / "metrics.csv").exists()
-    assert "Metrics for model" in outputs_optimum
-
-    similarity = get_similarity(outputs_optimum)
-    assert similarity >= threshold
-
-    remove_artifacts(outputs_path)
-
-    outputs_path = tmp_path / "genai"
-    # test GenAI
-    outputs_genai = run_wwb(
-        [
-            "--target-model",
-            MODEL_PATH,
-            "--num-samples",
-            "1",
-            "--gt-data",
-            GT_FILE,
-            "--device",
-            "CPU",
-            "--model-type",
-            "text-reranking",
-            "--genai",
-            "--output",
-            outputs_path,
-        ]
-    )
-    assert (outputs_path / "target").exists()
-    assert (outputs_path / "target.csv").exists()
-    assert (outputs_path / "metrics_per_question.csv").exists()
-    assert (outputs_path / "metrics.csv").exists()
-    assert "Metrics for model" in outputs_genai
-
-    similarity = get_similarity(outputs_genai)
-    assert similarity >= threshold
+    for backend_args in ([], ["--genai"]):
+        outputs_path = tmp_path / ("genai" if backend_args else "optimum")
+        outputs = run_wwb(["--target-model", model_path, *common_args, *backend_args, "--output", outputs_path])
+        assert "Metrics for model" in outputs
+        assert_output_artifacts(outputs_path)
+        assert (outputs_path / "target").exists()
+        similarity = get_similarity(outputs)
+        assert similarity >= threshold
 
     # test w/o models
-    run_wwb(
-        [
-            "--target-data",
-            outputs_path / "target.csv",
-            "--num-samples",
-            "1",
-            "--gt-data",
-            GT_FILE,
-            "--device",
-            "CPU",
-            "--model-type",
-            "text-reranking",
-            "--genai",
-        ]
-    )
-
-    remove_artifacts(outputs_path)
+    outputs = run_wwb(["--target-data", outputs_path / "target.csv", *common_args, "--genai"])
+    assert get_similarity(outputs) == similarity
 
 
 RERANKING_MODEL_ID = "cross-encoder/ms-marco-TinyBERT-L2-v2"
@@ -183,44 +101,10 @@ def test_reranking_custom_dataset_invalid_passages(tmp_path):
         dataset_file, index=False
     )
 
-    with pytest.raises(subprocess.CalledProcessError) as error:
-        run_wwb(
-            [
-                "--base-model",
-                RERANKING_MODEL_ID,
-                "--num-samples",
-                "1",
-                "--gt-data",
-                tmp_path / "gt.csv",
-                "--device",
-                "CPU",
-                "--model-type",
-                "text-reranking",
-                "--hf",
-                "--dataset",
-                dataset_file,
-            ]
-        )
-    assert "'passages' must be a JSON list of strings" in error.value.output
+    with pytest.raises(ValueError, match="'passages' must be a JSON list of strings"):
+        load_prompts_reranking(Namespace(dataset=str(dataset_file)))
 
 
-def test_reranking_non_csv_dataset_not_supported(tmp_path):
-    with pytest.raises(subprocess.CalledProcessError) as error:
-        run_wwb(
-            [
-                "--base-model",
-                RERANKING_MODEL_ID,
-                "--num-samples",
-                "1",
-                "--gt-data",
-                tmp_path / "gt.csv",
-                "--device",
-                "CPU",
-                "--model-type",
-                "text-reranking",
-                "--hf",
-                "--dataset",
-                "wikitext,wikitext-2-v1",
-            ]
-        )
-    assert "is not supported for --model-type text-reranking for now" in error.value.output
+def test_reranking_non_csv_dataset_not_supported():
+    with pytest.raises(ValueError, match="is not supported for --model-type text-reranking for now"):
+        load_prompts_reranking(Namespace(dataset="wikitext,wikitext-2-v1"))

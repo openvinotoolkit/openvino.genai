@@ -1,7 +1,11 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 import sys
 import pytest
-from test_cli_image import get_similarity
-from conftest import convert_model, run_wwb
+from conftest import CAT_IMAGE, convert_model, get_similarity, run_wwb, wwb_default_datasets
+
+local_datasets = wwb_default_datasets(CAT_IMAGE)
 
 
 @pytest.mark.xfail(sys.platform == "darwin", reason="Not enough memory on macOS CI runners. Ticket CVS-179749")

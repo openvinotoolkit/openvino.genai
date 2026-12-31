@@ -6,8 +6,9 @@ import sys
 
 import pytest
 
-from conftest import convert_model, run_wwb
-from test_cli_image import get_similarity
+from conftest import AUDIO, convert_model, get_similarity, run_wwb, wwb_default_datasets
+
+local_datasets = wwb_default_datasets(AUDIO)
 
 VLM_MODEL = "optimum-intel-internal-testing/tiny-random-gemma4"
 FUNASR_MODEL = "optimum-intel-internal-testing/tiny-random-fun-asr"
@@ -111,23 +112,13 @@ def whisper_ground_truth(tmp_path_factory):
     return gt_file
 
 
-def test_asr_whisper_optimum(tmp_path, whisper_ground_truth):
+@pytest.mark.parametrize("backend_args", [[], ["--genai"]], ids=["optimum", "genai"])
+def test_asr_whisper(tmp_path, whisper_ground_truth, backend_args):
     common = _common_args(whisper_ground_truth)
 
     model_path = convert_model(WHISPER_MODEL)
-    optimum_similarity = get_similarity(run_wwb(["--target-model", model_path, *common, "--output", tmp_path]))
+    similarity = get_similarity(run_wwb(["--target-model", model_path, *common, *backend_args, "--output", tmp_path]))
     reproduced = get_similarity(run_wwb(["--target-data", tmp_path / "target.csv", *common]))
 
-    assert optimum_similarity >= 0.90
-    assert reproduced == optimum_similarity
-
-
-def test_asr_whisper_genai(tmp_path, whisper_ground_truth):
-    common = _common_args(whisper_ground_truth)
-
-    model_path = convert_model(WHISPER_MODEL)
-    genai_similarity = get_similarity(run_wwb(["--target-model", model_path, *common, "--genai", "--output", tmp_path]))
-    reproduced = get_similarity(run_wwb(["--target-data", tmp_path / "target.csv", *common]))
-
-    assert genai_similarity >= 0.90
-    assert reproduced == genai_similarity
+    assert similarity >= 0.90
+    assert reproduced == similarity

@@ -4,86 +4,75 @@
 import pytest
 import logging
 import sys
-from conftest import convert_model, run_wwb
+from conftest import CAT_IMAGE, convert_model, run_wwb, wwb_default_datasets
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+local_datasets = wwb_default_datasets(CAT_IMAGE)
 
-def run_test(model_id, model_type, tmp_path, pruning_ratio, relevance_weight):
-    if sys.platform == "darwin":
-        pytest.xfail("Ticket 173169")
+MODEL_ID = "optimum-intel-internal-testing/tiny-random-qwen2vl"
+MODEL_TYPE = "visual-text"
 
-    GT_FILE = tmp_path / "gt.csv"
-    MODEL_PATH = convert_model(model_id)
 
-    # Collect reference with HF model
+@pytest.fixture(scope="module")
+def hf_gt_data(tmp_path_factory):
+    # The pruning settings apply to the GenAI target only, so the cases share the HF reference
+    gt_file = tmp_path_factory.mktemp("cdpruner_gt") / "gt.csv"
     run_wwb(
         [
             "--base-model",
-            model_id,
+            MODEL_ID,
             "--num-samples",
             "1",
             "--gt-data",
-            GT_FILE,
+            gt_file,
             "--device",
             "CPU",
             "--model-type",
-            model_type,
+            MODEL_TYPE,
             "--hf",
         ]
     )
-
-    env = {}
-    env["OPENVINO_LOG_LEVEL"] = "7"
-    # test cdpruner
-    output = run_wwb(
-        [
-            "--target-model",
-            MODEL_PATH,
-            "--num-samples",
-            "1",
-            "--gt-data",
-            GT_FILE,
-            "--device",
-            "CPU",
-            "--model-type",
-            model_type,
-            "--genai",
-            "--output",
-            tmp_path,
-            "--pruning_ratio",
-            pruning_ratio,
-            "--relevance_weight",
-            relevance_weight,
-        ],
-        env,
-    )
-
-    pruning_ratio_int = int(pruning_ratio)
-    if pruning_ratio_int == 0:
-        pruner_info = "pruning_ratio is 0, pruning disabled!"
-    elif 0 < pruning_ratio_int < 100:
-        pruner_info = f"Pruning Ratio: {pruning_ratio_int}%"
-    elif pruning_ratio_int == 100:
-        pruner_info = "Original visual tokens and pruned visual tokens are the same!"
-
-    assert pruner_info in output
+    return gt_file
 
 
+@pytest.mark.xfail(sys.platform == "darwin", reason="Ticket 173169", run=False)
 @pytest.mark.xfail(
     sys.platform == "linux",
     reason="wwb aborts at interpreter shutdown with PyGILState_Release. Ticket 194373",
     strict=False,
 )
 @pytest.mark.parametrize(
-    ("model_id", "model_type", "pruning_ratio", "relevance_weight"),
+    ("pruning_ratio", "pruner_info"),
     [
-        ("optimum-intel-internal-testing/tiny-random-qwen2vl", "visual-text", "0", "0.8"),
-        ("optimum-intel-internal-testing/tiny-random-qwen2vl", "visual-text", "20", "0.8"),
-        ("optimum-intel-internal-testing/tiny-random-qwen2vl", "visual-text", "100", "0.8"),
+        ("0", "pruning_ratio is 0, pruning disabled!"),
+        ("20", "Pruning Ratio: 20%"),
+        ("100", "Original visual tokens and pruned visual tokens are the same!"),
     ],
 )
-def test_pruner_basic(model_id, model_type, tmp_path, pruning_ratio, relevance_weight):
-    run_test(model_id, model_type, tmp_path, pruning_ratio, relevance_weight)
+def test_pruner_basic(pruning_ratio, pruner_info, hf_gt_data, tmp_path):
+    output = run_wwb(
+        [
+            "--target-model",
+            convert_model(MODEL_ID),
+            "--num-samples",
+            "1",
+            "--gt-data",
+            hf_gt_data,
+            "--device",
+            "CPU",
+            "--model-type",
+            MODEL_TYPE,
+            "--genai",
+            "--output",
+            tmp_path,
+            "--pruning_ratio",
+            pruning_ratio,
+            "--relevance_weight",
+            "0.8",
+        ],
+        {"OPENVINO_LOG_LEVEL": "7"},
+    )
+    assert pruner_info in output

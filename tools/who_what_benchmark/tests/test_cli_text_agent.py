@@ -9,8 +9,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from conftest import convert_model, run_wwb
-from test_cli_image import get_similarity
+from conftest import assert_output_artifacts, convert_model, get_similarity, run_wwb
 
 
 real_messages_path = Path(__file__).resolve().parents[1] / "whowhatbench" / "prompts" / "agent_short.jsonl"
@@ -98,48 +97,29 @@ def _create_messages_dataset(path, as_jsonl=False, use_real_prompt=False):
     return record["messages"][0]["content"]
 
 
+def test_read_json_dataset_json_and_jsonl_match(tmp_path):
+    from whowhatbench.utils import read_json_dataset
+
+    json_path, jsonl_path = tmp_path / "messages.json", tmp_path / "messages.jsonl"
+    _create_messages_dataset(json_path)
+    _create_messages_dataset(jsonl_path, as_jsonl=True)
+
+    records = read_json_dataset(str(json_path))
+    assert len(records) == 1
+    assert records == read_json_dataset(str(jsonl_path))
+
+
 @pytest.mark.parametrize(
-    ("model_id", "model_type", "dataset_name", "as_jsonl", "use_real_prompt", "similarity_threshold"),
+    ("model_id", "model_type", "dataset_name", "use_real_prompt", "similarity_threshold"),
     [
-        (
-            "Qwen/Qwen2.5-0.5B-Instruct",
-            "text-agent",
-            "messages.json",
-            False,
-            False,
-            0.9,
-        ),
-        (
-            "Qwen/Qwen2.5-0.5B-Instruct",
-            "text-agent",
-            "messages.jsonl",
-            True,
-            False,
-            0.9,
-        ),
-        (
-            "Qwen/Qwen2.5-0.5B-Instruct",
-            "text-agent",
-            "messages_real.jsonl",
-            True,
-            True,
-            0.9,
-        ),
-        (
-            "optimum-intel-internal-testing/tiny-random-llava",
-            "visual-text-agent",
-            "messages_vlm.jsonl",
-            True,
-            False,
-            None,
-        ),
+        ("Qwen/Qwen2.5-0.5B-Instruct", "text-agent", "messages_real.jsonl", True, 0.9),
+        ("optimum-intel-internal-testing/tiny-random-llava", "visual-text-agent", "messages_vlm.jsonl", False, None),
     ],
 )
 def test_text_agent_end_to_end(
     model_id,
     model_type,
     dataset_name,
-    as_jsonl,
     use_real_prompt,
     similarity_threshold,
     tmp_path,
@@ -156,15 +136,15 @@ def test_text_agent_end_to_end(
     optimum_output_dir = tmp_path / "optimum_output"
     genai_output_dir = tmp_path / "genai_output"
     optimum_target_data_path = optimum_output_dir / "target.csv"
-    expected_prompt = _create_messages_dataset(dataset_path, as_jsonl=as_jsonl, use_real_prompt=use_real_prompt)
-    extra_args = []
+    expected_prompt = _create_messages_dataset(dataset_path, as_jsonl=True, use_real_prompt=use_real_prompt)
+    extra_args = ["--max_new_tokens", "32"]
     if model_type == "visual-text-agent":
         chat_template_path = tmp_path / "visual_text_agent_chat_template.jinja"
         chat_template_path.write_text(
             """{% for message in messages %}{{ message['role'] }}: {{ message['content'] }}\n{% endfor %}assistant:""",
             encoding="utf-8",
         )
-        extra_args = ["--chat-template-source", str(chat_template_path)]
+        extra_args += ["--chat-template-source", str(chat_template_path)]
 
     hf_output = run_wwb(
         [
@@ -216,9 +196,7 @@ def test_text_agent_end_to_end(
     assert "Metrics for model" in optimum_output
     if similarity_threshold is not None:
         assert get_similarity(optimum_output) >= similarity_threshold
-    assert (optimum_output_dir / "metrics_per_question.csv").exists()
-    assert (optimum_output_dir / "metrics.csv").exists()
-    assert optimum_target_data_path.exists()
+    assert_output_artifacts(optimum_output_dir)
 
     genai_output = run_wwb(
         [
@@ -243,9 +221,7 @@ def test_text_agent_end_to_end(
     assert "Metrics for model" in genai_output
     if similarity_threshold is not None:
         assert get_similarity(genai_output) >= similarity_threshold
-    assert (genai_output_dir / "metrics_per_question.csv").exists()
-    assert (genai_output_dir / "metrics.csv").exists()
-    assert (genai_output_dir / "target.csv").exists()
+    assert_output_artifacts(genai_output_dir)
 
     target_data_output = run_wwb(
         [

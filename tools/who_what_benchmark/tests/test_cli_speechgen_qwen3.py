@@ -6,8 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import convert_model, run_wwb
-from test_cli_speechgen import get_overall_score
+from conftest import convert_model, get_overall_score, run_wwb
 
 
 QWEN3_VOICE_DESIGN_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"

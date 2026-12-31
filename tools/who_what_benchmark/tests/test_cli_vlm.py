@@ -8,87 +8,52 @@ import sys
 from transformers import __version__ as transformers_version
 from packaging.version import Version
 
-from conftest import convert_model, run_wwb
-from test_cli_image import get_similarity
+from conftest import (
+    CAT_IMAGE,
+    VIDEO,
+    assert_output_artifacts,
+    convert_model,
+    get_similarity,
+    run_wwb,
+    wwb_default_datasets,
+)
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+local_datasets = wwb_default_datasets(CAT_IMAGE, VIDEO)
 
-def run_test(model_id, model_type, optimum_threshold, genai_threshold, tmp_path):
+
+def run_test(model_id, model_type, optimum_threshold, genai_threshold, tmp_path, max_new_tokens=None):
     if sys.platform == 'darwin':
         pytest.xfail("Ticket 173169")
 
     GT_FILE = tmp_path / "gt.csv"
     MODEL_PATH = convert_model(model_id)
+    common_args = ["--num-samples", "1", "--gt-data", GT_FILE, "--device", "CPU", "--model-type", model_type]
+    if max_new_tokens is not None:
+        common_args += ["--max_new_tokens", str(max_new_tokens)]
 
     # Collect reference with HF model
-    run_wwb([
-        "--base-model",
-        model_id,
-        "--num-samples",
-        "1",
-        "--gt-data",
-        GT_FILE,
-        "--device",
-        "CPU",
-        "--model-type",
-        model_type,
-        "--hf",
-    ])
+    run_wwb(["--base-model", model_id, *common_args, "--hf"])
 
     # test Optimum
-    output = run_wwb([
-        "--target-model",
-        MODEL_PATH,
-        "--num-samples",
-        "1",
-        "--gt-data",
-        GT_FILE,
-        "--device",
-        "CPU",
-        "--model-type",
-        model_type,
-    ])
+    output = run_wwb(["--target-model", MODEL_PATH, *common_args])
     if optimum_threshold is not None:
         similarity = get_similarity(output)
         assert similarity >= optimum_threshold
 
     # test GenAI
-    output = run_wwb([
-        "--target-model",
-        MODEL_PATH,
-        "--num-samples",
-        "1",
-        "--gt-data",
-        GT_FILE,
-        "--device",
-        "CPU",
-        "--model-type",
-        model_type,
-        "--genai",
-        "--output",
-        tmp_path,
-    ])
+    output = run_wwb(["--target-model", MODEL_PATH, *common_args, "--genai", "--output", tmp_path])
+    assert_output_artifacts(tmp_path)
+    genai_similarity = get_similarity(output)
     if genai_threshold is not None:
-        similarity = get_similarity(output)
-        assert similarity >= genai_threshold
+        assert genai_similarity >= genai_threshold
 
     # test w/o models
-    run_wwb([
-        "--target-data",
-        tmp_path / "target.csv",
-        "--num-samples",
-        "1",
-        "--gt-data",
-        GT_FILE,
-        "--device",
-        "CPU",
-        "--model-type",
-        model_type,
-        "--genai",
-    ])
+    output = run_wwb(["--target-data", tmp_path / "target.csv", *common_args, "--genai"])
+    assert get_similarity(output) == genai_similarity
 
 
 def run_test_with_lora(
@@ -167,10 +132,8 @@ def run_test_with_lora(
         ]
     )
 
-    assert (outputs_genai / "target.csv").exists()
-    assert (outputs_genai / "metrics_per_question.csv").exists()
-    assert (outputs_genai / "metrics.csv").exists()
     assert "Metrics for model" in out_genai
+    assert_output_artifacts(outputs_genai)
     similarity_genai = get_similarity(out_genai)
 
     assert similarity_genai >= genai_threshold
@@ -180,31 +143,13 @@ def run_test_with_lora(
     ("model_id", "model_type"),
     [
         ("optimum-intel-internal-testing/tiny-random-llava", "visual-text"),
-    ],
-)
-def test_vlm_basic(model_id, model_type, tmp_path):
-    run_test(model_id, model_type, None, None, tmp_path)
-
-
-@pytest.mark.parametrize(
-    ("model_id", "model_type"),
-    [
         ("optimum-intel-internal-testing/tiny-random-llava", "visual-text-chat"),
         ("optimum-intel-internal-testing/tiny-random-mistral3", "visual-text-chat"),
-    ],
-)
-def test_vlm_chat(model_id, model_type, tmp_path):
-    run_test(model_id, model_type, None, None, tmp_path)
-
-
-@pytest.mark.parametrize(
-    ("model_id", "model_type"),
-    [
         ("optimum-intel-internal-testing/tiny-random-llava", "visual-text-only"),
     ],
 )
-def test_vlm_text_only(model_id, model_type, tmp_path):
-    run_test(model_id, model_type, None, None, tmp_path)
+def test_vlm(model_id, model_type, tmp_path):
+    run_test(model_id, model_type, None, None, tmp_path, max_new_tokens=32)
 
 
 @pytest.mark.transformers_higher_v5_1
@@ -219,7 +164,7 @@ def test_vlm_text_only(model_id, model_type, tmp_path):
     ],
 )
 def test_vlm_qwen3_omni(model_id, model_type, tmp_path):
-    run_test(model_id, model_type, None, None, tmp_path)
+    run_test(model_id, model_type, None, None, tmp_path, max_new_tokens=32)
 
 
 @pytest.mark.nanollava
