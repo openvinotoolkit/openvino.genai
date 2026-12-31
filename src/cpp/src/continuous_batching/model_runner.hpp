@@ -590,6 +590,11 @@ public:
         m_initial_hidden_states[request_id] = hidden_state;
     }
 
+    ov::Tensor get_initial_hidden_state(uint64_t request_id) const {
+        const auto it = m_initial_hidden_states.find(request_id);
+        return it != m_initial_hidden_states.end() ? it->second : ov::Tensor{};
+    }
+
     /**
      * Runs the forward inference call on the underlying LLM's ov::InferRequest, scheduling for inferencing tokens for given sequences
      * taking into account the supplied scheduler output struct.

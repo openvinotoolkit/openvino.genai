@@ -55,12 +55,22 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
 
 void
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::finish_request(SequenceGroup::Ptr request) {
+    const uint64_t request_id = request->get_request_id();
     for (const auto& sequence: request->get_sequences()) {
-        if (m_scheduler->has_block_table(sequence->get_id())) {
+        if (m_scheduler && m_scheduler->has_block_table(sequence->get_id())) {
             m_scheduler->free_sequence(sequence->get_id());
         }
+        m_dflash_draft_windows.erase(sequence->get_id());
     }
-    m_sampler->clear_request_info(request->get_request_id());
+    if (m_scheduler) {
+        m_scheduler->clear_expected_num_scheduled_tokens(request_id);
+    }
+    if (m_model_runner) {
+        m_model_runner->set_initial_hidden_state(request_id, ov::Tensor{});
+    }
+    if (m_sampler) {
+        m_sampler->clear_request_info(request_id);
+    }
     request->set_generation_status(GenerationStatus::STOP);
 }
 
@@ -125,23 +135,25 @@ ov::Tensor select_rows_by_indices(const ov::Tensor& tensor, const std::vector<si
     const auto& input_shape = tensor.get_shape();
     OPENVINO_ASSERT(input_shape.size() >= 1, "Tensor must have at least 1 dimension");
 
-    // Optimization: Check if indices form a contiguous range [0, 1, 2, ..., n-1]
-    // This allows zero-copy slice for common truncation scenarios
     bool is_contiguous = true;
+    const size_t first_index = indices.front();
     for (size_t i = 0; i < indices.size(); ++i) {
-        if (indices[i] != i) {
+        if (indices[i] < first_index || indices[i] - first_index != i) {
             is_contiguous = false;
             break;
         }
     }
 
-    // Fast path: contiguous indices - use zero-copy ROI slice
     if (is_contiguous) {
-        OPENVINO_ASSERT(indices.size() <= input_shape[0],
-                       "Contiguous index range [0..", indices.size(),
-                       ") exceeds tensor dimension 0 size (", input_shape[0], ")");
-        auto [start, end] = ov::genai::utils::make_roi(input_shape, 0, 0, indices.size());
-        return ov::Tensor(tensor, start, end);
+        OPENVINO_ASSERT(first_index < input_shape[0] && indices.size() <= input_shape[0] - first_index,
+                       "Contiguous index range starting at ", first_index, " with length ", indices.size(),
+                       " exceeds tensor dimension 0 size (", input_shape[0], ")");
+        ov::Shape output_shape = input_shape;
+        output_shape[0] = indices.size();
+        ov::Tensor result(tensor.get_element_type(), output_shape);
+        auto [start, end] = ov::genai::utils::make_roi(input_shape, 0, first_index, first_index + indices.size());
+        ov::Tensor(tensor, start, end).copy_to(result);
+        return result;
     }
 
     ov::Shape output_shape = input_shape;
