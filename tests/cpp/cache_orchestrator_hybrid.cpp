@@ -837,3 +837,50 @@ TEST(TestCacheOrchestratorHybrid, PartialPreemptionIsDisallowedWhenFixedSizeVict
     orchestrator->free_sequence(victim_seq->get_id());
     orchestrator->free_sequence(target_seq->get_id());
 }
+
+TEST(TestCacheOrchestratorHybrid, CreateReportsRequestedAndAvailableMemoryWhenCacheSizeExceedsBudget) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(create_hybrid_model(core, 2)).create_infer_request();
+
+    SchedulerConfig config;
+    config.cache_size = 2;
+    config.num_kv_blocks = 0;
+
+    constexpr size_t AVAILABLE_BYTES = 512ULL * 1024ULL * 1024ULL;
+    try {
+        std::ignore = CacheOrchestrator::create(
+            request,
+            config,
+            [](const std::string&, size_t) { return AVAILABLE_BYTES; });
+        FAIL() << "Expected ov::Exception when cache_size exceeds available memory";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("Requested cache size is larger than available memory size on the system"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("2.00 GiB"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("512.00 MiB"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("cache_size = 0"), std::string::npos) << msg;
+    }
+}
+
+TEST(TestCacheOrchestratorHybrid, CreateReportsRequestedAndAvailableMemoryWhenBlockCountExceedsBudget) {
+    ov::Core core;
+    ov::InferRequest request = core.compile_model(create_hybrid_model(core, 2)).create_infer_request();
+
+    SchedulerConfig config;
+    config.cache_size = 0;
+    config.num_kv_blocks = 16;
+
+    constexpr size_t AVAILABLE_BYTES = 1024ULL;
+    try {
+        std::ignore = CacheOrchestrator::create(
+            request,
+            config,
+            [](const std::string&, size_t) { return AVAILABLE_BYTES; });
+        FAIL() << "Expected ov::Exception when num_kv_blocks exceeds available memory";
+    } catch (const ov::Exception& e) {
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("Requested cache blocks require more memory than available on the system"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("requested "), std::string::npos) << msg;
+        EXPECT_NE(msg.find("1024 bytes"), std::string::npos) << msg;
+    }
+}
