@@ -11,6 +11,8 @@ import urllib.parse
 import urllib.request
 
 import pandas as pd
+from jinja2 import nodes
+from jinja2.ext import Extension
 from tqdm import tqdm
 from transformers import AutoTokenizer
 
@@ -19,6 +21,21 @@ from .utils import get_ignore_parameters_flag, patch_awq_for_inference
 from .whowhat_metrics import TextDivergency, TextSimilarity
 
 logger = logging.getLogger(__name__)
+
+
+class GenerationTagExtension(Extension):
+    """Renders `{% generation %}...{% endgeneration %}` (HF assistant-mask tag) as its plain body."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+        return nodes.CallBlock(self.call_method("_render", []), [], [], body).set_lineno(lineno)
+
+    @staticmethod
+    def _render(caller):
+        return caller()
 
 
 @register_evaluator("text-agent", "visual-text-agent")
@@ -328,20 +345,22 @@ class TextAgentEvaluator(BaseEvaluator):
 
         return None
 
+    @staticmethod
+    def _get_thinking_kwargs(chat_template: str) -> Dict[str, Any]:
+        if "enable_thinking" in chat_template:
+            return {"enable_thinking": False}
+        return {"reasoning_effort": "low"} if "reasoning_effort" in chat_template else {}
+
     def _render_messages_to_prompt(self, messages, tools, chat_template):
         from jinja2.sandbox import SandboxedEnvironment
 
-        jinja_env = SandboxedEnvironment()
+        jinja_env = SandboxedEnvironment(extensions=[GenerationTagExtension])
         jinja_env.policies["json.dumps_kwargs"]["ensure_ascii"] = False
         jinja_env.globals["raise_exception"] = self._raise_exception
         jinja_env.filters["from_json"] = json.loads
         jinja_env.filters["strftime_now"] = self._strftime_now
 
-        chat_template_kwargs = {"add_generation_prompt": True}
-        if "enable_thinking" in chat_template:
-            chat_template_kwargs["enable_thinking"] = False
-        if "reasoning_effort" in chat_template:
-            chat_template_kwargs["reasoning_effort"] = "low"
+        chat_template_kwargs = {"add_generation_prompt": True, **self._get_thinking_kwargs(chat_template)}
 
         compiled_template = jinja_env.from_string(chat_template)
         try:
@@ -482,11 +501,7 @@ class TextAgentEvaluator(BaseEvaluator):
                 )
 
         if model_chat_template:
-            extra_context = {}
-            if "enable_thinking" in model_chat_template:
-                extra_context["enable_thinking"] = False
-            if "reasoning_effort" in model_chat_template:
-                extra_context["reasoning_effort"] = "low"
+            extra_context = self._get_thinking_kwargs(model_chat_template)
 
             if extra_context:
                 if hasattr(history, "set_extra_context"):
