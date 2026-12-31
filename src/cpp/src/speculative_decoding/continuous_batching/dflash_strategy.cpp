@@ -258,6 +258,18 @@ void ContinuousBatchingPipeline::DFlashDecodingImpl::validate_awaiting_requests(
                     ", but expected ", expected_draft_requests, " (main requests with drafting enabled).");
 }
 
+std::optional<size_t> ContinuousBatchingPipeline::DFlashDecodingImpl::get_max_request_tokens_for_config(
+    const GenerationConfig& sampling_params) const {
+    auto resolved_config = sampling_params;
+    if (!resolved_config.num_assistant_tokens.has_value() && m_main_pipeline) {
+        resolved_config.num_assistant_tokens = m_main_pipeline->default_num_assistant_tokens;
+    }
+    if (!has_draft_request(resolved_config)) {
+        return m_main_pipeline ? m_main_pipeline->get_max_request_tokens() : std::nullopt;
+    }
+    return get_max_request_tokens();
+}
+
 GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
     uint64_t request_id,
     const ov::Tensor& input_ids,
@@ -284,6 +296,10 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
     if (!main_sampling_params.num_assistant_tokens.has_value()) {
         main_sampling_params.num_assistant_tokens = m_main_pipeline->default_num_assistant_tokens;
     }
+
+    const size_t prompt_len = input_shape[1];
+    detail::validate_request_cache_capacity(
+        prompt_len, main_sampling_params, get_max_request_tokens_for_config(main_sampling_params));
 
     // The draft prompt is the target prompt: draft position t pairs with target hidden state t.
     // insert_or_assign drops a stale handle a finished request may leave under the same request_id.

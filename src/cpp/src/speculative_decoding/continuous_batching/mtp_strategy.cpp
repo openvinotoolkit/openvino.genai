@@ -168,6 +168,7 @@ GenerationHandle ContinuousBatchingPipeline::MtpDecodingImpl::add_request(
     GenerationConfig draft_sampling_params = make_draft_generation_config(sampling_params);
     // Draft gets shifted embeds only; VLM extras belong to the main model.
     ov::Tensor draft_input_embeds = create_draft_input_embeds(input_ids);
+    detail::validate_request_cache_capacity(input_ids.get_shape()[1], sampling_params, get_max_request_tokens());
     OPENVINO_ASSERT(!m_main_pipeline->is_prefix_caching_enabled() ||
                         (prompt_ids.has_value() && prompt_ids->get_element_type() == ov::element::i64 &&
                          prompt_ids->get_size() == input_ids.get_shape()[1]),

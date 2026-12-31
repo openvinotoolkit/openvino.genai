@@ -38,6 +38,8 @@ public:
              const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
              const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
 
+    std::optional<size_t> get_max_request_tokens_for_config(const GenerationConfig& sampling_params) const override;
+
 protected:
     DFlashDecodingImpl() = default;
     void align_request_pair_processed_prefix(uint64_t request_id) override;
