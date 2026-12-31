@@ -94,6 +94,9 @@ ov::genai::ProcessorConfig::ProcessorConfig(const nlohmann::json& parsed) {
 
 void ov::genai::ProcessorConfig::read_processor_options(const nlohmann::json& processor_config) {
     using ov::genai::utils::read_json_param;
+
+    read_json_param(processor_config, "processor_class", processor_class);
+    
     // Setting molmo2 processor options
     read_json_param(processor_config, "image_use_col_tokens", image_use_col_tokens);
     read_json_param(processor_config, "use_single_crop_col_tokens", use_single_crop_col_tokens);

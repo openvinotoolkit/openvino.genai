@@ -645,8 +645,11 @@ public:
             const auto ngram = token_ids.begin() + start;
             if (std::equal(prefix, token_ids.end(), ngram)) {
                 const int64_t token_id = *(ngram + prefix_size);
-                OPENVINO_ASSERT(token_id >= 0 && token_id < static_cast<int64_t>(logits.m_size),
-                                "input_ids token out of bounds");
+                // a negative id is a placeholder of an image embedding, not a token to ban
+                if (token_id < 0) {
+                    continue;
+                }
+                OPENVINO_ASSERT(token_id < static_cast<int64_t>(logits.m_size), "input_ids token out of bounds");
                 if (logits.is_vector_initialized())
                     logits.m_vector[token_id].m_log_prob = -std::numeric_limits<float>::infinity();
                 else

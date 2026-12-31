@@ -346,6 +346,8 @@ void init_whisper_pipeline(py::module_& m) {
         .def("get_word_level_timestamps_processing_duration", &WhisperPerfMetrics::get_word_level_timestamps_processing_duration)
         .def("get_encode_inference_duration", &WhisperPerfMetrics::get_encode_inference_duration)
         .def("get_decode_inference_duration", &WhisperPerfMetrics::get_decode_inference_duration)
+        .def("__add__", &WhisperPerfMetrics::operator+, py::arg("metrics"))
+        .def("__iadd__", &WhisperPerfMetrics::operator+=, py::arg("right"))
         .def_readonly("whisper_raw_metrics", &WhisperPerfMetrics::whisper_raw_metrics);
 
     py::class_<WhisperDecodedResultChunk>(m, "WhisperDecodedResultChunk", whisper_decoded_result_chunk)

@@ -379,7 +379,10 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
             if (full_text.size() > 1 && full_text.size() >= m_parameters.no_repeat_ngram_size) {
                 auto tail_start = full_text.end() - ptrdiff_t(m_parameters.no_repeat_ngram_size) + 1;
                 for (int64_t banned_token : kmp_search(full_text, {tail_start, full_text.end()})) {
-                    tokens[banned_token].m_log_prob = -std::numeric_limits<float>::infinity();
+                    // a negative id is a placeholder of an image embedding, not a token to ban
+                    if (banned_token >= 0) {
+                        tokens[banned_token].m_log_prob = -std::numeric_limits<float>::infinity();
+                    }
                 }
             }
 
@@ -1023,17 +1026,8 @@ void append_sampled_token(const Token& sampled_token, const Sequence::Ptr& seque
     sequence->append_token(sampled_token.m_index, sampled_token.m_log_prob);
 }
 
-// Must be called before a logit processor changes the logits.
-PositionLogprobs get_position_logprobs(Logits& logits, const GenerationConfig& sampling_params) {
+PositionLogprobs get_position_logprobs(const Logits& logits, float log_sum_exp, const GenerationConfig& sampling_params) {
     PositionLogprobs position_logprobs;
-    if (!utils::requests_token_logprobs(sampling_params)) {
-        return position_logprobs;
-    }
-    const float log_sum_exp = LogitTransformers::log_sum_exp(logits.m_data, logits.m_size);
-    if (sampling_params.logprobs > 0) {
-        // FullVocabLogSumExpTransform reuses it.
-        logits.m_full_vocab_log_sum_exp = log_sum_exp;
-    }
     position_logprobs.token_ids.reserve(sampling_params.logprob_token_ids.size());
     for (const int64_t token_id : sampling_params.logprob_token_ids) {
         position_logprobs.token_ids.push_back(logits.m_data[token_id] - log_sum_exp);
@@ -1056,6 +1050,19 @@ PositionLogprobs get_position_logprobs(Logits& logits, const GenerationConfig& s
         }
     }
     return position_logprobs;
+}
+
+// Must be called before a logit processor changes the logits.
+PositionLogprobs get_position_logprobs(Logits& logits, const GenerationConfig& sampling_params) {
+    if (!utils::requests_token_logprobs(sampling_params)) {
+        return {};
+    }
+    const float log_sum_exp = LogitTransformers::log_sum_exp(logits.m_data, logits.m_size);
+    if (sampling_params.logprobs > 0) {
+        // FullVocabLogSumExpTransform reuses it.
+        logits.m_full_vocab_log_sum_exp = log_sum_exp;
+    }
+    return get_position_logprobs(logits, log_sum_exp, sampling_params);
 }
 
 // Appends the results of the token appended last.
@@ -1523,8 +1530,10 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
             SamplerOutput::ValidatedWindow{num_candidates, num_accepted});
     }
 
-    if (sampling_params.is_greedy_decoding() && num_candidates > 0) {
-        OPENVINO_ASSERT(num_sampled_rows > 0, "Greedy speculative validation produced no acceptance decision");
+    // Commit the rows actually used by the verifier, not the scheduled window or the number of
+    // accepted candidates. A stop on the last candidate skips the bonus row without any rollback.
+    if (num_candidates > 0 && uses_explicit_acceptance(*sequence_group)) {
+        OPENVINO_ASSERT(num_sampled_rows > 0, "Speculative validation produced no acceptance decision");
         sg_sampling_info.sampler_output.acceptance_by_sequence.emplace(
             running_sequences.front()->get_id(),
             SamplerOutput::AcceptanceResult{num_sampled_rows,

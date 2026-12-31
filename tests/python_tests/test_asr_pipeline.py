@@ -1703,6 +1703,37 @@ def test_perf_metrics(sample_from_dataset, pipelines_fixture, request):
     assert np.allclose(std_dur, np.std(smp_raw_dur))
 
 
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_perf_metrics_accumulation(model_descr, sample_from_dataset, pipeline_type):
+    _, _, _, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
+    first = genai_pipe.generate(sample_from_dataset).perf_metrics
+    second = genai_pipe.generate(sample_from_dataset).perf_metrics
+
+    raw_metrics_names = (
+        "features_extraction_durations",
+        "encode_inference_durations",
+        "decode_inference_durations",
+    )
+    expected = {
+        name: getattr(get_raw_metrics(first, pipeline_type), name)
+        + getattr(get_raw_metrics(second, pipeline_type), name)
+        for name in raw_metrics_names
+    }
+
+    accumulated = first + second
+    accumulated_in_place = first
+    accumulated_in_place += second
+
+    for metrics in (accumulated, accumulated_in_place):
+        assert type(metrics) is type(second)
+        assert len(metrics.raw_metrics.generate_durations) == 2
+        for name in raw_metrics_names:
+            assert getattr(get_raw_metrics(metrics, pipeline_type), name) == expected[name]
+        encode_durations = np.array(expected["encode_inference_durations"]) / 1000
+        assert np.allclose(metrics.get_encode_inference_duration().mean, np.mean(encode_durations))
+
+
 @pytest.fixture(params=["Streamer", "streamer_callback", "streamer_bool_callback"])
 def streamer_for_test(request):
     class ResultHandler:

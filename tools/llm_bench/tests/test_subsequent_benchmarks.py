@@ -32,8 +32,6 @@ def _load_task_module(monkeypatch, module_name: str, rel_path: str):
         "llm_bench_utils.prompt_utils",
         "llm_bench_utils.metrics_collection_utils",
         "llm_bench_utils.hook_forward",
-        "task",
-        "task.pipeline_utils",
     ]
     for name in stub_names:
         mod = types.ModuleType(name)
@@ -50,9 +48,7 @@ def _load_task_module(monkeypatch, module_name: str, rel_path: str):
     sys.modules["llm_bench_utils.ov_utils"].OptimumChunkStreamer = MagicMock()
     sys.modules["llm_bench_utils.metrics_collection_utils"].get_sd_metrics = MagicMock()
     sys.modules["llm_bench_utils.hook_forward"].StableDiffusionHook = MagicMock()
-    sys.modules["llm_bench_utils.prompt_utils"].get_text_prompt = MagicMock()
-    sys.modules["llm_bench_utils.prompt_utils"].get_image_prompt = MagicMock()
-    sys.modules["task.pipeline_utils"].collect_prompts_step = MagicMock()
+    sys.modules["llm_bench_utils.prompt_utils"].BenchPrompter = MagicMock()
 
     metrics_print = sys.modules["llm_bench_utils.metrics_print"]
     metrics_print.MAX_INPUT_TXT_IN_LOG = 100
@@ -72,6 +68,37 @@ def _load_task_module(monkeypatch, module_name: str, rel_path: str):
     return module
 
 
+def _make_prompter(items, indices, subsequent):
+    """Build a lightweight BenchPrompter stand-in with iter_schedule."""
+
+    class _FakePrompt(dict):
+        def introduce_in_stdout(self, num, prefix):
+            return None
+
+        def stamp_repr(self, iter_data_list, before):
+            return None
+
+    class _FakePrompter:
+        def __init__(self, _args):
+            self.active_indices = indices
+            self.active_items = [_FakePrompt(item) for item in items]
+
+        def get_prefix(self, num, p_idx):
+            return f"[warm-up][P{p_idx}]" if num == 0 else f"[{num}][P{p_idx}]"
+
+        def iter_schedule(self, num_iters):
+            if not subsequent:
+                for num in range(num_iters + 1):
+                    for p_idx, prompt in zip(self.active_indices, self.active_items):
+                        yield num, p_idx, prompt
+            else:
+                for p_idx, prompt in zip(self.active_indices, self.active_items):
+                    for num in range(num_iters + 1):
+                        yield num, p_idx, prompt
+
+    return _FakePrompter
+
+
 @pytest.mark.parametrize("subsequent", [False, True])
 @pytest.mark.parametrize("use_genai,with_hook", [(False, False), (True, False), (True, True)])
 def test_run_text_generation_benchmark_passes_all_args(monkeypatch, subsequent, use_genai, with_hook):
@@ -81,7 +108,11 @@ def test_run_text_generation_benchmark_passes_all_args(monkeypatch, subsequent, 
     sys.modules["llm_bench_utils.ov_utils"].create_text_gen_model = MagicMock(
         return_value=(MagicMock(), MagicMock(), 0.1, hook, use_genai)
     )
-    monkeypatch.setattr(text_gen, "get_text_prompt", lambda args: ["p0", "p1", "p2"])
+    monkeypatch.setattr(
+        text_gen,
+        "BenchPrompter",
+        _make_prompter([{"prompt": "p0"}, {"prompt": "p2"}], [0, 2], subsequent),
+    )
 
     calls = []
 
@@ -146,8 +177,8 @@ def test_run_image_generation_benchmark_genai_passes_callback_and_prompt_idx(mon
     )
     monkeypatch.setattr(
         image_gen,
-        "collect_prompts_step",
-        lambda args, fn: ([{"prompt": "a"}, {"prompt": "b"}], [1, 3]),
+        "BenchPrompter",
+        _make_prompter([{"prompt": "a"}, {"prompt": "b"}], [1, 3], subsequent),
     )
 
     seen_callbacks = []
