@@ -132,7 +132,7 @@ def run_visual_language_generation_optimum(
         tm_list = bench_hook.get_time_list()
         mm_embeddings_list = bench_hook.get_mm_embeddings_time_list()
         # Models with per-modality embedding helpers (e.g. Qwen3-Omni) leave this list empty.
-        tm_mm_embeddings = np.mean(mm_embeddings_list) * 1000 * 1000 if mm_embeddings_list else ""
+        tm_mm_embeddings = np.mean(mm_embeddings_list) * 1000 if mm_embeddings_list else ""
         log.debug('latency of all tokens:')
         [log.debug('[{}]{:.4f}'.format(idx, tm)) for idx, tm in enumerate(tm_list)]
         tm_infer_list = bench_hook.get_time_infer_list()
