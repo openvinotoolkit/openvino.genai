@@ -447,6 +447,14 @@ InputsEmbedder::get_ngram_embeddings_callback() {
     return m_impl->get_ngram_embeddings_callback();
 }
 
+bool InputsEmbedder::has_ngram_embeddings() const {
+    return m_impl->has_ngram_embeddings();
+}
+
+void InputsEmbedder::set_lazy_ngram_embeddings(bool enabled) {
+    m_impl->set_lazy_ngram_embeddings(enabled);
+}
+
 std::vector<ov::genai::EncodedImage> InputsEmbedder::encode_images(const std::vector<ov::Tensor>& images) {
     return m_impl->encode_images(images);
 }

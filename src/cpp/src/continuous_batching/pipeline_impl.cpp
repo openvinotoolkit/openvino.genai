@@ -144,6 +144,9 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
 
     // Note: set_inputs_embedder also sets the embedding model internally.
     m_model_runner->set_inputs_embedder(inputs_embedder);
+    if (m_inputs_embedder) {
+        m_inputs_embedder->set_lazy_ngram_embeddings(true);
+    }
     m_model_input_type = ModelInputType::EMBEDDINGS;
     m_embeddings_registry = std::make_shared<EmbeddingsRegistry>();
 }
