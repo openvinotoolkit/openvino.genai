@@ -225,6 +225,8 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     std::map<size_t, size_t> beam_offsets;
     for (size_t i = 0; i < sequence_groups.size(); i++)
         beam_offsets.insert({sequence_groups.at(i)->get_request_id(), i});
+    // The ids of each request's sequences in the order of their rows in the previous batch.
+    std::map<size_t, std::vector<uint64_t>> previous_rows;
 
     const auto sample_start = std::chrono::steady_clock::now();
     SamplerOutput sampler_output = sampler.sample(sequence_groups, logits);
@@ -269,6 +271,8 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
             size_t group_position_id = sequence_group->get_num_processed_tokens();
 
             std::map<size_t, int32_t> beam_idxs = sampler.get_beam_idxs(sequence_group);
+            const bool is_beam_search = sequence_group->get_sampling_parameters().is_beam_search();
+            std::vector<uint64_t>& group_rows = previous_rows[sequence_group->get_request_id()];
 
             for (size_t seq_id = 0; seq_id < num_running_sequences; ++seq_id) {
                 Sequence::CPtr sequence = running_sequences[seq_id];
@@ -294,8 +298,21 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
                     ngram_history_data += prompt_ngram_history.get_size();
                 }
 
+                int32_t beam_id = beam_idxs[sequence->get_id()];
+                if (!is_beam_search) {
+                    // Outside beam search each sequence keeps its own row. The sequences forked from the prompt
+                    // aren't in the previous batch yet and all read the prompt's row 0.
+                    auto row = std::find(group_rows.begin(), group_rows.end(), sequence->get_id());
+                    beam_id =
+                        row == group_rows.end() ? 0 : static_cast<int32_t>(std::distance(group_rows.begin(), row));
+                }
                 // for different sequences iteration of beams started from 0, but we collect it to one input_ids
-                next_beams.push_back(beam_idxs[sequence->get_id()] + beam_offsets.at(sequence_group->get_request_id()));
+                next_beams.push_back(beam_id + beam_offsets.at(sequence_group->get_request_id()));
+            }
+
+            group_rows.clear();
+            for (const auto& sequence : running_sequences) {
+                group_rows.push_back(sequence->get_id());
             }
 
             current_batch_size += num_running_sequences;
