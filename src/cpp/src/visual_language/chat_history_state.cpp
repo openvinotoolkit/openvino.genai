@@ -275,9 +275,8 @@ const size_t ChatHistoryInternalState::find_matching_history_length(const ChatHi
 }
 
 void ChatHistoryInternalState::truncate_to(size_t size) {
-    if (size >= m_messages_metadata.size()) {
-        return;
-    }
+    // Even if all messages are kept, a failed VLMChatContext::process() call can leave media without a message.
+    size = std::min(size, m_messages_metadata.size());
 
     size_t new_image_base_index = 0;
     size_t new_video_base_index = 0;
