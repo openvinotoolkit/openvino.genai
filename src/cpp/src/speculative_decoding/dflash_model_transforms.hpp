@@ -214,6 +214,22 @@ void attach_target_embedding_to_draft(const std::shared_ptr<ov::Model>& main_mod
 void scale_draft_inputs_embeds(const std::shared_ptr<ov::Model>& draft_model,
                                float input_embedding_scale = 1.0f);
 
+/**
+ * @brief Removes the data-dependent shape of a draft, for devices that compile static shapes.
+ *
+ * The draft selects its block rows with NonZero on token_type_ids. The block is the last rows of a window, so the rows
+ * become `first_block_row + [0, block_size)`. A window without block rows keeps the projected target states. Also adds
+ * a "logits" output that equals "last_hidden_state", which NPUW LLM requires.
+ *
+ * @throws ov::Exception when the draft does not have this block selection.
+ */
+void make_draft_block_static(const std::shared_ptr<ov::Model>& draft_model, size_t block_size);
+
+/**
+ * @brief Builds a model that applies the target lm_head to [rows, width] hidden states and returns f32 logits.
+ */
+std::shared_ptr<ov::Model> make_target_lm_head_model(const std::shared_ptr<ov::Model>& main_model, size_t rows);
+
 }  // namespace dflash
 }  // namespace utils
 }  // namespace genai

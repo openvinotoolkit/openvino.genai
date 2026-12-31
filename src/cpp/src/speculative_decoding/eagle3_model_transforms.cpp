@@ -483,8 +483,9 @@ void apply_eagle3_attention_mask_transform(std::shared_ptr<ov::Model>& model) {
 
     OPENVINO_ASSERT(!sdpa_nodes.empty(), "Eagle3AttentionMaskTransform: No SDPA nodes found in model");
 
-    // 2. Verify all SDPA nodes have the same attention_mask source node
-    std::shared_ptr<ov::Node> attention_mask_source_node = nullptr;
+    // Models mixing full and sliding-window attention have several mask sources; each gets the same tree mask added.
+    std::map<ov::Output<ov::Node>, std::shared_ptr<ov::op::v1::Add>> masked_sources;
+    std::shared_ptr<ov::op::v0::Parameter> eagle_tree_mask_param;
     for (const auto& sdpa : sdpa_nodes) {
         // SDPA typically has inputs: [query, key, value, attention_mask, scale(optional)]
         OPENVINO_ASSERT(sdpa->get_input_size() > SDPA_ATTENTION_MASK_INPUT_INDEX,
@@ -493,44 +494,25 @@ void apply_eagle3_attention_mask_transform(std::shared_ptr<ov::Model>& model) {
                         " does not have attention_mask input at index ",
                         SDPA_ATTENTION_MASK_INPUT_INDEX);
 
-        auto current_mask_node = sdpa->get_input_node_shared_ptr(SDPA_ATTENTION_MASK_INPUT_INDEX);
-        if (!attention_mask_source_node) {
-            attention_mask_source_node = std::move(current_mask_node);
-        } else {
-            OPENVINO_ASSERT(attention_mask_source_node.get() == current_mask_node.get(),
-                            "Eagle3AttentionMaskTransform: SDPA nodes have different attention_mask source nodes. ",
-                            "Expected all SDPA nodes to share the same attention_mask source.");
+        const auto source = sdpa->input_value(SDPA_ATTENTION_MASK_INPUT_INDEX);
+        if (!eagle_tree_mask_param) {
+            // The new parameter has the shape and element type of the mask it is added to.
+            eagle_tree_mask_param = std::make_shared<ov::op::v0::Parameter>(source.get_element_type(),
+                                                                            source.get_partial_shape());
+            eagle_tree_mask_param->set_friendly_name("eagle_tree_mask");
+            eagle_tree_mask_param->output(0).set_names({"eagle_tree_mask"});
         }
-    }
-
-    OPENVINO_ASSERT(attention_mask_source_node != nullptr,
-                    "Eagle3AttentionMaskTransform: Could not find attention_mask input in SDPA nodes");
-
-    // Get the shape and element type from the attention mask being used by SDPA
-    auto attention_mask_shape = attention_mask_source_node->get_output_partial_shape(0);
-    auto attention_mask_type = attention_mask_source_node->get_output_element_type(0);
-
-    // 3. Create a new parameter for eagle_tree_mask with the same shape and type
-    auto eagle_tree_mask_param = std::make_shared<ov::op::v0::Parameter>(attention_mask_type, attention_mask_shape);
-    eagle_tree_mask_param->set_friendly_name("eagle_tree_mask");
-    eagle_tree_mask_param->output(0).set_names({"eagle_tree_mask"});
-
-    // 4. Create an Add operation to combine attention_mask with eagle_tree_mask
-    // We need to add this Add op before the attention_mask reaches SDPA
-    auto add_op =
-        std::make_shared<ov::op::v1::Add>(attention_mask_source_node->output(0), eagle_tree_mask_param->output(0));
-    add_op->set_friendly_name("eagle_tree_mask_add");
-
-    // 5. Replace the attention_mask input in all SDPA nodes with the output of Add operation
-    // We've already verified all SDPAs use the same attention_mask source, so we can safely replace all
-    for (auto& sdpa : sdpa_nodes) {
+        auto& add_op = masked_sources[source];
+        if (!add_op) {
+            add_op = std::make_shared<ov::op::v1::Add>(source, eagle_tree_mask_param->output(0));
+            const size_t index = masked_sources.size() - 1;
+            add_op->set_friendly_name(index ? "eagle_tree_mask_add_" + std::to_string(index) : "eagle_tree_mask_add");
+        }
         sdpa->input(SDPA_ATTENTION_MASK_INPUT_INDEX).replace_source_output(add_op->output(0));
     }
 
-    // 6. Add the new parameter to the model
     model->add_parameters(ov::ParameterVector{std::move(eagle_tree_mask_param)});
 
-    // 7. Validate the model
     model->validate_nodes_and_infer_types();
 }
 
