@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <set>
 
 #include "openvino/runtime/properties.hpp"
 #include "openvino/op/add.hpp"
@@ -503,8 +504,102 @@ ov::AnyMap get_model_properties(const ov::AnyMap& properties, const std::string&
     if (role_it == model_map.end()) {
         return result;
     }
+    const bool consume_device_key = is_offloaded_embeddings_role(model_role);
     for (const auto& property : role_it->second.as<ov::AnyMap>()) {
+        // Consumed by get_offloaded_embeddings_device_and_properties(); not a plugin property.
+        if (consume_device_key && (property.first == "device" || property.first == "DEVICE")) {
+            continue;
+        }
         result.insert_or_assign(property.first, property.second);
+    }
+    return result;
+}
+
+bool is_offloaded_embeddings_role(const std::string& model_role) {
+    return model_role == "text_embeddings";
+}
+
+std::pair<std::string, ov::AnyMap> get_offloaded_embeddings_device_and_properties(const ov::AnyMap& properties,
+                                                                                  const std::string& model_role,
+                                                                                  const std::string& default_device) {
+    OPENVINO_ASSERT(is_offloaded_embeddings_role(model_role),
+                    "Model role '", model_role, "' is not an offloaded embeddings role");
+
+    // 1. An explicit MODEL_PROPERTIES[role]["device" / "DEVICE"] wins.
+    std::optional<std::string> explicit_role_device;
+    auto mp_it = properties.find(PER_MODEL_PROPERTIES);
+    if (mp_it != properties.end()) {
+        const auto& model_map = mp_it->second.as<ov::AnyMap>();
+        auto role_it = model_map.find(model_role);
+        if (role_it != model_map.end()) {
+            for (const auto& [key, value] : role_it->second.as<ov::AnyMap>()) {
+                if (key == "device" || key == "DEVICE") {
+                    explicit_role_device = value.as<std::string>();
+                    break;
+                }
+            }
+        }
+    }
+
+    // Matches GPU, GPU.<N> and the multi-tile form GPU.<N>.<M>.
+    const auto is_gpu_device = [](const std::string& device) {
+        static const std::regex gpu_device_pattern(R"(GPU(\.\d+){0,2})");
+        return std::regex_match(device, gpu_device_pattern);
+    };
+    std::string resolved_device = default_device;
+    if (explicit_role_device.has_value()) {
+        // Passed to ov::Core as is; ov::Core rejects invalid device names at compile time.
+        resolved_device = *explicit_role_device;
+    } else if (is_gpu_device(default_device)) {
+        // 2. A GPU pipeline runs the lookup on CPU so the table stays memory-mapped instead of being copied to GPU.
+        resolved_device = "CPU";
+    }
+
+    // Global properties configure the pipeline device and are valid for any device of the same plugin
+    // (e.g. GPU and GPU.0). A device of another plugin gets only the cross-device ones.
+    const auto plugin_name = [](const std::string& device) {
+        return device.find(':') == std::string::npos ? device.substr(0, device.find('.')) : device;
+    };
+    ov::AnyMap global_props;
+    if (resolved_device == default_device) {
+        global_props = properties;
+    } else if (plugin_name(resolved_device) == plugin_name(default_device)) {
+        global_props = properties;
+        // A global DEVICE_ID selects the pipeline device and conflicts with an explicit GPU.<N>.
+        global_props.erase(ov::device::id.name());
+    } else {
+        global_props = filter_cross_device_properties(properties);
+    }
+    ov::AnyMap resolved_props = get_model_properties(global_props, model_role, resolved_device);
+    return {std::move(resolved_device), std::move(resolved_props)};
+}
+
+namespace {
+
+// Properties that keep their meaning on any device: the ones consumed by ov::Core and the cache settings
+// that ov::Core passes on to the plugin. ENABLE_MMAP keeps offloaded weights memory-mapped.
+const std::set<std::string> cross_device_properties = {ov::cache_dir.name(),
+                                                       ov::cache_path.name(),
+                                                       ov::cache_model_path.name(),
+                                                       ov::cache_blob_id.name(),
+                                                       ov::enable_mmap.name(),
+                                                       ov::force_tbb_terminate.name(),
+                                                       ov::cache_mode.name(),
+                                                       ov::cache_encryption_callbacks.name(),
+                                                       // Resolved by get_model_properties(), sub-model
+                                                       // constructors and ov::Core for the target device.
+                                                       PER_MODEL_PROPERTIES,
+                                                       FORWARDED_ADAPTERS_PROPERTY,
+                                                       ov::device::properties.name()};
+
+}  // namespace
+
+ov::AnyMap filter_cross_device_properties(const ov::AnyMap& properties) {
+    ov::AnyMap result;
+    for (const auto& property : properties) {
+        if (cross_device_properties.count(property.first)) {
+            result.insert(property);
+        }
     }
     return result;
 }
