@@ -31,7 +31,13 @@ VLMChatContext::ProcessedChatData VLMChatContext::process(
 ) {
     ProcessedChatData result;
     
-    const size_t matching_history_length = m_history_state->find_matching_history_length(m_history);
+    size_t matching_history_length = m_history_state->find_matching_history_length(m_history);
+    const bool has_new_media = !new_images.empty() || !new_videos.empty() || !new_audios.empty();
+    if (has_new_media && matching_history_length > 0 && matching_history_length == m_history.size()) {
+        // New media is associated with the last user message; re-process from that message
+        // even when its text matches the previous call (e.g. after pop()+append() or repeated generate()).
+        matching_history_length -= 1;
+    }
     const bool history_modified = matching_history_length < m_initial_messages_metadata_count;
 
     if (history_modified) {
