@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+import copy
 import logging
 import torch
 import os
@@ -252,7 +253,8 @@ def get_scheduler_config_genai(cb_config):
 
     default_cb_config = {"cache_size": 1}
     scheduler_config = openvino_genai.SchedulerConfig()
-    scheduler_params = cb_config or default_cb_config
+    # configure_sparse_attention() pops keys, and main() in wwb.py passes the same cb_config for the base and target models
+    scheduler_params = copy.deepcopy(cb_config or default_cb_config)
     if scheduler_params:
         logger.info(f"Scheduler parameters for:\n{scheduler_params}")
         configure_sparse_attention(scheduler_params, scheduler_config)
