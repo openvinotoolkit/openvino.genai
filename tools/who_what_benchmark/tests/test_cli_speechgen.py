@@ -3,11 +3,10 @@
 
 import pytest
 import logging
-import re
 from pathlib import Path
 import sys
 
-from conftest import convert_model, run_wwb
+from conftest import convert_model, get_overall_score, run_wwb
 from ov_utils import get_ov_cache_dir
 from huggingface_hub import hf_hub_download
 
@@ -35,20 +34,15 @@ def get_speaker_embedding():
     return str(embedding_file)
 
 
-def get_overall_score(output: str) -> float:
-    metric_pattern = r"INFO:whowhatbench\.wwb:.*overall similarity"
-    m = re.search(metric_pattern, output)
-    assert m, "Could not find metrics header in output"
-
-    next_line = output[m.end() :].lstrip("\r").lstrip("\n").split("\n")[0]
-    float_pattern = r"[-+]?\d*\.\d+"
-    matches = re.findall(float_pattern, next_line)
-    assert matches, f"Could not find scores in line: {next_line!r}"
-    return float(matches[-1])
-
-
 def run_test(
-    model_id, model_type, speaker_embeddings, optimum_threshold, genai_threshold, tmp_path, execution_args=None
+    model_id,
+    model_type,
+    speaker_embeddings,
+    optimum_threshold,
+    genai_threshold,
+    tmp_path,
+    execution_args=None,
+    with_optimum=True,
 ):
     execution_args = execution_args or []
 
@@ -90,11 +84,11 @@ def run_test(
     ]
     if speaker_embeddings is not None:
         optimum_args.extend(["--speaker_embeddings", speaker_embeddings])
-    output = run_wwb(optimum_args)
-
-    optimum_score = get_overall_score(output)
-    if optimum_threshold is not None:
-        assert optimum_score >= optimum_threshold
+    if with_optimum:
+        output = run_wwb(optimum_args)
+        optimum_score = get_overall_score(output)
+        if optimum_threshold is not None:
+            assert optimum_score >= optimum_threshold
 
     # test GenAI
     genai_args = [
@@ -138,18 +132,20 @@ def run_test(
     assert genai_score_no_gen == genai_score
 
 
-@pytest.mark.parametrize(
-    ("model_id", "model_type", "optimum_threshold", "genai_threshold"),
-    [
-        ("microsoft/speecht5_tts", "speech-generation", 0.90, 0.90),
-    ],
-)
-def test_tts_speecht5(model_id, model_type, optimum_threshold, genai_threshold, tmp_path):
-    if sys.platform == "darwin":
-        pytest.xfail("Ticket 184323")
-
-    speaker_embeddings = get_speaker_embedding()
-    run_test(model_id, model_type, speaker_embeddings, optimum_threshold, genai_threshold, tmp_path)
+@pytest.mark.xfail(sys.platform == "darwin", reason="Ticket 184323", run=False)
+@pytest.mark.parametrize("default_speaker_embeddings", [False, True], ids=["embedding_file", "default_embeddings"])
+def test_tts_speecht5(default_speaker_embeddings, tmp_path):
+    speaker_embeddings = None if default_speaker_embeddings else get_speaker_embedding()
+    # The Optimum pipeline is checked with the embedding file only: both cases share its code path
+    run_test(
+        "microsoft/speecht5_tts",
+        "speech-generation",
+        speaker_embeddings,
+        0.90,
+        0.90,
+        tmp_path,
+        with_optimum=not default_speaker_embeddings,
+    )
 
 
 @pytest.mark.parametrize(
@@ -170,19 +166,4 @@ def test_tts_kokoro(model_id, model_type, speech_voice, speech_language, optimum
         genai_threshold=genai_threshold,
         tmp_path=tmp_path,
         execution_args=["--speech-voice", speech_voice, "--speech-language", speech_language],
-    )
-
-
-def test_tts_speecht5_default_speaker_embeddings(tmp_path):
-    if sys.platform == "darwin":
-        pytest.xfail("Ticket 184323")
-    model_id = "microsoft/speecht5_tts"
-    model_type = "speech-generation"
-    run_test(
-        model_id=model_id,
-        model_type=model_type,
-        speaker_embeddings=None,
-        optimum_threshold=0.90,
-        genai_threshold=0.90,
-        tmp_path=tmp_path,
     )

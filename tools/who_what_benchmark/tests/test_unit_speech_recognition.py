@@ -51,25 +51,25 @@ def test_transcript_similarity(language, references, hypotheses, corpus, per_pro
     assert math.isclose(aggregate["similarity"], corpus)
 
 
-def test_score_reports_similarity(tmp_path):
-    gt = _csv(tmp_path, "gt.csv", ["a", "b"], ["the quick brown fox", "hello world"])
-    target = _csv(tmp_path, "target.csv", ["a", "b"], ["the quick brown fox", "hello there world"])
-    evaluator = SpeechRecognitionEvaluator(gt_data=gt)
+@pytest.mark.parametrize(
+    "language, references, hypotheses, per_prompt_expected, corpus",
+    [
+        ("en", ["the quick brown fox", "hello world"], ["the quick brown fox", "hello there world"], [1.0, 0.5], 5 / 6),
+        ("Chinese", ["今天天气很好"], ["今天天气真好"], None, 5 / 6),
+    ],
+)
+def test_score_reports_similarity(tmp_path, language, references, hypotheses, per_prompt_expected, corpus):
+    prompts = [chr(ord("a") + i) for i in range(len(references))]
+    gt = _csv(tmp_path, "gt.csv", prompts, references)
+    target = _csv(tmp_path, "target.csv", prompts, hypotheses)
+    evaluator = SpeechRecognitionEvaluator(gt_data=gt, speech_language=language)
 
     per_prompt, aggregate = evaluator.score(target)
-    assert per_prompt.columns.tolist() == ["similarity"]
-    assert per_prompt["similarity"].tolist() == [1.0, 0.5]
-    assert math.isclose(aggregate["similarity"].iloc[0], 5 / 6)
-    assert [example["prompt"] for example in evaluator.worst_examples(top_k=1)] == ["b"]
-
-
-def test_score_uses_character_similarity_for_chinese(tmp_path):
-    gt = _csv(tmp_path, "gt.csv", ["a"], ["今天天气很好"])
-    target = _csv(tmp_path, "target.csv", ["a"], ["今天天气真好"])
-    evaluator = SpeechRecognitionEvaluator(gt_data=gt, speech_language="Chinese")
-
-    _, aggregate = evaluator.score(target)
-    assert math.isclose(aggregate["similarity"].iloc[0], 5 / 6)
+    assert math.isclose(aggregate["similarity"].iloc[0], corpus)
+    if per_prompt_expected is not None:
+        assert per_prompt.columns.tolist() == ["similarity"]
+        assert per_prompt["similarity"].tolist() == per_prompt_expected
+        assert [example["prompt"] for example in evaluator.worst_examples(top_k=1)] == ["b"]
 
 
 @pytest.mark.parametrize(
@@ -202,30 +202,6 @@ def test_whisper_language_and_task_follow_model_type(is_multilingual, language, 
     assert model.generate_call["task"] == expected_task
 
 
-class _FakeGenAIPipeline:
-    last_generate_kwargs = None
-
-    def __init__(self, model_id, device, **kwargs):
-        pass
-
-    def generate(self, audio, **kwargs):
-        _FakeGenAIPipeline.last_generate_kwargs = kwargs
-        return types.SimpleNamespace(texts=[" decoded "])
-
-
-@pytest.mark.parametrize("model_type, expected_language", [("whisper", None), ("funasr", "en")])
-def test_genai_asr_language_default_depends_on_model_type(model_type, expected_language, monkeypatch):
-    monkeypatch.setattr("openvino_genai.ASRPipeline", _FakeGenAIPipeline, raising=False)
-    monkeypatch.setattr(
-        "whowhatbench.speech_recognition_model_wrappers.model_wrappers.get_model_type", lambda model_id: model_type
-    )
-
-    transcriber = ASRGenAITranscriber.create("model_dir")
-
-    assert transcriber.transcribe(np.zeros(16, dtype=np.float32), 32) == "decoded"
-    assert _FakeGenAIPipeline.last_generate_kwargs.get("language") == expected_language
-
-
 @pytest.mark.parametrize(
     "export, eos_token_id, pad_token_id, language, decoded",
     [
@@ -313,8 +289,10 @@ def test_asr_genai_uses_asr_pipeline(monkeypatch, model_type, language, expected
     assert pipeline.generate.call_args.kwargs == expected_kwargs
 
 
-@pytest.mark.parametrize("is_multilingual, expected_language", [(False, None), (True, "en")])
-def test_genai_whisper_language_follows_model_config(is_multilingual, expected_language, monkeypatch):
+@pytest.mark.parametrize(
+    "is_multilingual, language, expected_language", [(False, "en", None), (True, "en", "en"), (True, "", None)]
+)
+def test_genai_whisper_language_follows_model_config(is_multilingual, language, expected_language, monkeypatch):
     import openvino_genai
     from whowhatbench.speech_recognition_model_wrappers import model_wrappers
 
@@ -324,7 +302,7 @@ def test_genai_whisper_language_follows_model_config(is_multilingual, expected_l
     monkeypatch.setattr(openvino_genai, "ASRPipeline", Mock(return_value=pipeline))
     monkeypatch.setattr(model_wrappers, "_get_asr_model_type", lambda _: "whisper")
 
-    transcriber = ASRGenAITranscriber.create("model_dir", "CPU", language="en")
+    transcriber = ASRGenAITranscriber.create("model_dir", "CPU", language=language)
 
     assert transcriber.transcribe(np.zeros(160, dtype=np.float32), 32) == "decoded"
     expected_kwargs = {"max_new_tokens": 32}

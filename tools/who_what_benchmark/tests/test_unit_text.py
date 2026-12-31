@@ -2,7 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+from whowhatbench import GenerationResults
 from whowhatbench.text_evaluator import TextEvaluator
+
+
+def test_text_evaluator_default_prompts_follow_language(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("whowhatbench.text_evaluator.TextSimilarity", lambda _: None)
+    gen_answer_fn = Mock(return_value=GenerationResults(answer_text="answer"))
+
+    evaluator = TextEvaluator(
+        base_model=object(), gen_answer_fn=gen_answer_fn, language="cn", long_prompt=False, num_samples=1
+    )
+
+    assert "马克" in evaluator.gt_data["prompts"].values[0]
+    assert evaluator.gt_data["answers"].tolist() == ["answer"]
 
 
 def test_text_evaluator_batch_generation_path(monkeypatch):
