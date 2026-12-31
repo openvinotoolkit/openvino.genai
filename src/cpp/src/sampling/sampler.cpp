@@ -1522,6 +1522,15 @@ void Sampler::_validate_candidates(SequenceGroup::Ptr sequence_group,
         num_accepted = std::min(num_accepted, num_accepted_by_sequence);
         assisting_pipeline_info.min_generated_len =
             std::min(assisting_pipeline_info.min_generated_len, running_sequence->get_generated_len());
+        
+        // finish_at_stop_token() may have finished the sequence, so _try_finish_generation() will not check it
+        if (running_sequence->has_finished() && !sampling_params.stop_strings.empty()) {
+            auto match_result = match_stop_string(m_tokenizer, running_sequence->get_generated_ids(), ctx.stop_strings,
+                                                  sampling_params.include_stop_str_in_output, num_candidates);
+            if (match_result.is_matched) {
+                running_sequence->remove_last_tokens(match_result.to_remove);
+            }
+        }
     }
 
     if (num_candidates > 0) {
