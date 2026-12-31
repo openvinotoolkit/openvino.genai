@@ -298,8 +298,9 @@ public:
         }
     }
 
-    void collect_block_update_info(const GeneratedRequests& main_generated_requests,
-                                   std::vector<int32_t>& block_update_indices,
+    // Match block_indices_begins: one range per scheduled EAGLE3 sequence, including empty ranges
+    // for requests that finished or did not validate a tree in this step.
+    void collect_block_update_info(std::vector<int32_t>& block_update_indices,
                                    std::vector<int32_t>& block_update_begins) const;
 
     ov::Tensor get_tensor_by_name(const std::string& name) {

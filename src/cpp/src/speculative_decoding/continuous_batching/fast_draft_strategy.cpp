@@ -281,8 +281,8 @@ void ContinuousBatchingPipeline::SpeculativeDecodingImpl::step() {
         m_draft_pipeline->sync_generated_embeddings();
 
         // The main request continues alone when its draft request ended: the draft pipeline ran out of KV cache
-        // (IGNORED, logged here) or stopped the request itself (STOP, logged where it stopped; only a DFlash window
-        // that could not run). A handle is dropped only after its request ended, since dropping it stops the request.
+        // (IGNORED, logged here) or could not rebuild its input rows (STOP, logged where it stopped).
+        // A handle is dropped only after its request ended, since dropping it stops the request.
         // An ended draft request is no longer among the draft's generated requests, so it is dropped here even when
         // the main request finished in this step.
         for (auto draft_it = m_draft_generations.begin(); draft_it != m_draft_generations.end();) {
