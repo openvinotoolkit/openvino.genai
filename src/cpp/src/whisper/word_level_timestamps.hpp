@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <openvino/runtime/tensor.hpp>
 #include <vector>
 
@@ -34,4 +35,10 @@ std::vector<ov::genai::WhisperWordTiming> add_word_level_timestamps(const SotTok
 void decompose_scaled_dot_product_attention_for_whisper(std::shared_ptr<ov::Model> model);
 
 void add_cross_attention_qk_scaled_scores_outputs_for_whisper(std::shared_ptr<ov::Model> model);
+
+std::vector<ov::Dimension> get_cross_attention_head_counts(const std::shared_ptr<ov::Model>& model);
+
+bool can_gather_alignment_heads(const std::vector<ov::Dimension>& num_heads);
+
+void add_alignment_head_outputs(std::shared_ptr<ov::Model> model);
 }  // namespace ov::genai

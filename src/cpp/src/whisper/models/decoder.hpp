@@ -4,7 +4,11 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "openvino/genai/whisper_generation_config.hpp"
 #include "openvino/runtime/core.hpp"
@@ -43,6 +47,8 @@ public:
         const std::vector<std::pair<size_t, size_t>>& alignment_heads) {
         OPENVINO_THROW("Not implemented");
     }
+
+    virtual void set_alignment_heads(const std::vector<std::pair<size_t, size_t>>&) {}
 
     virtual ~WhisperDecoder();
 };

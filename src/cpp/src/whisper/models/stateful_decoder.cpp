@@ -3,6 +3,12 @@
 
 #include "stateful_decoder.hpp"
 
+#include <algorithm>
+#include <exception>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <tuple>
 #include <utility>
 
 #include "openvino/op/softmax.hpp"
@@ -45,17 +51,44 @@ WhisperStatefulDecoder::WhisperStatefulDecoder(const std::filesystem::path& mode
     } else {
         if (m_decompose_cross_attention_spda_ops) {
             ov::genai::decompose_scaled_dot_product_attention_for_whisper(model);
-            ov::genai::add_cross_attention_qk_scaled_scores_outputs_for_whisper(model);
+            m_cross_attention_head_counts = ov::genai::get_cross_attention_head_counts(model);
+            m_gathers_alignment_heads = ov::genai::can_gather_alignment_heads(m_cross_attention_head_counts);
+            if (!m_gathers_alignment_heads) {
+                ov::genai::add_cross_attention_qk_scaled_scores_outputs_for_whisper(model);
+            }
         }
 
         utils::apply_gather_before_matmul_transformation(model);
         m_has_sampled_tokens_indices = utils::has_input(model, "sampled_tokens_indices");
+
+        if (m_gathers_alignment_heads) {
+            ov::genai::add_alignment_head_outputs(model);
+        }
 
         compiled_model = core.compile_model(model, device, properties);
     }
 
     utils::print_compiled_model_properties(compiled_model, "whisper decoder model");
     m_request = compiled_model.create_infer_request();
+    set_alignment_heads({});
+}
+
+void WhisperStatefulDecoder::set_alignment_heads(const std::vector<std::pair<size_t, size_t>>& alignment_heads) {
+    validate_alignment_heads(alignment_heads);
+    if (!m_gathers_alignment_heads) {
+        return;
+    }
+
+    std::vector<std::vector<int64_t>> layer_head_indices(m_cross_attention_head_counts.size());
+    for (const auto& [layer_idx, head_idx] : alignment_heads) {
+        layer_head_indices[layer_idx].push_back(static_cast<int64_t>(head_idx));
+    }
+    for (size_t layer_idx = 0; layer_idx < layer_head_indices.size(); ++layer_idx) {
+        const auto& head_indices = layer_head_indices[layer_idx];
+        ov::Tensor indices{ov::element::i64, ov::Shape{head_indices.size()}};
+        std::ranges::copy(head_indices, indices.data<int64_t>());
+        m_request.set_tensor("alignment_head_indices_" + std::to_string(layer_idx), indices);
+    }
 }
 
 void WhisperStatefulDecoder::start_async(const Tensor& encoder_hidden_state,
@@ -153,7 +186,34 @@ std::vector<Tensor> WhisperStatefulDecoder::get_alignments_heads_qks(
     OPENVINO_ASSERT(m_decompose_cross_attention_spda_ops,
                     "Encoder attention heads are not decomposed. Cannot get encoder attention QKs.");
 
+    if (m_gathers_alignment_heads) {
+        return ov::genai::get_gathered_alignment_scores(m_request, alignment_heads);
+    }
     return ov::genai::get_whisper_alignments_heads_qks(m_request, alignment_heads);
+}
+
+void WhisperStatefulDecoder::validate_alignment_heads(
+    const std::vector<std::pair<size_t, size_t>>& alignment_heads) const {
+    if (m_cross_attention_head_counts.empty()) {
+        return;
+    }
+    for (const auto& [layer_idx, head_idx] : alignment_heads) {
+        OPENVINO_ASSERT(layer_idx < m_cross_attention_head_counts.size(),
+                        "Alignment head layer ",
+                        layer_idx,
+                        " is out of range, the decoder has ",
+                        m_cross_attention_head_counts.size(),
+                        " layers");
+        const ov::Dimension& num_heads = m_cross_attention_head_counts[layer_idx];
+        OPENVINO_ASSERT(num_heads.is_dynamic() || std::cmp_less(head_idx, num_heads.get_length()),
+                        "Alignment head ",
+                        head_idx,
+                        " is out of range for layer ",
+                        layer_idx,
+                        " with ",
+                        num_heads,
+                        " heads");
+    }
 }
 
 }  // namespace ov::genai
