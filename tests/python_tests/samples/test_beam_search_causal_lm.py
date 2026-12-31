@@ -141,9 +141,7 @@ class TestBeamSearchCausalLM:
                 generate_args.update(group_beam_search_generate_kwargs())
             for beam in transformers.LlamaForCausalLM.from_pretrained(
                 model["name"], local_files_only=True, dtype=torch.float32
-            ).generate(
-                **tokenized, **generate_args
-            ):
+            ).generate(**tokenized, **generate_args):
                 ref = ": " + tokenizer.decode(beam[tokenized["input_ids"].numel() :], skip_special_tokens=True)
                 logger.info(f'Checking for "{ref=}"')
                 
