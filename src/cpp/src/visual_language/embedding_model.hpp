@@ -51,8 +51,10 @@ public:
     std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>>& get_request_queue();
     ov::Tensor infer(EmbeddingsRequest& req, const ov::Tensor& input_idx, bool return_remote_tensor=false);
 private:
+    struct CpuLookup;
     void merge_postprocess(std::shared_ptr<ov::Model> model, float scale_emb) const;
 
+    std::shared_ptr<const CpuLookup> m_cpu_lookup;
     std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>> m_embeddings_requests_queue;
 };
 
