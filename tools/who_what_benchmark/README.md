@@ -545,6 +545,8 @@ wwb --target-model qwen3-forced-aligner-int8 --gt-data gt.csv --model-type force
 `--speech-language` sets the transcript language name, for example `English` or `Chinese`, for all samples. Without
 it, the dataset `language` column (FLEURS provides one) is used, then the `speech_language` column of `--gt-data`,
 then `English`. The language used is saved in the `speech_language` column of the ground truth and target CSVs.
+Ground truth and target that use different transcripts or languages (compared case-insensitively) for the same audio
+are rejected.
 
 ### API
 The API provides a way to access to investigate the worst generated text examples.

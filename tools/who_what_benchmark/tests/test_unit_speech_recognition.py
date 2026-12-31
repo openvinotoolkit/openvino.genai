@@ -432,6 +432,42 @@ def test_forced_alignment_language_falls_back_to_dataset_then_ground_truth(tmp_p
     assert target.align.call_args.args[2] == "German"
 
 
+def test_forced_alignment_language_fallback_is_per_row(tmp_path):
+    alignment = format_alignment([("hello", 0.0, 0.4)])
+    gt_path = tmp_path / "gt.csv"
+    pd.DataFrame(
+        {"prompts": ["a", "b"], "speech_language": ["English", "German"], "answers": [alignment] * 2}
+    ).to_csv(gt_path, index=False)
+    test_data = {
+        "prompts": ["a", "b"],
+        "audio": [np.zeros(16)] * 2,
+        "transcripts": ["hello"] * 2,
+        "speech_language": ["English", ""],
+    }
+    target = Mock()
+    target.align.return_value = [("hello", 0.0, 0.4)]
+
+    ForcedAlignmentEvaluator(gt_data=str(gt_path), test_data=test_data).score(target)
+
+    assert [c.args[2] for c in target.align.call_args_list] == ["English", "German"]
+
+
+def test_forced_alignment_score_checks_language(tmp_path):
+    def write(name, language):
+        path = tmp_path / name
+        alignment = format_alignment([("hello", 0.0, 0.4)])
+        pd.DataFrame({"prompts": ["a"], "speech_language": [language], "answers": [alignment]}).to_csv(
+            path, index=False
+        )
+        return str(path)
+
+    evaluator = ForcedAlignmentEvaluator(gt_data=write("gt.csv", "Japanese"))
+    with pytest.raises(ValueError, match=r"languages do not match for audio ids: \['a'\]"):
+        evaluator.score(write("english.csv", "English"))
+    per_prompt, _ = evaluator.score(write("japanese.csv", "japanese"))
+    assert per_prompt["similarity"].tolist() == [1.0]
+
+
 def test_forced_alignment_score_compares_common_rows(tmp_path):
     def write(name, rows):
         path = tmp_path / name

@@ -54,13 +54,19 @@ class ForcedAlignmentEvaluator(BaseEvaluator):
         return None
 
     def _languages(self, data, fallback=None):
-        """--speech-language, else the dataset language, else the ground-truth language, else English."""
+        """Per row: --speech-language, else the dataset language, else the ground-truth language, else English."""
         if self.language:
             return [self.language] * len(data)
-        for source in (data, fallback):
-            if source is not None and LANGUAGE_COLUMN in source.columns and len(source) >= len(data):
-                return [str(lang) or DEFAULT_ALIGNMENT_LANGUAGE for lang in source[LANGUAGE_COLUMN].values[: len(data)]]
-        return [DEFAULT_ALIGNMENT_LANGUAGE] * len(data)
+        columns = [
+            list(source[LANGUAGE_COLUMN].values)
+            for source in (data, fallback)
+            if source is not None and LANGUAGE_COLUMN in source.columns
+        ]
+        languages = []
+        for idx in range(len(data)):
+            candidates = (str(column[idx]) for column in columns if idx < len(column))
+            languages.append(next((lang for lang in candidates if lang), DEFAULT_ALIGNMENT_LANGUAGE))
+        return languages
 
     def _generate_data(self, model, fallback_languages=None):
         if not isinstance(self.test_data, dict) or "transcripts" not in self.test_data:
@@ -114,6 +120,15 @@ class ForcedAlignmentEvaluator(BaseEvaluator):
             if mismatched.any():
                 ids = list(gt_data["prompts"].astype(str).values[mismatched])
                 raise ValueError(f"Ground truth and prediction transcripts do not match for audio ids: {ids}")
+        # The language selects the transcript word splitting; qwen-asr compares it case-insensitively.
+        if LANGUAGE_COLUMN in gt_data.columns and LANGUAGE_COLUMN in predictions.columns:
+            mismatched = (
+                gt_data[LANGUAGE_COLUMN].astype(str).str.casefold().values
+                != predictions[LANGUAGE_COLUMN].astype(str).str.casefold().values
+            )
+            if mismatched.any():
+                ids = list(gt_data["prompts"].astype(str).values[mismatched])
+                raise ValueError(f"Ground truth and prediction languages do not match for audio ids: {ids}")
 
         metric, per_prompt_metric = self.similarity.evaluate(gt_data, predictions)
         self.last_cmp = pd.DataFrame(
