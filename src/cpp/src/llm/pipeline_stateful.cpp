@@ -444,8 +444,12 @@ EncodedResults StatefulLLMPipeline::generate_tokens(
 
     if (continue_history) {
         m_cache_state.num_tokens_to_trim = 0;
-        if (config.is_beam_search()) {
+        // With several sequences the rows of the KV cache hold different answers, so none of them is kept
+        // and the chosen answer comes back with the next prompt.
+        if (config.is_beam_search() || config.num_return_sequences > 1) {
             m_cache_state.num_tokens_to_trim = m_model_runner.get_tensor("attention_mask").get_shape()[1] - prev_attn_mask_size;
+            // A sequence that kept running after the others had finished added its tokens to the cache state.
+            m_cache_state.get_state().resize(prev_attn_mask_size);
         }
     }
 
