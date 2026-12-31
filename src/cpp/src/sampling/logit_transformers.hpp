@@ -573,19 +573,13 @@ public:
         if (m_generated_tokens_cnt < m_budget) {
             return;  // still within the budget, do not touch the logits
         }
-        // Force-close: only the end-of-reasoning token can be generated this step.
-        if (logits.is_vector_initialized()) {
-            // The candidate set was truncated by upstream filters (top_k/top_p), so replace
-            // it: the end token must be drawable even if the filters would have dropped it.
-            logits.m_vector[0] = Token(1.0f, m_end_token_id);
-            logits.resize(1);
-        } else {
-            const float minus_inf = -std::numeric_limits<float>::infinity();
-            for (size_t i = 0; i < logits.m_size; ++i) {
-                logits.m_data[i] = minus_inf;
-            }
-            logits.m_data[m_end_token_id] = 1.0f;
-        }
+        // Force-close: collapse the candidate set to the single end-of-reasoning token in m_vector.
+        // Populating m_vector instead of writing -inf into m_data keeps the candidate valid even
+        // when TemperatureLogitTransform normalized m_data to probabilities in place (no TopKFilter,
+        // MinPFilter, or TopPFilter ran), where -inf entries would make SamplingDistribution sum to
+        // -inf and fall back to uniform sampling.
+        logits.m_vector.assign(1, Token(1.0f, m_end_token_id));
+        logits.m_size = 1;
     }
 
     // Called with the engine's count of already generated tokens before every apply()
