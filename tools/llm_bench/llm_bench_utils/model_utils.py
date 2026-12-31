@@ -43,7 +43,7 @@ def get_param_from_file(args, input_key):
     if args['prompt_file'] is None:
         if not isinstance(input_key, (list, tuple)):
             if args[input_key] is None:
-                if args["use_case"].task in ["text_gen", "text_gen_chat", "text_embed", "text2speech"]:
+                if args["use_case"].task in ["text_gen", "text_gen_chat", "text_embed", "text_to_speech"]:
                     data_list.append("What is OpenVINO?")
                 elif args["use_case"].task in ["text_rerank"]:
                     data_list.append("What are the main features of Intel Core Ultra processors?")
