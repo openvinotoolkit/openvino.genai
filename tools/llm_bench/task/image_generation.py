@@ -41,7 +41,9 @@ def collects_input_args(image_param, model_name, infer_count=None, height=None, 
     input_args["width"] = image_param.get('width', width or DEFAULT_IMAGE_WIDTH)
     input_args["height"] = image_param.get('height', height or DEFAULT_IMAGE_HEIGHT)
     if infer_count is None:
-        input_args["num_inference_steps"] = image_param.get('steps', DEFAULT_INFERENCE_STEPS if 'lcm' not in model_name else LCM_DEFAULT_INFERENCE_STEPS)
+        input_args["num_inference_steps"] = image_param.get(
+            "steps", DEFAULT_INFERENCE_STEPS if "lcm" not in model_name.lower() else LCM_DEFAULT_INFERENCE_STEPS
+        )
     else:
         input_args["num_inference_steps"] = infer_count
     guidance_scale = image_param.get('guidance_scale', None)
@@ -49,7 +51,7 @@ def collects_input_args(image_param, model_name, infer_count=None, height=None, 
     if guidance_scale is not None:
         input_args["guidance_scale"] = guidance_scale
     else:
-        if 'turbo' in model_name:
+        if "turbo" in model_name.lower():
             input_args["guidance_scale"] = 0.0
     if callback is not None:
         from openvino import get_version
