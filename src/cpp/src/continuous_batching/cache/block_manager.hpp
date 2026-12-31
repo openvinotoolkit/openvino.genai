@@ -2386,6 +2386,26 @@ public:
         return required_blocks_count_unlocked(std::move(seq_group));
     }
 
+    /**
+     * @param seq_group Pointer to a sequence group.
+     * @return Whether the group would fit if it had the whole cache for itself, i.e. whether freeing the blocks
+     * of other groups can help it at all.
+     */
+    bool can_ever_append_slots(SequenceGroup::CPtr seq_group) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        std::set<size_t> occupied_blocks;
+        for (const auto& sequence : seq_group->get_sequences()) {
+            const auto table_it = m_block_table.find(sequence->get_id());
+            if (table_it == m_block_table.end()) {
+                continue;
+            }
+            for (const auto& block : table_it->second[0]) {
+                occupied_blocks.insert(block->get_index());
+            }
+        }
+        return occupied_blocks.size() + required_blocks_count_unlocked(seq_group) <= get_total_block_count();
+    }
+
 private:
     size_t required_blocks_count_unlocked(SequenceGroup::CPtr seq_group) const {
         std::vector<Sequence::CPtr> running_sequences = seq_group->get_running_sequences();

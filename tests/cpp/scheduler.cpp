@@ -2709,6 +2709,146 @@ TEST(TestScheduler, ActiveScratchLeaseDefersCachePressureWithoutPreemptingVictim
     }
 }
 
+// Runs requests the way ContinuousBatchingPipeline::step() does, with a sampler which always appends the same token.
+// The prompt lengths and token limits below are given for cache blocks of 4 tokens.
+class CacheExhaustionSchedulerTest : public testing::TestWithParam<bool> {
+protected:
+    void SetUp() override {
+        m_config = get_scheduler_config(32, 8, GetParam(), 5);
+        m_scheduler = std::make_unique<ContinuousBatchingScheduler>(init_cache_orchestrator(m_config), m_config);
+    }
+
+    SequenceGroup::Ptr add_request(size_t prompt_len, size_t max_new_tokens, size_t num_return_sequences = 1) {
+        std::vector<int64_t> prompt(prompt_len);
+        std::iota(prompt.begin(), prompt.end(), 0);
+        auto config = num_return_sequences > 1 ? utils::get_multinomial_config() : utils::get_greedy_config();
+        config.num_return_sequences = num_return_sequences;
+        config.max_new_tokens = max_new_tokens;
+        auto request = std::make_shared<SequenceGroup>(m_requests.size(),
+                                                       ov::Tensor(ov::element::i64, {prompt_len}, prompt.data()),
+                                                       config);
+        m_requests.push_back(request);
+        return request;
+    }
+
+    void run() {
+        std::vector<SequenceGroup::Ptr> active = m_requests;
+        for (size_t step = 0; !active.empty(); ++step) {
+            ASSERT_LT(step, 200) << "requests do not finish";
+            const auto output = m_scheduler->schedule(active);
+            for (const auto id : output.m_out_of_memory_sequence_groups_ids) {
+                active[id]->set_out_of_memory();
+            }
+            for (const auto id : output.m_scheduled_sequence_groups_ids) {
+                sample(active[id]);
+            }
+            for (const auto& request : active) {
+                if (request->has_finished()) {
+                    free(request);
+                }
+            }
+            active.erase(std::remove_if(active.begin(), active.end(), [](const auto& request) {
+                return request->has_finished();
+            }), active.end());
+        }
+    }
+
+    static bool is_out_of_memory(const SequenceGroup::Ptr& request) {
+        const auto& sequences = request->get_sequences();
+        return std::any_of(sequences.begin(), sequences.end(), [](const auto& sequence) {
+            return sequence->out_of_memory();
+        });
+    }
+
+    static void expect_completed(const SequenceGroup::Ptr& request) {
+        EXPECT_FALSE(is_out_of_memory(request)) << "request " << request->get_request_id();
+        for (const auto& sequence : request->get_sequences()) {
+            EXPECT_EQ(sequence->get_generated_len(), request->get_max_new_tokens());
+        }
+    }
+
+    void TearDown() override {
+        for (const auto& request : m_requests) {
+            free(request);
+        }
+    }
+
+private:
+    void sample(const SequenceGroup::Ptr& request) {
+        if (request->requires_sampling()) {
+            const auto first = request->get_running_sequences().front();
+            const size_t num_return_sequences = request->get_sampling_parameters().num_return_sequences;
+            while (request->num_total_seqs() < num_return_sequences) {
+                m_scheduler->fork_sequence(first->get_id(), request->fork_sequence(first)->get_id());
+            }
+            for (const auto& sequence : request->get_running_sequences()) {
+                sequence->append_token(16, 0.9f);
+                if (sequence->get_generated_len() == request->get_max_new_tokens()) {
+                    sequence->set_status(SequenceStatus::FINISHED);
+                }
+            }
+        }
+        request->finish_iteration();
+    }
+
+    void free(const SequenceGroup::Ptr& request) {
+        for (const auto& sequence : request->get_sequences()) {
+            if (m_scheduler->has_block_table(sequence->get_id())) {
+                m_scheduler->free_sequence(sequence->get_id());
+            }
+        }
+    }
+
+    SchedulerConfig m_config;
+    std::unique_ptr<ContinuousBatchingScheduler> m_scheduler;
+    std::vector<SequenceGroup::Ptr> m_requests;
+};
+
+TEST_P(CacheExhaustionSchedulerTest, drops_only_request_which_outgrows_cache) {
+    const auto big = add_request(8, 100);
+    const std::vector<SequenceGroup::Ptr> small = {add_request(4, 6), add_request(4, 40), add_request(4, 6)};
+    ASSERT_NO_FATAL_FAILURE(run());
+
+    EXPECT_TRUE(is_out_of_memory(big));
+    EXPECT_GT(big->get_sequences().front()->get_generated_len(), 0);
+    expect_completed(small[0]);
+    EXPECT_TRUE(is_out_of_memory(small[1]));
+    expect_completed(small[2]);
+}
+
+TEST_P(CacheExhaustionSchedulerTest, drops_group_with_several_sequences_which_outgrows_cache) {
+    const auto big = add_request(8, 100, 4);
+    const auto small1 = add_request(4, 6);
+    const auto small2 = add_request(4, 6);
+    ASSERT_NO_FATAL_FAILURE(run());
+
+    EXPECT_TRUE(is_out_of_memory(big));
+    expect_completed(small1);
+    expect_completed(small2);
+}
+
+TEST_P(CacheExhaustionSchedulerTest, keeps_requests_which_fit_one_at_a_time) {
+    // each request needs 7 of 8 blocks
+    const std::vector<SequenceGroup::Ptr> requests = {add_request(8, 20), add_request(8, 20), add_request(8, 20)};
+    ASSERT_NO_FATAL_FAILURE(run());
+
+    for (const auto& request : requests) {
+        expect_completed(request);
+    }
+}
+
+TEST_P(CacheExhaustionSchedulerTest, drops_only_prompt_which_is_bigger_than_cache) {
+    // fits into max_num_batched_tokens only in several steps with dynamic_split_fuse
+    const auto big = add_request(GetParam() ? 40 : 32, 6);
+    const auto small = add_request(4, 6);
+    ASSERT_NO_FATAL_FAILURE(run());
+
+    EXPECT_TRUE(is_out_of_memory(big));
+    expect_completed(small);
+}
+
+INSTANTIATE_TEST_SUITE_P(DynamicSplitFuse, CacheExhaustionSchedulerTest, ::testing::Bool());
+
 INSTANTIATE_TEST_SUITE_P(VariousSchedulerConfigs, PartialPreemptionSchedulerTest ,
                          ::testing::ValuesIn(PARTIAL_PREEMPTION_TEST_CASES));
 

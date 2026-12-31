@@ -337,6 +337,18 @@ public:
             });
     }
 
+    /**
+     * @return Whether the group would fit if it had every cache for itself.
+     */
+    bool can_ever_append_slots(SequenceGroup::CPtr seq_group) const {
+        const bool reserved_verification = has_reserved_linear_attention_scratch(seq_group);
+        return std::all_of(m_block_managers.begin(), m_block_managers.end(),
+            [&seq_group, reserved_verification](const auto& pair) {
+                return (pair.first == CacheType::LINEAR_ATTENTION_CACHE && reserved_verification) ||
+                       pair.second->can_ever_append_slots(seq_group);
+            });
+    }
+
     bool has_reserved_linear_attention_scratch(SequenceGroup::CPtr seq_group) const {
         const auto manager = m_block_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
         if (manager == m_block_managers.end()) {

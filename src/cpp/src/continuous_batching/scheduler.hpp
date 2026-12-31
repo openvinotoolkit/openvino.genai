@@ -206,6 +206,8 @@ public:
 
         // IDs of scheduled groups
         std::vector<uint64_t> m_scheduled_sequence_groups_ids;
+        // IDs of groups which cannot continue because of the cache size and have to be finished by the caller
+        std::vector<uint64_t> m_out_of_memory_sequence_groups_ids;
         std::map<uint64_t, KVPagedAttentionData> m_kv_paged_attention_data;
         std::map<uint64_t, LinearAttentionPagingData> m_linear_attention_paging_data;
         std::map<uint64_t, std::unique_ptr<CacheOrchestrator::LinearAttentionScratchLease>>
@@ -382,6 +384,12 @@ public:
 
         m_cache_orchestrator->allocate_cache_if_needed();
         _clear_waiting_sequences(sequence_groups);
+        if (scheduler_output.m_total_num_scheduled_tokens == 0 &&
+            scheduler_output.m_out_of_memory_sequence_groups_ids.empty()) {
+            if (const auto sequence_group_id = _get_group_to_unblock_scheduling(sequence_groups)) {
+                scheduler_output.m_out_of_memory_sequence_groups_ids.push_back(*sequence_group_id);
+            }
+        }
         scheduler_output.m_cache_usage = m_cache_orchestrator->get_used_percentage();
         scheduler_output.m_cache_size_in_bytes = m_cache_orchestrator->get_total_cache_size_in_bytes();
         // Sample after all scheduling allocations are complete.
@@ -809,6 +817,10 @@ private:
 
                 // if we can't preempt any more sequences, clear scheduled tokens and move to next sequence
                 if (!m_cache_orchestrator->can_append_slots(sequence_group)) {
+                    // the group needs more than the whole cache: waiting for other groups will not help it
+                    if (!m_cache_orchestrator->can_ever_append_slots(sequence_group)) {
+                        scheduler_output.m_out_of_memory_sequence_groups_ids.push_back(sequence_group_id);
+                    }
                     sequence_group->unschedule_tokens();
                     if (linear_attention_group_reservation) {
                         linear_attention_reservations.release_group(*linear_attention_group_reservation);
@@ -950,6 +962,29 @@ private:
                 num_running_sequence_groups += 1;
             }
         }
+    }
+
+    // Nothing was scheduled, so one group has to go for the others to continue. Takes the group with the lowest
+    // priority among those which occupy the cache. If the cache is empty, the first group is too big for it.
+    std::optional<size_t> _get_group_to_unblock_scheduling(const std::vector<SequenceGroup::Ptr>& sequence_groups) const {
+        std::optional<size_t> first_group_id, last_group_id_with_cache;
+        for (size_t group_idx = 0; group_idx < sequence_groups.size(); ++group_idx) {
+            const SequenceGroup::Ptr& sequence_group = sequence_groups[group_idx];
+            if (sequence_group->handle_stopped() || sequence_group->handle_cancelled()) {
+                // the caller frees this group, which may be enough
+                return std::nullopt;
+            }
+            if (sequence_group->is_waiting() || sequence_group->has_finished()) {
+                continue;
+            }
+            if (!first_group_id) {
+                first_group_id = group_idx;
+            }
+            if (sequence_group->get_num_processed_tokens() > 0) {
+                last_group_id_with_cache = group_idx;
+            }
+        }
+        return last_group_id_with_cache ? last_group_id_with_cache : first_group_id;
     }
 
     void _clear_waiting_sequences(const std::vector<SequenceGroup::Ptr>& sequence_groups) {
