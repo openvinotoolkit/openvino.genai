@@ -354,8 +354,11 @@ def parse_wwb_metrics_value(stdout: list[str]) -> float | None:
     # 0    0.957204
     if len(stdout) < 1:
         return None
-    metric_value_str = stdout[-1].strip().split()[1]
-    return float(metric_value_str)
+    try:
+        metric_value_str = stdout[-1].strip().split()[1]
+        return float(metric_value_str)
+    except (IndexError, ValueError):
+        return None
 
 
 class OptimumWWBTargetEvaluationTool(ToolWrapper):
