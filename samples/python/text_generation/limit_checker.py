@@ -202,6 +202,7 @@ if __name__ == '__main__':
         del data_dict
     elif args.mode == "gen_throughput":
         dataset = load_samsum_dataset(args.data)
+        num_prompts = len(dataset["prompts"])
         prompt_throughput = 1
         prompt_left_bound = prompt_throughput
         prompt_right_bound = None
@@ -228,8 +229,11 @@ if __name__ == '__main__':
                 prompt_right_bound = prompt_throughput
 
             if not is_right_bound:
+                if prompt_throughput >= num_prompts:
+                    print(f"All {num_prompts} prompts fit in the cache, so the real limit may be higher. Use a dataset with more prompts to find it.")
+                    break
                 prompt_left_bound = prompt_throughput
-                prompt_throughput *= 2
+                prompt_throughput = min(prompt_throughput * 2, num_prompts)
             else:
                 if max_cache_usage == 100.0:
                     prompt_right_bound = prompt_throughput
