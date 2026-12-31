@@ -299,13 +299,11 @@ protected:
         }
 
         size_t draft_handle_count() const {
-            return m_draft_generations.size();
+            return m_draft_generations.size() + m_awaiting_draft_generations.size();
         }
 
         void discard(uint64_t request_id) {
-            main_child->discard_awaiting_request(request_id);
-            draft_child->discard_awaiting_request(request_id);
-            m_draft_generations.erase(request_id);
+            discard_awaiting_request(request_id);
         }
 
         bool failed_after_main_restore = false;

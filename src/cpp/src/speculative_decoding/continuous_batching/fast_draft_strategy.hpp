@@ -190,8 +190,11 @@ protected:
     SpeculativeDecodingMetrics m_sd_metrics;
     ov::genai::SDPerModelsPerfMetrics m_perf_metrics;
 
-    // Mutex protecting access to m_draft_generations, so add_request and step methods can be called from different threads
+    // Mutex protecting access to m_awaiting_draft_generations and m_draft_generations, so add_request and step methods
+    // can be called from different threads. Awaiting handles stay separate from running handles until step() pulls
+    // awaiting requests, so cleanup of a finished request cannot erase a newly admitted handle that reused its ID.
     std::mutex m_draft_generations_mutex;
+    std::map<uint64_t, GenerationHandle> m_awaiting_draft_generations;
     std::map<uint64_t, GenerationHandle> m_draft_generations;
 
     void reset_generate_metrics() {

@@ -55,9 +55,12 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::Contin
 
 void
 ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::finish_request(SequenceGroup::Ptr request) {
-    for (const auto& sequence: request->get_sequences()) {
-        if (m_scheduler->has_block_table(sequence->get_id())) {
-            m_scheduler->free_sequence(sequence->get_id());
+    {
+        std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+        for (const auto& sequence: request->get_sequences()) {
+            if (m_scheduler->has_block_table(sequence->get_id())) {
+                m_scheduler->free_sequence(sequence->get_id());
+            }
         }
     }
     m_sampler->clear_request_info(request->get_request_id());
@@ -73,7 +76,10 @@ void ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::f
             continue;
         }
         finish_request(request);
-        m_requests.erase(it);
+        {
+            std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+            m_requests.erase(it);
+        }
         it = request_id == -1 ? m_requests.begin() : m_requests.end();
     }
     if (request_id == -1) {
@@ -724,12 +730,15 @@ ContinuousBatchingPipeline::ContinuousBatchingForSpeculativeDecodingImpl::update
         if (!m_is_validation_mode_enabled && m_scheduler && m_scheduler->has_linear_attention_cache() &&
             request->get_num_processed_tokens() < num_processed_tokens) {
             const size_t accepted_endpoint = request->get_num_processed_tokens();
-            for (const auto& sequence : running_sequences) {
-                m_scheduler->free_sequence(sequence->get_id());
-            }
-            request->update_processed_tokens_num(0);
-            if (m_scheduler->get_config().enable_prefix_caching) {
-                m_scheduler->restore_cached_blocks(request);
+            {
+                std::lock_guard<std::mutex> lock{m_awaiting_requests_mutex};
+                for (const auto& sequence : running_sequences) {
+                    m_scheduler->free_sequence(sequence->get_id());
+                }
+                request->update_processed_tokens_num(0);
+                if (m_scheduler->get_config().enable_prefix_caching) {
+                    m_scheduler->restore_cached_blocks(request);
+                }
             }
             const size_t restored_endpoint = request->get_num_processed_tokens();
             OPENVINO_ASSERT(restored_endpoint <= accepted_endpoint,

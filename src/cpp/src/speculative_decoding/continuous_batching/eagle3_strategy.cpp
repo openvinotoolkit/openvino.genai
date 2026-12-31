@@ -185,6 +185,9 @@ ov::Tensor ContinuousBatchingPipeline::Eagle3DecodingImpl::create_draft_input_id
 }
 
 void ContinuousBatchingPipeline::Eagle3DecodingImpl::align_request_pair_processed_prefix(uint64_t request_id) {
+    if (!m_main_pipeline->is_prefix_caching_enabled() && !m_draft_pipeline->is_prefix_caching_enabled()) {
+        return;
+    }
     auto main_request = m_main_pipeline->find_awaiting_request(request_id);
     auto draft_request = m_draft_pipeline->find_awaiting_request(request_id);
 
@@ -368,7 +371,9 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     try {
         // The speculative draft path only uses language-model inputs. Multimodal auxiliary inputs such as
         // deepstack/visual tensors are consumed only by the main model, so lm_extra_inputs are not forwarded here.
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, draft_input, draft_sampling_params, draft_prompt_ids)});
+        m_awaiting_draft_generations.insert_or_assign(
+            request_id,
+            m_draft_pipeline->add_request(request_id, draft_input, draft_sampling_params, draft_prompt_ids));
         // Restore main position_ids/rope_delta before adding to the main pipeline.
         restore_main_position_ids();
         auto main_generation = m_main_pipeline->add_request(request_id,
@@ -406,7 +411,9 @@ ContinuousBatchingPipeline::Eagle3DecodingImpl::add_request(uint64_t request_id,
     auto input_ids = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(false)).input_ids;
     ov::Tensor draft_input_ids = create_draft_input(input_ids);
     try {
-        m_draft_generations.insert({request_id, m_draft_pipeline->add_request(request_id, draft_input_ids, draft_sampling_params)});
+        m_awaiting_draft_generations.insert_or_assign(
+            request_id,
+            m_draft_pipeline->add_request(request_id, draft_input_ids, draft_sampling_params));
         auto main_generation = m_main_pipeline->add_request(request_id, input_ids, sampling_params);
         align_request_pair_processed_prefix(request_id);
         return main_generation;

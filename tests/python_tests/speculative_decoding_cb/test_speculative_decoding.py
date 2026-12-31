@@ -10,6 +10,7 @@ target alone, whatever the draft proposes.
 import functools
 import gc
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -388,6 +389,98 @@ def test_staggered_requests_match_target(model_pair):
     outputs = _run_add_requests(_block_pipeline(model_pair), prompts, _block_config(), arrival_steps)
 
     assert outputs == reference
+
+
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+@pytest.mark.parametrize("model_pair", PAIRS, indirect=True)
+def test_concurrent_add_request_during_step_matches_target(model_pair, enable_prefix_caching):
+    shared_prefix = f"{BLOCK_PROMPT_TEXT} {BLOCK_PROMPT_TEXT}"
+    prompts = [f"{shared_prefix} {suffix}" for suffix in PROMPTS_4]
+    config = _greedy_config(num_assistant_tokens=3, max_new_tokens=30)
+    scheduler_config = _scheduler_config(
+        enable_prefix_caching=enable_prefix_caching,
+        max_num_batched_tokens=sys.maxsize,
+        **({"cache_interval_multiplier": 1} if enable_prefix_caching else {}),
+    )
+    reference = _run_add_requests(
+        _target_pipeline(model_pair, _scheduler_config(max_num_batched_tokens=sys.maxsize)),
+        prompts,
+        _greedy_config(num_assistant_tokens=0, max_new_tokens=30),
+        {request_id: 0 for request_id in range(len(prompts))},
+    )
+
+    pipe = _cb_pipeline(model_pair, scheduler_config)
+    if enable_prefix_caching:
+        # Warm up the prefix cache so concurrent add_request() calls exercise prefix restoration and alignment.
+        warmup = pipe.add_request(100, prompts[0], _greedy_config(num_assistant_tokens=3, max_new_tokens=4))
+        while pipe.has_non_finished_requests():
+            pipe.step()
+        warmup.read_all()
+
+    first_step_started = threading.Event()
+    all_submitted = threading.Event()
+    executor_error: list[BaseException] = []
+    max_scheduled = 0
+
+    def executor_loop():
+        nonlocal max_scheduled
+        try:
+            while not all_submitted.is_set() or pipe.has_non_finished_requests():
+                if pipe.has_non_finished_requests():
+                    first_step_started.set()
+                    pipe.step()
+                    max_scheduled = max(max_scheduled, pipe.get_metrics().scheduled_requests)
+                else:
+                    threading.Event().wait(0.001)
+        except BaseException as exc:
+            executor_error.append(exc)
+            first_step_started.set()
+
+    handles: dict[int, object] = {}
+    handles[0] = pipe.add_request(0, prompts[0], config)
+
+    submit_errors: list[BaseException] = []
+
+    def submit_request(request_id: int) -> None:
+        try:
+            if not first_step_started.wait(timeout=30.0):
+                raise TimeoutError("Executor did not start stepping.")
+            handles[request_id] = pipe.add_request(request_id, prompts[request_id], config)
+        except BaseException as exc:
+            submit_errors.append(exc)
+
+    # Pre-start daemon workers so they contend immediately once step() starts, and never block CI shutdown on hang.
+    workers = [
+        threading.Thread(target=submit_request, args=(request_id,), daemon=True)
+        for request_id in range(1, len(prompts))
+    ]
+    for worker in workers:
+        worker.start()
+
+    executor = threading.Thread(target=executor_loop, daemon=True)
+    executor.start()
+    try:
+        assert first_step_started.wait(timeout=30.0), "Executor did not start stepping."
+        for worker in workers:
+            worker.join(timeout=60.0)
+        assert all(not worker.is_alive() for worker in workers), "Concurrent add_request() worker timed out."
+        assert not submit_errors, f"Concurrent add_request() raised: {submit_errors[0]!r}"
+    finally:
+        all_submitted.set()
+        executor.join(timeout=60.0)
+
+    assert not executor.is_alive(), "Executor thread did not finish."
+    assert not executor_error, f"Executor raised: {executor_error[0]!r}"
+    assert max_scheduled >= 2, f"Expected concurrent requests to batch together, got max_scheduled={max_scheduled}."
+
+    outputs = [list(handles[request_id].read_all()[0].generated_ids) for request_id in range(len(prompts))]
+    assert outputs == reference
+    if enable_prefix_caching:
+        prefix_hits = [
+            handles[request_id].get_perf_metrics().get_num_prefix_cache_hit_tokens()
+            for request_id in range(len(prompts))
+        ]
+        assert any(hits > 0 for hits in prefix_hits), f"Expected prefix cache hits, got {prefix_hits}."
 
 
 @pytest.mark.parametrize("dynamic_split_fuse", [True, False])
