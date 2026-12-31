@@ -94,23 +94,23 @@ class Text2ImageEvaluator(BaseEvaluator):
                 model_or_data, gen_image_fn, image_folder
             )
         if self.num_samples is not None:
-            self.gt_data = self.gt_data.iloc[: self.num_samples]
             predictions = predictions.iloc[: self.num_samples]
+        compared_rows = min(len(self.gt_data), len(predictions))
+        gt_data = self.gt_data.iloc[:compared_rows]
+        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
         if self.similarity:
-            metric_dict, metric_per_question = self.similarity.evaluate(
-                self.gt_data, predictions
-            )
+            metric_dict, metric_per_question = self.similarity.evaluate(gt_data, predictions)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
         self.last_cmp = all_metrics_per_prompt
         self.last_cmp["prompts"] = predictions["prompts"].values
-        self.last_cmp["source_model"] = self.gt_data["images"].values
+        self.last_cmp["source_model"] = gt_data["images"].values
         self.last_cmp["optimized_model"] = predictions["images"].values
         self.last_cmp = pd.DataFrame(self.last_cmp)
 

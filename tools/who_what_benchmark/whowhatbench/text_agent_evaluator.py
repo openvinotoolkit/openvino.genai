@@ -145,12 +145,15 @@ class TextAgentEvaluator(BaseEvaluator):
             predictions = pd.read_csv(model_or_data, keep_default_na=False).iloc[: self.num_samples]
         else:
             predictions = self._generate_data(model_or_data, gen_answer_fn, result_dir=result_folder)
+        compared_rows = min(len(self.gt_data), len(predictions))
+        gt_data = self.gt_data.iloc[:compared_rows]
+        predictions = predictions.iloc[:compared_rows]
         self.predictions = predictions
 
         all_metrics_per_prompt = {}
         all_metrics = {}
 
-        gt_data_text = self._read_text_data(self.gt_data)
+        gt_data_text = self._read_text_data(gt_data)
         predictions_text = self._read_text_data(self.predictions)
 
         if self.similarity:
