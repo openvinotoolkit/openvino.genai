@@ -3,6 +3,7 @@
 
 import argparse
 import difflib
+import json
 import numpy as np
 import logging
 import os
@@ -175,7 +176,7 @@ def parse_args():
         "text-agent - for agent-style JSON messages/tools datasets, \n"
         "text-chat - for causal text generation in chat mode, \n"
         "visual-text - for Visual Language Models with image inputs, \n"
-        "visual-text-agent - for agent-style JSON messages/tools datasets evaluated with VLM backends, \n"
+        "visual-text-agent - for agent-style messages/tools datasets evaluated with VLM backends, \n"
         "visual-text-chat - for Visual Language Models with image inputs in chat mode, \n"
         "visual-text-only - for validating Visual Language Models with text-only prompts (no images/video), \n"
         "visual-video-text - for Visual Language Models with video inputs, \n"
@@ -208,8 +209,9 @@ def parse_args():
         help="Dataset source. For non-agent model types, this is passed to datasets.load_dataset "
         "as path,name (for example wikitext,wikitext-2-v1) and must follow Hugging Face datasets semantics. "
         "Image-to-image model types also accept a local .json/.jsonl manifest. "
-        "For text-agent and visual-text-agent, this should be a local .json/.jsonl file with "
-        "messages/tools records. For text-reranking, this can be a local .csv file with 'query' and 'passages' "
+        "For text-agent, this should be a local .json/.jsonl file with messages/tools records. "
+        "For visual-text-agent, pass a Hugging Face dataset ID (optionally followed by ,config) or a local "
+        ".json/.jsonl file with messages/tools records. For text-reranking, this can be a local .csv file with 'query' and 'passages' "
         "columns, where 'passages' is a JSON list of strings. If not provided, built-in defaults are used.",
     )
     parser.add_argument(
@@ -219,15 +221,17 @@ def parse_args():
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
         "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
-        "Ignored for text-agent/visual-text-agent JSON datasets.",
+        "Ignored for text-agent datasets and local visual-text-agent JSON/JSONL datasets. "
+        "For visual-text-agent Hugging Face datasets, selects the messages column when set.",
     )
     parser.add_argument(
         "--split",
         type=str,
         default=None,
-        help="Dataset split for non-agent datasets (for example train, validation, train[:32]). "
-        "Will be used only if dataset is defined. "
-        "Ignored for text-agent/visual-text-agent local JSON/JSONL datasets.",
+        help="Dataset split for non-agent datasets and visual-text-agent Hugging Face datasets "
+        "(for example train, validation, train[:32]). "
+        "Defaults to validation for visual-text-agent Hub datasets. "
+        "Ignored for text-agent datasets and local visual-text-agent JSON/JSONL datasets.",
     )
     parser.add_argument(
         "--output",
@@ -793,7 +797,111 @@ def prepare_image_to_image_prompts(data, args):
     return prompts
 
 
+_VISUAL_TEXT_AGENT_MEDIA_FIELDS = ("image", "images", "media", "video", "videos")
+
+
+def _is_local_json_dataset(dataset: str) -> bool:
+    return dataset.lower().endswith((".json", ".jsonl"))
+
+
+def _maybe_parse_json_value(value):
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if stripped[:1] not in "[{":
+        return value
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        return value
+
+
+def _visual_text_agent_messages_field(args) -> str:
+    dataset_field = getattr(args, "dataset_field", None)
+    # validate_args() fills the prompt-task default "text" when --dataset-field is omitted.
+    if dataset_field and dataset_field != "text":
+        return dataset_field
+    return "messages"
+
+
+def _as_agent_record(record, index: int) -> dict:
+    if isinstance(record, dict):
+        return dict(record)
+    try:
+        return dict(record)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"visual-text-agent Hugging Face dataset record {index} must be a mapping, got {type(record).__name__}"
+        ) from exc
+
+
+def _normalize_visual_text_agent_record(record, index: int, messages_field: str) -> dict:
+    normalized = _as_agent_record(record, index)
+    if messages_field not in normalized:
+        raise ValueError(
+            f"visual-text-agent Hugging Face dataset record {index} is missing '{messages_field}'"
+        )
+
+    messages = _maybe_parse_json_value(normalized[messages_field])
+    if not isinstance(messages, list):
+        raise ValueError(
+            f"visual-text-agent Hugging Face dataset record {index} must contain a '{messages_field}' list"
+        )
+    if len(messages) == 0:
+        raise ValueError(
+            f"visual-text-agent Hugging Face dataset record {index} must contain a non-empty '{messages_field}' list"
+        )
+    normalized["messages"] = messages
+
+    if "tools" in normalized and normalized["tools"] is not None:
+        tools = _maybe_parse_json_value(normalized["tools"])
+        if not isinstance(tools, list):
+            raise ValueError(
+                f"visual-text-agent Hugging Face dataset record {index} has invalid 'tools'; expected a list"
+            )
+        normalized["tools"] = tools
+
+    for media_field in _VISUAL_TEXT_AGENT_MEDIA_FIELDS:
+        if media_field in normalized:
+            normalized[media_field] = _maybe_parse_json_value(normalized[media_field])
+
+    return normalized
+
+
+def _load_visual_text_agent_hub_dataset(args):
+    path, separator, name = args.dataset.partition(",")
+    if not separator:
+        name = None
+
+    split = args.split or "validation"
+    logger.info(
+        "Visual-text-agent dataset selected from Hugging Face Hub: %s (split: %s)",
+        args.dataset,
+        split,
+    )
+    data = load_dataset(path=path, name=name, split=split)
+    records = list(data)
+    if len(records) == 0:
+        raise ValueError(
+            f"visual-text-agent Hugging Face dataset '{args.dataset}' is empty for split '{split}'"
+        )
+
+    messages_field = _visual_text_agent_messages_field(args)
+    return [
+        _normalize_visual_text_agent_record(record, index, messages_field)
+        for index, record in enumerate(records)
+    ]
+
+
 def load_agent_dataset(args):
+    model_type = getattr(args, "model_type", None)
+    if (
+        args.dataset is not None
+        and model_type == "visual-text-agent"
+        and not _is_local_json_dataset(args.dataset)
+    ):
+        return _load_visual_text_agent_hub_dataset(args)
+
     if args.dataset is not None:
         resolved_path = resolve_json_dataset_path(args.dataset)
         logger.info("Text-agent dataset selected from --dataset: %s", resolved_path)
