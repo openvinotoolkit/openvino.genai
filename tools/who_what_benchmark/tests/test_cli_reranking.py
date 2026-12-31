@@ -204,23 +204,44 @@ def test_reranking_custom_dataset_invalid_passages(tmp_path):
     assert "'passages' must be a JSON list of strings" in error.value.output
 
 
-def test_reranking_non_csv_dataset_not_supported(tmp_path):
-    with pytest.raises(subprocess.CalledProcessError) as error:
-        run_wwb(
-            [
-                "--base-model",
-                RERANKING_MODEL_ID,
-                "--num-samples",
-                "1",
-                "--gt-data",
-                tmp_path / "gt.csv",
-                "--device",
-                "CPU",
-                "--model-type",
-                "text-reranking",
-                "--hf",
-                "--dataset",
-                "wikitext,wikitext-2-v1",
-            ]
-        )
-    assert "is not supported for --model-type text-reranking for now" in error.value.output
+@pytest.mark.parametrize("ms_marco_format", [False, True])
+def test_reranking_hf_dataset(tmp_path, ms_marco_format):
+    rows = [
+        ("How do I bake sourdough bread?", ["Mix flour, water and starter.", "Bake at 230 C for 40 minutes."]),
+        ("What is the boiling point of water?", ["Water boils at 100 C at sea level.", "Ice melts at 0 C."]),
+    ]
+    # A local folder with a parquet file is loaded by datasets.load_dataset like a Hugging Face dataset.
+    dataset_dir = tmp_path / "hf_dataset"
+    dataset_dir.mkdir()
+    pd.DataFrame(
+        {
+            "question": [query for query, _ in rows],
+            "passages": [{"passage_text": passages} if ms_marco_format else passages for _, passages in rows],
+        }
+    ).to_parquet(dataset_dir / "train.parquet")
+    gt_file = tmp_path / "gt.csv"
+
+    run_wwb(
+        [
+            "--base-model",
+            RERANKING_MODEL_ID,
+            "--num-samples",
+            "2",
+            "--gt-data",
+            gt_file,
+            "--device",
+            "CPU",
+            "--model-type",
+            "text-reranking",
+            "--hf",
+            "--dataset",
+            dataset_dir,
+            "--dataset-field",
+            "question",
+            "passages,passage_text" if ms_marco_format else "passages",
+        ]
+    )
+
+    gt_data = pd.read_csv(gt_file, keep_default_na=False)
+    # The dataset is shuffled
+    assert {row.query: ast.literal_eval(row.passages) for row in gt_data.itertuples()} == dict(rows)
