@@ -115,6 +115,11 @@ class LTXPipeline : public VideoPipeline {
                 "'audio_modality_scale' is not supported for LTX-Video pipelines");
         OPENVINO_ASSERT(!generation_config.spatio_temporal_guidance_blocks.has_value(),
                 "'spatio_temporal_guidance_blocks' is not supported for LTX-Video pipelines");
+        OPENVINO_ASSERT(!generation_config.sigmas.has_value(), "'sigmas' is not supported for LTX-Video pipelines");
+        OPENVINO_ASSERT(!generation_config.enable_prompt_enhancement,
+                        "'enable_prompt_enhancement' is not supported for LTX-Video pipelines");
+        OPENVINO_ASSERT(!generation_config.system_prompt.has_value(),
+                        "'system_prompt' is not supported for LTX-Video pipelines");
     }
 
     void prepare_generation_decode_noise(const ov::Shape& shape,

@@ -60,6 +60,18 @@ optimum-cli export openvino --model diffusers/LTX-2.3-Diffusers --task text-to-v
 
 LTX-2.3 generates a synchronized audio track, so [`text2video.cpp`](./text2video.cpp) also writes `genai_audio.wav`. Its guidance defaults are read from the converted model and need no configuration; see [`generation_config.hpp`](../../../src/cpp/include/openvino/genai/video_generation/generation_config.hpp) for the `stg_scale` / `modality_scale` knobs that control the extra guidance passes.
 
+### For LTX-2.5
+
+```sh
+optimum-cli export openvino --model Lightricks/LTX-2.5-Diffusers ltx_2_5_ov
+```
+
+The export needs newer `transformers`, `diffusers` and `optimum-intel` versions than the other models; see the [LTX-2.5 notes](https://openvinotoolkit.github.io/openvino.genai/docs/supported-models/#ltx-2_5-notes) for the versions to install.
+
+LTX-2.5 ships a distilled transformer, so the pipeline defaults to its recipe: 8 fixed `sigmas`, with classifier-free, spatio-temporal and modality guidance off. When `num_frames` is not given, the model's duration head chooses it from the prompt.
+
+LTX-2.5 also ships a prompt enhancer, a small Gemma 4 VLM that rewrites a short prompt into the detailed description the model was trained on. It is off by default; pass `ov::genai::enable_prompt_enhancement(true)` to `generate()`. `ov::genai::system_prompt` replaces its default instructions.
+
 ## Sample Descriptions
 
 ### Common Information
