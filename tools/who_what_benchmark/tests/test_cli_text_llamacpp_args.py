@@ -24,6 +24,25 @@ def _assert_wwb_cli_error(args: list[str], expected_message: str) -> str:
     return output
 
 
+def test_text_llamacpp_chat_rejects_kld(tmp_path):
+    gt_data = tmp_path / "gt.csv"
+    gt_data.write_text("stub\n", encoding="utf-8")
+
+    _assert_wwb_cli_error(
+        [
+            "--gt-data",
+            str(gt_data),
+            "--model-type",
+            "text",
+            "--llamacpp",
+            "--llamacpp-chat",
+            "--metrics",
+            "kl_divergency",
+        ],
+        "--llamacpp-chat cannot be combined with --metrics kl_divergency",
+    )
+
+
 def test_text_llamacpp_chat_requires_llamacpp(tmp_path):
     gt_data = tmp_path / "gt.csv"
     gt_data.write_text("stub\n", encoding="utf-8")

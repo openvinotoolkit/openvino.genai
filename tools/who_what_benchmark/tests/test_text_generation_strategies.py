@@ -3,9 +3,13 @@
 
 import sys
 import logging
+from types import SimpleNamespace
+
 import pytest
 
+import numpy as np
 import pandas as pd
+import torch
 
 from pathlib import Path
 from whowhatbench import GenerationResults, TextEvaluator, TextGenerationContext, TextGenerationFn
@@ -55,6 +59,33 @@ def test_factory_creates_single_strategy(metrics_list, is_genai, is_llamacpp, ex
     assert type(strategy) is expected_cls
 
 
+def test_llamacpp_kld_rejects_chat_template_mode():
+    strategy = LlamaCPPKLDivergencyGeneration([KL_DIVERGENCY], kld_ctx=4, kld_chunk=1)
+
+    with pytest.raises(ValueError, match="llama.cpp chat-template mode is unsupported for KLD"):
+        strategy.run_generation(None, None, "prompt", 8, True, use_chat_template=True)
+
+
+def test_llamacpp_kld_raw_mode_accepts_none_tokenizer():
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.tokenize.return_value = [1, 2, 3, 4]
+    model.n_tokens = 0
+    model.scores = [[0.1], [0.2], [0.3], [0.4]]
+
+    def eval_chunk(chunk_tokens):
+        model.n_tokens = len(chunk_tokens)
+
+    model.eval.side_effect = eval_chunk
+    strategy = LlamaCPPKLDivergencyGeneration([KL_DIVERGENCY], kld_ctx=4, kld_chunk=1)
+
+    result = strategy.run_generation(model, None, "prompt", 8, True, use_chat_template=False)
+
+    model.tokenize.assert_called_once_with(b"prompt", add_bos=True, special=False)
+    assert result.prompt_input_ids.tolist() == [[1, 2, 3, 4]]
+
+
 @pytest.mark.parametrize("use_chat_template", [False, True])
 def test_llamacpp_generation_preserves_special_tokens(use_chat_template):
     from unittest.mock import Mock
@@ -81,6 +112,35 @@ def test_llamacpp_generation_preserves_special_tokens(use_chat_template):
         model.tokenize.assert_called_once_with(prompt.encode("utf-8"), add_bos=True, special=True)
         model.assert_called_once_with(prompt_tokens, max_tokens=8, echo=False, temperature=0.0)
         model.create_chat_completion.assert_not_called()
+
+
+def test_kld_reference_tokens_follow_model_device():
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(model_type="test")
+
+        def forward(self, input_ids, return_dict=True, attention_mask=None, **kwargs):
+            logits = torch.zeros((1, input_ids.shape[1], 8), device=input_ids.device)
+            return SimpleNamespace(logits=logits)
+
+    model = DummyModel()
+    strategy = KLDivergencyGeneration([KL_DIVERGENCY], kld_ctx=4, kld_chunk=1)
+    reference_tokens = np.array([[1, 2, 3, 4]], dtype=np.int64)
+
+    result = strategy.run_generation(
+        model,
+        None,
+        "",
+        8,
+        True,
+        context=TextGenerationContext(reference_tokens=reference_tokens),
+    )
+
+    assert result.prompt_input_ids.device == model.weight.device
+    assert result.prompt_input_ids.dtype == torch.long
+    assert result.prompt_input_ids.shape == (1, 4)
 
 
 @pytest.mark.parametrize(
