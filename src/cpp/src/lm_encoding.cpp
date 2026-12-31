@@ -195,6 +195,9 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
     } else {
         cache_state.add_inputs(input_ids);
         m_llm.set_tensor("input_ids", input_ids);
+        // Token-input models take the split GGUF n-gram lookup's output.
+        if (ngram_embeddings_callback)
+            m_llm.set_tensor("ngram_embeddings", lm_extra_inputs.at("ngram_embeddings"));
     }
     m_llm.set_tensor("attention_mask", attention_mask);
     if (position_ids.has_value())
@@ -336,6 +339,8 @@ ov::genai::utils::GenerationFinishInfo get_lm_encoded_results(
             }
         } else {
             m_llm.set_tensor("input_ids", new_input_ids);
+            if (ngram_embeddings_callback)
+                m_llm.set_tensor("ngram_embeddings", ngram_embeddings_callback(new_input_ids, ngram_history));
         }
 
         // we don't need to keep state for non chat mode and for beam_search in chat mode

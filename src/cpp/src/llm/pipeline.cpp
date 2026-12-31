@@ -74,6 +74,12 @@ bool should_use_stateful_pipeline(bool is_npu_requested,
     if (is_npu_requested) {
         return true;
     }
+    // Both pipelines feed the split GGUF n-gram lookup.
+    if (ov::genai::gguf_utils::has_gguf_ngram_embeddings_model(main_model)) {
+        OPENVINO_ASSERT(!has_draft_model,
+                        "Speculative decoding is not supported yet for GGUF models with n-gram embeddings");
+        return attention_backend != ov::genai::PA_BACKEND;
+    }
     if (has_draft_model && attention_backend == ov::genai::SDPA_BACKEND) {
         OPENVINO_ASSERT(ov::genai::is_gemma4_mtp_model_pair(main_model, peek_draft_model(properties)),
                         "Speculative decoding with the SDPA attention backend on non-NPU devices is only "
