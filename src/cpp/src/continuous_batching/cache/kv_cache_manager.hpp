@@ -7,6 +7,8 @@
 #include <list>
 
 #include "openvino/runtime/tensor.hpp"
+#include "openvino/runtime/intel_gpu/remote_properties.hpp"
+#include "continuous_batching/cache/host_kv.hpp"
 #include "continuous_batching/cache/i_cache_manager.hpp"
 #include "utils.hpp"
 namespace ov::genai {
@@ -29,6 +31,60 @@ class KVCacheManager : public ICacheManager {
         ov::Tensor tensor;
     };
     std::vector<QSAIndexCache> m_qsa_index_caches;
+
+    host_kv::Placement m_placement;
+
+    // Fixed-capacity, one request on one GPU context. Allocate everything before publishing any binding.
+    void allocate_indexed_cache(size_t pages) {
+        OPENVINO_ASSERT(!m_num_allocated_kv_blocks && pages, "Host-backed cache does not support live growth");
+        plan_kv(pages).check_host();
+        std::vector<ov::Tensor> keys, values, index;
+        const auto context = m_context.get_params().at("OCL_CONTEXT").as<void*>();
+        const auto allocate = [&](const ov::PartialShape& port, ov::element::Type type, bool host) {
+            ov::AnyMap properties;
+            if (host)
+                properties.emplace(ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_HOST_BUFFER));
+            const auto shape = set_kv_blocks(port, pages);
+            auto tensor = m_context.create_tensor(type, shape, properties);
+            const auto params = tensor.get_params();
+            const auto storage = params.at("SHARED_MEM_TYPE").as<std::string>();
+            OPENVINO_ASSERT(context && tensor.get_device_name() == m_device &&
+                                params.at("OCL_CONTEXT").as<void*>() == context &&
+                                tensor.get_shape() == shape && tensor.get_element_type() == type &&
+                                tensor.get_byte_size() == host_kv::bytes(pages, port, type) &&
+                                (host ? storage == "USM_HOST_BUFFER"
+                                      : storage == "OCL_BUFFER" || storage == "USM_DEVICE_BUFFER"),
+                            "Unexpected remote K/V allocation on ", m_device, ": ", storage);
+            return tensor;
+        };
+        for (size_t i = 0; i < m_num_layers; ++i) {
+            const bool host = m_placement.on_host(i, m_num_layers);
+            keys.push_back(allocate(m_key_shapes[i], m_key_precisions[i], host));
+            values.push_back(allocate(m_value_shapes[i], m_value_precisions[i], host));
+        }
+        for (const auto& c : m_qsa_index_caches)
+            index.push_back(allocate(c.partial_shape, c.precision, m_placement.on_host(c.name)));
+
+        // An allocation or bind error aborts this request. Nothing falls back to another placement.
+        const auto bind = [&](const std::string& name, const ov::Tensor& tensor) {
+            m_request.set_tensor(name, tensor);
+            const auto expected = tensor.as<ov::RemoteTensor>().get_params().at("MEM_HANDLE").as<void*>();
+            const auto actual = m_request.get_tensor(name).as<ov::RemoteTensor>().get_params().at("MEM_HANDLE").as<void*>();
+            OPENVINO_ASSERT(expected && actual == expected, "GPU changed the backing of ", name);
+        };
+        for (size_t i = 0; i < m_num_layers; ++i) {
+            bind("key_cache." + std::to_string(i), keys[i]);
+            bind("value_cache." + std::to_string(i), values[i]);
+        }
+        for (size_t i = 0; i < index.size(); ++i) {
+            auto& c = m_qsa_index_caches[i];
+            bind(c.name, index[i]);
+            c.tensor = std::move(index[i]);
+        }
+        m_key_cache = std::move(keys);
+        m_value_cache = std::move(values);
+        m_num_allocated_kv_blocks = pages;
+    }
 
     static bool is_qsa_index_cache_input(const std::string& name) {
         // Per-layer caches of sparse attention (PagedQSAIndexer), paged by the same block table as the KV cache.
@@ -189,6 +245,43 @@ public:
         }
     }
 
+    void set_host_placement(host_kv::Placement placement) {
+        OPENVINO_ASSERT(m_context && !m_num_allocated_kv_blocks && placement.pairs <= m_num_layers,
+                        "Requested ", placement.pairs, " host K/V pairs, found ", m_num_layers);
+        OPENVINO_ASSERT(m_qsa_index_caches.size() == host_kv::mul(3, m_num_layers),
+                        "This experiment requires indexed attention with raw, rotary and summary cache inputs");
+        // Match by name even if inputs are not enumerated in numerical order.
+        const auto compiled = m_request.get_compiled_model();
+        for (size_t i = 0; i < m_num_layers; ++i) {
+            const auto id = std::to_string(i);
+            const auto k = compiled.input("key_cache." + id);
+            const auto v = compiled.input("value_cache." + id);
+            m_key_shapes[i] = k.get_partial_shape();
+            m_key_precisions[i] = k.get_element_type();
+            m_value_shapes[i] = v.get_partial_shape();
+            m_value_precisions[i] = v.get_element_type();
+            for (const auto* name : {"index_key_cache.", "index_block_rope_cache.", "block_index_keys_cache."})
+                (void)compiled.input(name + id);
+        }
+        m_placement = placement;
+    }
+
+    bool has_host_kv() const {
+        return m_placement.pairs != 0;
+    }
+
+    host_kv::Plan plan_kv(size_t pages) const {
+        host_kv::Plan plan{host_kv::query_limits(m_device)};
+        for (size_t i = 0; i < m_num_layers; ++i) {
+            plan.pair(host_kv::bytes(pages, m_key_shapes[i], m_key_precisions[i]),
+                      host_kv::bytes(pages, m_value_shapes[i], m_value_precisions[i]),
+                      m_placement.on_host(i, m_num_layers), m_placement.accelerated);
+        }
+        for (const auto& c : m_qsa_index_caches)
+            plan.charge(host_kv::bytes(pages, c.partial_shape, c.precision), m_placement.on_host(c.name));
+        return plan;
+    }
+
     bool has_qsa_index_caches() const {
         return !m_qsa_index_caches.empty();
     }
@@ -241,6 +334,8 @@ public:
         if (m_num_allocated_kv_blocks >= num_kv_blocks) {
             return;
         }
+        if (has_host_kv())
+            return allocate_indexed_cache(num_kv_blocks);
         try {
             m_num_allocated_kv_blocks = num_kv_blocks;
 

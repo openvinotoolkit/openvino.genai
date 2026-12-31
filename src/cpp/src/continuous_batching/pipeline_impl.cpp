@@ -1,6 +1,12 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(_WIN64)
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <optional>
@@ -25,6 +31,27 @@
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "utils.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
+
+namespace ov::genai::host_kv {
+Limits query_limits(const std::string& device) {
+#if defined(_WIN64)
+    MEMORYSTATUSEX ram{};
+    ram.dwLength = sizeof(ram);
+    OPENVINO_ASSERT(GlobalMemoryStatusEx(&ram), "Cannot query host RAM and commit for K/V");
+    SYSTEM_INFO sys{};
+    GetSystemInfo(&sys);
+    auto& core = utils::singleton_core();
+    const auto max_alloc = core.get_property(device, ov::intel_gpu::device_max_alloc_mem_size);
+    const auto capacity = core.get_property(device, ov::intel_gpu::device_total_mem_size);
+    OPENVINO_ASSERT(max_alloc && capacity, "Cannot determine GPU allocation limits");
+    return {ram.ullAvailPhys, ram.ullAvailPageFile, sys.dwAllocationGranularity,
+            static_cast<size_t>(max_alloc), static_cast<size_t>(capacity)};
+#else
+    OPENVINO_THROW("This PoC requires the Windows x64 physical and commit memory probe");
+#endif
+}
+}  // namespace ov::genai::host_kv
 
 namespace {
 
@@ -208,6 +235,26 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
                                                                   // a forked container may not be the same container
     }
 
+    // This count belongs to the language model, not to its OpenVINO plugin.
+    host_kv::Placement placement;
+    if (auto option = filtered_properties->find("indexed_host_kv_pairs"); option != filtered_properties->end()) {
+        OPENVINO_ASSERT(option->second.is<size_t>(), "indexed_host_kv_pairs must be a size_t");
+        placement.pairs = option->second.as<size_t>();
+        filtered_properties.fork().erase("indexed_host_kv_pairs");
+    }
+    if (placement.pairs) {
+        OPENVINO_ASSERT(device.rfind("GPU.", 0) == 0 && normalized_config.max_num_seqs == 1 &&
+                            !normalized_config.use_cache_eviction && !normalized_config.use_sparse_attention &&
+                            !m_is_validation_mode_enabled && !m_generation_config.adapters,
+                        "Indexed host K/V needs one explicit dGPU, one sequence, no eviction, XAttention, draft or adapters");
+        const auto caps = utils::singleton_core().get_property(device, ov::device::capabilities);
+        OPENVINO_ASSERT(utils::singleton_core().get_property(device, ov::device::type) == ov::device::Type::DISCRETE &&
+                            std::find(caps.begin(), caps.end(), "GPU_USM_MEMORY") != caps.end(),
+                        "Indexed host K/V requires a discrete GPU with USM");
+        if (auto it = filtered_properties->find("GPU_ENABLE_QSA_HOST_KV"); it != filtered_properties->end())
+            placement.accelerated = it->second.as<bool>();
+    }
+
     ov::CompiledModel compiled_model = utils::singleton_core().compile_model(model, device, *filtered_properties);
     std::vector<std::string> execution_devices = compiled_model.get_property(ov::execution_devices);
     const bool all_gpu_device =
@@ -216,6 +263,14 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
         });
     OPENVINO_ASSERT(all_gpu_device || execution_devices.size() == 1,
                     "Continuous batching: execution device is expected to be single CPU / single GPU / multi GPUs");
+    if (placement.pairs) {
+        OPENVINO_ASSERT(execution_devices.size() == 1 && execution_devices[0] == device &&
+                            compiled_model.get_context().get_device_name() == device,
+                        "Compiled target differs from the requested physical GPU");
+        if (auto it = filtered_properties->find(ov::hint::kv_cache_precision.name()); it != filtered_properties->end())
+            OPENVINO_ASSERT(compiled_model.get_property(ov::hint::kv_cache_precision) == it->second.as<ov::element::Type>(),
+                            "Unexpected effective K/V precision");
+    }
     const std::string execution_device = execution_devices[0];
 
     ov::genai::utils::print_compiled_model_properties(compiled_model, "LLM with Paged Attention");
@@ -231,7 +286,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::initialize_pipeline(std
     const size_t hidden_state_bytes_per_token =
         normalized_config.enable_prefix_caching ? get_hidden_state_bytes_per_token(compiled_model) : 0;
     auto cache_orchestrator =
-        CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token);
+        CacheOrchestrator::create(infer_request, normalized_config, get_available_memory, hidden_state_bytes_per_token, placement);
+    if (placement.pairs && m_inputs_embedder && m_inputs_embedder->get_ngram_embeddings_callback())
+        m_inputs_embedder->enable_tiled_embeddings();
     m_num_decoder_layers = cache_orchestrator->get_num_kv_layers();
 
     if (cache_orchestrator->has_kv_cache()) {

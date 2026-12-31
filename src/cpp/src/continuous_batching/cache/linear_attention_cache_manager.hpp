@@ -13,6 +13,7 @@
 #include <vector>
 #include <list>
 
+#include "continuous_batching/cache/host_kv.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/runtime/compiled_model.hpp"
 #include "openvino/runtime/infer_request.hpp"
@@ -170,6 +171,13 @@ public:
 
         OPENVINO_ASSERT(!m_groups.empty(),
                         "LinearAttentionCacheManager: no *_state_table.* inputs found");
+    }
+
+    void account_device_state(host_kv::Plan& plan, size_t rows) const {
+        for (const auto& group : m_groups) {
+            for (const auto& layer : group.layers)
+                plan.charge(host_kv::bytes(rows, layer.second.partial_shape, layer.second.precision));
+        }
     }
 
     // --- ICacheManager interface ---

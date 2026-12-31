@@ -171,12 +171,19 @@ public:
             ov::InferRequest& infer_request,
             SchedulerConfig& config,
             std::function<size_t(const std::string&, size_t)> get_available_memory,
-            size_t hidden_state_bytes_per_token = 0) {
+            size_t hidden_state_bytes_per_token = 0,
+            host_kv::Placement placement = {}) {
         config.validate();
 
         auto orchestrator = std::make_shared<CacheOrchestrator>();
 
         auto [kv_mgr, la_mgr] = detect_cache_managers(infer_request, config);
+        if (placement.pairs) {
+            OPENVINO_ASSERT(kv_mgr && config.cache_size == 0 && config.num_kv_blocks &&
+                                (!la_mgr || config.num_linear_attention_blocks),
+                            "Host K/V needs explicit page and (where present) recurrent row counts");
+            kv_mgr->set_host_placement(placement);
+        }
 
         const size_t num_cache_tensors =
             (kv_mgr ? kv_mgr->get_num_cache_tensors() : 0) +
@@ -1165,6 +1172,18 @@ private:
                           size_t cache_interval,
                           size_t total_available_memory,
                           size_t hidden_state_bytes_per_token) {
+        if (kv_manager && kv_manager->has_host_kv()) {
+            // Placement requires explicit counts. Check both pools before publishing those counts.
+            auto plan = kv_manager->plan_kv(config.num_kv_blocks);
+            if (la_manager)
+                la_manager->account_device_state(plan, config.num_linear_attention_blocks);
+            if (hidden_state_bytes_per_token) {
+                const auto tokens = host_kv::mul(config.num_kv_blocks, kv_manager->get_block_size());
+                plan.charge(host_kv::mul(tokens, hidden_state_bytes_per_token));
+            }
+            plan.check(total_available_memory);
+            return {config.num_kv_blocks, config.num_linear_attention_blocks};
+        }
         const size_t kv_block_size = kv_manager ? kv_manager->get_block_size() : 0;
         const size_t kv_block_budget_bytes =
             kv_manager ? kv_manager->get_block_size_in_bytes() + kv_block_size * hidden_state_bytes_per_token : 0;

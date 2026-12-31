@@ -84,6 +84,10 @@ public:
 
     void set_cached_text_embeds_enabled(bool enabled);
 
+    // Internal to one CB pipeline. Do not change other embedders or process-wide settings.
+    void enable_tiled_embeddings() { m_impl->tile_long_prompts = true; }
+    bool uses_tiled_embeddings() const { return m_impl->tile_long_prompts; }
+
     const std::unordered_map<std::string, ov::Tensor>& get_lm_extra_inputs() const;
 
     // Token ids the text decode must never sample, for example media placeholders.
@@ -226,6 +230,8 @@ private:
         virtual ~IInputsEmbedder() = default;
 
     public:
+        bool tile_long_prompts = false;
+
         // Architectures that support LoRA for the vision part override this to pick up the per-generation config.
         virtual void set_adapters(const std::optional<AdapterConfig>& adapters) {}
         virtual std::optional<std::string> get_lora_tensor_prefix() const { return std::nullopt; }
