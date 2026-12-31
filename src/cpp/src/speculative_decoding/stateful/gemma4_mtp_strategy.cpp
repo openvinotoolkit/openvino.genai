@@ -410,6 +410,7 @@ EncodedResults StatefulGemma4MTPLLMPipeline::generate_tokens(const EncodedInputs
         input_ids = *tensor_input;
         attention_mask = utils::init_attention_mask(input_ids);
     } else if (const auto* tokenized_input = std::get_if<TokenizedInputs>(&inputs)) {
+        utils::validate_tokenized_inputs(*tokenized_input);
         input_ids = tokenized_input->input_ids;
         attention_mask = tokenized_input->attention_mask;
     }

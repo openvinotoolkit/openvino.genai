@@ -286,6 +286,10 @@ EncodedResults StatefulLLMPipeline::generate_tokens(
     StreamerVariant streamer,
     const bool continue_history
 ) {
+    if (auto data = std::get_if<TokenizedInputs>(&inputs)) {
+        ov::genai::utils::validate_tokenized_inputs(*data);
+    }
+
     if (!continue_history) {
         drop_cached_history();
     }
