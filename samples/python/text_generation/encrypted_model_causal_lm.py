@@ -9,7 +9,7 @@ import numpy as np
 
 
 def decrypt_model(model_dir, model_file_name, weights_file_name):
-    with open(model_dir + '/' + model_file_name, "r") as file:
+    with open(model_dir + '/' + model_file_name, "r", encoding="utf-8") as file:
         model = file.read()
     # decrypt model
 
