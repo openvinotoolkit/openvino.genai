@@ -726,10 +726,23 @@ def _is_empty_field(value):
     return isinstance(value, str) and not value.strip()
 
 
-def load_image2video_dataset(dataset_path, image_dir=None):
+def _convert_field(value, field_type):
+    if field_type is int:
+        # integer columns with empty cells are written as floats by pandas, e.g. 512.0
+        number = float(value)
+        if not number.is_integer():
+            raise ValueError(f"{value!r} is not an integer")
+        return int(number)
+    return field_type(value)
+
+
+def load_image2video_dataset(dataset_path, image_dir=None, field_map=None):
     # An image-to-video dataset is a local .csv or .jsonl file with one sample per row/line. Each sample needs a
-    # "prompt" and an "image" (path to the conditioning image) and may set the fields of IMAGE2VIDEO_OPTIONAL_FIELDS.
-    # Relative image paths are resolved against image_dir, or the dataset file directory when image_dir is not set.
+    # prompt and an image (path to the conditioning image) and may set any field of IMAGE2VIDEO_OPTIONAL_FIELDS:
+    # a field left empty or out of a sample keeps the evaluator default for that sample. field_map maps a field to
+    # the dataset column holding it; by default the column has the name of the field. Relative image paths are
+    # resolved against image_dir, or the dataset file directory when image_dir is not set.
+    field_map = field_map or {}
     dataset_path = Path(dataset_path)
     if dataset_path.suffix.lower() == ".csv":
         samples = pd.read_csv(dataset_path, keep_default_na=False).to_dict("records")
@@ -738,18 +751,27 @@ def load_image2video_dataset(dataset_path, image_dir=None):
     if not samples:
         raise ValueError(f"Image-to-video dataset '{dataset_path}' is empty.")
 
+    def column(field):
+        return field_map.get(field, field)
+
+    for field in field_map:
+        if all(column(field) not in sample for sample in samples):
+            raise ValueError(
+                f"Image-to-video dataset '{dataset_path}' has no '{column(field)}' column for '{field}' "
+                "(set by --dataset-field)."
+            )
     for row, sample in enumerate(samples, start=1):
-        missing = [field for field in ("prompt", "image") if _is_empty_field(sample.get(field))]
+        missing = [column(field) for field in ("prompt", "image") if _is_empty_field(sample.get(column(field)))]
         if missing:
             raise ValueError(
-                f"Sample {row} of image-to-video dataset '{dataset_path}' must set 'prompt' and 'image', "
+                f"Sample {row} of image-to-video dataset '{dataset_path}' must set the prompt and the image, "
                 f"missing: {missing}."
             )
 
     image_base_dir = Path(image_dir) if image_dir else dataset_path.resolve().parent
     images = []
     for row, sample in enumerate(samples, start=1):
-        image_path = Path(str(sample["image"]).strip())
+        image_path = Path(str(sample[column("image")]).strip())
         if not image_path.is_absolute():
             image_path = (image_base_dir / image_path).resolve()
         if not image_path.is_file():
@@ -758,20 +780,16 @@ def load_image2video_dataset(dataset_path, image_dir=None):
             )
         images.append(str(image_path))
 
-    data = {"prompt": [str(sample["prompt"]) for sample in samples], "images": images}
+    data = {"prompt": [str(sample[column("prompt")]) for sample in samples], "images": images}
     for field, field_type in IMAGE2VIDEO_OPTIONAL_FIELDS.items():
-        is_set = [not _is_empty_field(sample.get(field)) for sample in samples]
-        if not any(is_set):
+        values = [sample.get(column(field)) for sample in samples]
+        if all(_is_empty_field(value) for value in values):
             continue
-        if not all(is_set):
-            raise ValueError(
-                f"Image-to-video dataset '{dataset_path}': '{field}' must be set in every sample or in none."
-            )
         try:
-            data[field] = [field_type(sample[field]) for sample in samples]
+            data[field] = [None if _is_empty_field(value) else _convert_field(value, field_type) for value in values]
         except ValueError as e:
             raise ValueError(
-                f"Image-to-video dataset '{dataset_path}': '{field}' must be of type {field_type.__name__}."
+                f"Image-to-video dataset '{dataset_path}': '{column(field)}' must be of type {field_type.__name__}."
             ) from e
 
     logger.info("Image-to-video dataset loaded from %s: count=%d", dataset_path, len(samples))

@@ -17,9 +17,14 @@ def _make_dummy_image(path, color=(12, 34, 56)):
     img.save(path)
 
 
-def _make_args(dataset, image_dir=None, **kwargs):
+def _make_args(dataset, image_dir=None, dataset_field=None, **kwargs):
     return SimpleNamespace(
-        model_type="image-to-video", dataset=dataset, dataset_field="text", split=None, image_dir=image_dir, **kwargs
+        model_type="image-to-video",
+        dataset=dataset,
+        dataset_field=dataset_field or {},
+        split=None,
+        image_dir=image_dir,
+        **kwargs,
     )
 
 
@@ -60,29 +65,31 @@ def test_load_prompts_image2video_jsonl(tmp_path):
     _make_dummy_image(img_dir / "b.png")
     jsonl_path = tmp_path / "i2v.jsonl"
     samples = [
-        {"prompt": "p1", "image": "a.png", "width": 512, "height": 320, "guidance_scale": 3},
-        {"prompt": "p2", "image": "b.png", "width": 704, "height": 480, "guidance_scale": 4.5},
+        {"question": "p1", "img": "a.png", "width": 512, "height": 320, "cfg": 3},
+        {"question": "p2", "img": "b.png", "width": 704},
     ]
     jsonl_path.write_text("\n".join(json.dumps(sample) for sample in samples))
+    dataset_field = wwb.parse_image2video_dataset_fields(["prompt=question", "image=img", "guidance_scale=cfg"])
 
-    prompts = wwb.load_prompts_image2video(_make_args(str(jsonl_path), image_dir=str(img_dir)))
+    prompts = wwb.load_prompts_image2video(_make_args(str(jsonl_path), str(img_dir), dataset_field))
 
     assert prompts == {
         "prompt": ["p1", "p2"],
         "images": [str(img_dir / "a.png"), str(img_dir / "b.png")],
         "width": [512, 704],
-        "height": [320, 480],
-        "guidance_scale": [3.0, 4.5],
+        "height": [320, None],
+        "guidance_scale": [3.0, None],
     }
 
 
 @pytest.mark.parametrize(
     "columns, message",
     [
-        ({"prompt": ["p1"]}, "must set 'prompt' and 'image'"),
-        ({"prompt": ["p1"], "image": [""]}, "must set 'prompt' and 'image'"),
+        ({"prompt": ["p1"]}, "must set the prompt and the image"),
+        ({"prompt": ["p1"], "image": [""]}, "must set the prompt and the image"),
         ({"prompt": ["p1"], "image": ["missing.png"]}, "not found"),
-        ({"prompt": ["p1", "p2"], "image": ["0.png", "0.png"], "width": [512, ""]}, "every sample or in none"),
+        ({"prompt": ["p1"], "image": ["0.png"], "width": ["wide"]}, "must be of type int"),
+        ({"prompt": ["p1"], "image": ["0.png"], "width": [320.5]}, "must be of type int"),
     ],
 )
 def test_load_prompts_image2video_rejects_invalid_csv(tmp_path, columns, message):
@@ -94,15 +101,28 @@ def test_load_prompts_image2video_rejects_invalid_csv(tmp_path, columns, message
         wwb.load_prompts_image2video(_make_args(str(csv_path)))
 
 
+@pytest.mark.parametrize(
+    "values, message",
+    [
+        (["question"], "takes field=column pairs"),
+        (["caption=question"], "Unknown image-to-video field 'caption'"),
+        (["prompt=question", "prompt=text"], "set more than once"),
+    ],
+)
+def test_parse_image2video_dataset_fields_rejects_invalid_values(values, message):
+    with pytest.raises(ValueError, match=message):
+        wwb.parse_image2video_dataset_fields(values)
+
+
 def test_load_prompts_image2video_hf_dataset(monkeypatch):
     class DummyHFDataset:
         def __init__(self):
-            self.column_names = ["text", "negative_prompt", "width", "image", "unused"]
+            self.column_names = ["question", "negative_prompt", "width", "img_source", "unused"]
             self._cols = {
-                "text": ["p1", "p2"],
+                "question": ["p1", "p2"],
                 "negative_prompt": ["neg1", "neg2"],
                 "width": [512, 704],
-                "image": ["a.png", "b.png"],
+                "img_source": ["a.png", "b.png"],
                 "unused": [0, 1],
             }
 
@@ -111,7 +131,11 @@ def test_load_prompts_image2video_hf_dataset(monkeypatch):
 
     monkeypatch.setattr(wwb, "load_dataset", lambda path, name, split: DummyHFDataset())
 
-    prompts = wwb.load_prompts_image2video(_make_args("dummy/hf_i2v_dataset"))
+    with pytest.raises(ValueError, match=r"has no \['prompt', 'image'\] column"):
+        wwb.load_prompts_image2video(_make_args("dummy/hf_i2v_dataset"))
+
+    dataset_field = wwb.parse_image2video_dataset_fields(["prompt=question", "image=img_source"])
+    prompts = wwb.load_prompts_image2video(_make_args("dummy/hf_i2v_dataset", dataset_field=dataset_field))
 
     assert prompts == {
         "prompt": ["p1", "p2"],
@@ -129,7 +153,7 @@ def test_image2video_evaluator_uses_dataset_images_and_settings(monkeypatch, tmp
     _make_dummy_image(tmp_path / "green.png", color=(10, 200, 20))
     csv_path = tmp_path / "i2v.csv"
     pd.DataFrame(
-        {"prompt": ["first", "second"], "image": ["red.png", "green.png"], "width": [320, 320], "height": [240, 240]}
+        {"prompt": ["first", "second"], "image": ["red.png", "green.png"], "width": [320, None], "height": [240, 240]}
     ).to_csv(csv_path, index=False)
 
     calls = []
@@ -146,4 +170,6 @@ def test_image2video_evaluator_uses_dataset_images_and_settings(monkeypatch, tmp
     )
 
     assert evaluator.gt_data["prompt"].tolist() == ["first", "second"]
-    assert calls == [("first", [200, 10, 20], 320, 240), ("second", [10, 200, 20], 320, 240)]
+    default_width = Image2VideoEvaluator.DEF_WIDTH
+    assert calls == [("first", [200, 10, 20], 320, 240), ("second", [10, 200, 20], default_width, 240)]
+    assert evaluator.gt_data["width"].tolist() == [320, default_width]

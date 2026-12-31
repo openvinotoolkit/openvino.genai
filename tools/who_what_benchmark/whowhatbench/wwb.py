@@ -217,11 +217,16 @@ def parse_args():
     parser.add_argument(
         "--dataset-field",
         type=str,
+        nargs="+",
         default=None,
         help="Field name used as prompts for non-agent datasets loaded via datasets.load_dataset "
         "(for example question or context in squad). Defaults to 'text' for prompt-based tasks "
         "and to the audio column for speech-recognition. Will be used only if dataset is defined. "
-        "Ignored for text-agent/visual-text-agent JSON datasets.",
+        "Ignored for text-agent/visual-text-agent JSON datasets. "
+        "For image-to-video, a list of field=column pairs mapping the fields of a sample (prompt, image, "
+        "negative_prompt, width, height, guidance_scale, guidance_rescale, decode_timestep, decode_noise_scale) "
+        "to the dataset columns, for example: prompt=question image=img_source. "
+        "A field that is not listed is read from the column with its own name.",
     )
     parser.add_argument(
         "--split",
@@ -657,6 +662,14 @@ def check_args(args):
     if args.llamacpp_chat and not args.llamacpp:
         raise ValueError("--llamacpp-chat requires --llamacpp")
 
+    if isinstance(args.dataset_field, str):
+        args.dataset_field = [args.dataset_field]
+    if args.model_type == "image-to-video":
+        args.dataset_field = parse_image2video_dataset_fields(args.dataset_field or [])
+    elif args.dataset_field is not None:
+        if len(args.dataset_field) > 1:
+            raise ValueError(f"--dataset-field takes a single field name for --model-type {args.model_type}")
+        args.dataset_field = args.dataset_field[0]
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
@@ -678,35 +691,65 @@ def load_prompts_reranking(args):
     )
 
 
+IMAGE2VIDEO_DATASET_FIELDS = ("prompt", "image", *IMAGE2VIDEO_OPTIONAL_FIELDS)
+
+
+def parse_image2video_dataset_fields(values):
+    # For image-to-video, --dataset-field is a list of field=column pairs, e.g. prompt=question image=img_source
+    field_map = {}
+    for value in values:
+        field, separator, column = value.partition("=")
+        if not separator or not field or not column:
+            raise ValueError(
+                "--dataset-field for --model-type image-to-video takes field=column pairs, "
+                f"for example: prompt=question image=img_source. Got '{value}'."
+            )
+        if field not in IMAGE2VIDEO_DATASET_FIELDS:
+            raise ValueError(
+                f"Unknown image-to-video field '{field}' in --dataset-field, "
+                f"supported fields: {', '.join(IMAGE2VIDEO_DATASET_FIELDS)}."
+            )
+        if field in field_map:
+            raise ValueError(f"Image-to-video field '{field}' is set more than once in --dataset-field.")
+        field_map[field] = column
+    return field_map
+
+
 def load_prompts_image2video(args):
     if args.dataset is None:
         return None
     # For image-to-video, --dataset is either a local .csv/.jsonl file (see load_image2video_dataset)
     # or a Hugging Face dataset id/path[,name] (see prepare_image_to_video_prompts).
+    field_map = args.dataset_field if isinstance(args.dataset_field, dict) else {}
     dataset_path = Path(args.dataset)
     if dataset_path.suffix.lower() in (".csv", ".jsonl") and dataset_path.is_file():
-        return load_image2video_dataset(dataset_path, image_dir=args.image_dir)
+        return load_image2video_dataset(dataset_path, image_dir=args.image_dir, field_map=field_map)
 
     path, separator, name = args.dataset.partition(",")
     dataset_split = args.split if args.split is not None else "validation"
     data = load_dataset(path=path, name=name if separator else None, split=dataset_split)
-    return prepare_image_to_video_prompts(data, args)
+    return prepare_image_to_video_prompts(data, args.dataset, field_map)
 
 
-def prepare_image_to_video_prompts(data, args):
+def prepare_image_to_video_prompts(data, dataset, field_map):
     column_names = set(data.column_names)
-    image_field = next((field for field in ("image", "images") if field in column_names), None)
-    if args.dataset_field not in column_names or image_field is None:
+
+    def column(field):
+        return field_map.get(field, field)
+
+    missing = [column(field) for field in ("prompt", "image", *field_map) if column(field) not in column_names]
+    if missing:
         raise ValueError(
-            f"Image-to-video dataset '{args.dataset}' must contain the '{args.dataset_field}' prompt column "
-            f"(set by --dataset-field) and an 'image' or 'images' column, got columns: {sorted(column_names)}."
+            f"Image-to-video dataset '{dataset}' has no {missing} column(s). Map the prompt, the image and the other "
+            "fields to the dataset columns with --dataset-field, for example: prompt=question image=img_source. "
+            f"Dataset columns: {sorted(column_names)}."
         )
     prompts = {
-        "prompt": list(data[args.dataset_field]),
-        "images": list(data[image_field]),
-        **{field: list(data[field]) for field in IMAGE2VIDEO_OPTIONAL_FIELDS if field in column_names},
+        "prompt": list(data[column("prompt")]),
+        "images": list(data[column("image")]),
+        **{field: list(data[column(field)]) for field in IMAGE2VIDEO_OPTIONAL_FIELDS if column(field) in column_names},
     }
-    logger.info("Image-to-video prompts loaded from %s: count=%d", args.dataset, len(prompts["prompt"]))
+    logger.info("Image-to-video prompts loaded from %s: count=%d", dataset, len(prompts["prompt"]))
     return prompts
 
 

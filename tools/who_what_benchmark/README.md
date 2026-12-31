@@ -342,11 +342,12 @@ wwb --target-model ltx-video-model --gt-data i2v_test/gt.csv --model-type image-
 
 To condition on your own images, point `--image-dir` at the directory holding them: the built-in prompts are then used with `0.png`, `1.png`, ... from that directory, in prompt order.
 
-To use your own prompts as well, pass a local `.csv` or `.jsonl` file through `--dataset`. Every sample must set `prompt` and `image` (path to the conditioning image), and may set `negative_prompt`, `width`, `height`, `guidance_scale` and `guidance_rescale` (in every sample or in none). Relative image paths are resolved against `--image-dir`, or the dataset file's directory when `--image-dir` is omitted. A Hugging Face dataset id/path[,name] is accepted too: it needs the `--dataset-field` prompt column and an `image` or `images` column.
+To use your own prompts as well, pass a local `.csv` or `.jsonl` file, or a Hugging Face dataset id/path[,name], through `--dataset`. Every sample must set a `prompt` and an `image` (path to the conditioning image), and may set `negative_prompt`, `width`, `height`, `guidance_scale`, `guidance_rescale`, `decode_timestep` and `decode_noise_scale`: a setting left empty or out of a sample keeps its default for that sample. Relative image paths are resolved against `--image-dir`, or the dataset file's directory when `--image-dir` is omitted. When the dataset columns have other names, map the fields to them with `--dataset-field field=column ...`; a field that is not listed is read from the column with its own name.
 
 ```sh
 wwb --base-model Lightricks/LTX-Video --gt-data i2v_test/gt.csv --model-type image-to-video --image-dir path/to/images --hf
 wwb --base-model Lightricks/LTX-Video --gt-data i2v_test/gt.csv --model-type image-to-video --dataset path/to/i2v.jsonl --image-dir path/to/images --hf
+wwb --base-model Lightricks/LTX-Video --gt-data i2v_test/gt.csv --model-type image-to-video --dataset org/i2v-dataset --dataset-field prompt=question image=img_source guidance_scale=guidance_scale --hf
 ```
 
 LoRA adapters work the same way as for text-to-video, via `--adapters`/`--alphas` (and `--empty_adapters` to compare against a plain baseline).

@@ -198,6 +198,18 @@ class Image2VideoEvaluator(Text2VideoEvaluator):
         else:
             data = pd.DataFrame.from_dict(self.collect_default_data())
 
+        # an optional setting may be set for some samples only: the others keep its default
+        optional_data_defaults = {
+            "negative_prompt": self.DEF_NEGATIVE_PROMPT,
+            "width": self.DEF_WIDTH,
+            "height": self.DEF_HEIGHT,
+            "guidance_scale": self.DEF_GUIDANCE_SCALE,
+            "guidance_rescale": self.DEF_GUIDANCE_RESCALE,
+        }
+        for key, default_value in optional_data_defaults.items():
+            if key in data.columns:
+                data[key] = [default_value if pd.isna(value) else value for value in data[key]]
+
         if self.num_samples is not None:
             data = data.iloc[: self.num_samples]
 
