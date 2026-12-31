@@ -517,3 +517,27 @@ def test_speculative_decoding_is_rejected(
     assert not speculative_pipe.has_non_finished_requests()
     results = speculative_pipe.generate([input_ids], [GenerationConfig(max_new_tokens=2, num_assistant_tokens=2)])
     assert len(results[0].m_generation_ids[0]) == 2
+
+
+@pytest.mark.parametrize("requested", REQUESTS, ids=["top_logprobs", "logprob_token_ids"])
+def test_echo_prompt_logprobs_after_preemption(
+    model_dir: Path, input_ids: ov.Tensor, cb_pipe: ContinuousBatchingPipeline, requested: dict
+):
+    config = GenerationConfig(max_new_tokens=4, do_sample=False, echo=True, **requested)
+    expected = cb_pipe.generate([input_ids], [config])[0]
+
+    scheduler_config = SchedulerConfig()
+    scheduler_config.num_kv_blocks = 2
+    scheduler_config.dynamic_split_fuse = True
+    scheduler_config.max_num_batched_tokens = 256
+    scheduler_config.max_num_seqs = 256
+    scheduler_config.enable_prefix_caching = False
+
+    preempting_pipe = ContinuousBatchingPipeline(model_dir, scheduler_config, "CPU")
+    results = preempting_pipe.generate([input_ids, input_ids], [config, config])
+    for actual in results:
+        assert actual.m_generation_ids == expected.m_generation_ids
+        assert len(actual.m_top_logprobs[0]) == len(expected.m_top_logprobs[0])
+        for actual_row, expected_row in zip(actual.m_top_logprobs[0], expected.m_top_logprobs[0]):
+            assert actual_row.token_ids.tolist() == expected_row.token_ids.tolist()
+            assert actual_row.logprobs.tolist() == pytest.approx(expected_row.logprobs.tolist(), abs=1e-5)
