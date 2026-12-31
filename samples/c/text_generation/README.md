@@ -72,10 +72,10 @@ Multi-turn conversations with an interactive chat interface powered by OpenVINO.
 The sample demonstrates how to benchmark LLMs in OpenVINO GenAI by using C language.
 - **Run Command:**
 ```sh
-./benchmark_genai_c  [-m MODEL] [-p PROMPT] [-N NUM_WARMUP] [-n NUM_ITER] [-M MAX_NEW_TOKENS] [-d DEVICE]
+./benchmark_genai_c  -m MODEL [-p PROMPT] [-N NUM_WARMUP] [-n NUM_ITER] [-M MAX_NEW_TOKENS] [-d DEVICE]
 ```
 - **Options:**
-- `-m, --model`: Path to the model and tokenizers base directory.
+- `-m, --model` (required): Path to the model and tokenizers base directory.
 - `-p, --prompt` (default: `"The Sky is blue because"`): The prompt to generate text.
 - `-N, --num_warmup` (default: `1`): Number of warmup iterations.
 - `-M, --max_new_tokens` (default: `20`): Maximal number of new tokens.
