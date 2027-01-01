@@ -386,6 +386,16 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
                 }
             }
 
+            // ban stop tokens until the beam has min_new_tokens tokens
+            if (beam.m_sequence->get_generated_len() < m_parameters.min_new_tokens) {
+                for (const int64_t stop_token_id : m_parameters.stop_token_ids) {
+                    OPENVINO_ASSERT(stop_token_id >= 0 && stop_token_id < tokens.size(),
+                                    "'stop_token_ids' value is out of vocabulary range: ",
+                                    stop_token_id);
+                    tokens[stop_token_id].m_log_prob = -std::numeric_limits<float>::infinity();
+                }
+            }
+
             // sort the tokens the loop below can take, most probable in front
             const auto taken = tokens.begin() + ptrdiff_t(std::min(tokens.size(), 2 * group_size));
             std::partial_sort(tokens.begin(), taken, tokens.end(), [](const Token& left, const Token& right) {

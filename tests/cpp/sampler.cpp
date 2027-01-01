@@ -1250,3 +1250,50 @@ TEST(SamplerMinNewTokens, masks_stop_token_for_every_parallel_sample) {
         EXPECT_EQ(sequence->get_generated_ids(), (TokenIds{1, 2, 2}));
     }
 }
+
+// Beam search scores tokens on its own path. The stop token has the largest logit at every step, so each beam must
+// keep generating until min_new_tokens tokens are generated and finish right after that.
+TEST(SamplerMinNewTokens, masks_stop_token_for_every_beam) {
+    constexpr size_t min_new_tokens = 3;
+    constexpr int64_t stop_token_id = 4;
+    constexpr size_t vocab_size = 8;
+
+    for (const size_t num_beam_groups : {1, 2}) {
+        GenerationConfig config;
+        config.max_new_tokens = 10;
+        config.min_new_tokens = min_new_tokens;
+        config.num_beam_groups = num_beam_groups;
+        config.num_beams = 2 * num_beam_groups;
+        config.num_return_sequences = config.num_beams;
+        config.stop_criteria = StopCriteria::EARLY;
+        config.stop_token_ids = {stop_token_id};
+        std::vector<int64_t> input_vector{0, 1, 2, 3, 5};
+        ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, input_vector.size()}, input_vector.data());
+        auto group = std::make_shared<SequenceGroup>(0, input_tensor, config);
+        Sampler sampler;
+
+        for (size_t step = 0; step <= min_new_tokens; ++step) {
+            ASSERT_FALSE(group->has_finished()) << "finished after " << step << " tokens";
+            group->schedule_tokens(step == 0 ? input_vector.size() : 1);
+            group->set_output_seq_len(1);
+            const size_t num_running_seqs = group->num_running_seqs();
+            std::vector<float> logits;
+            for (size_t beam = 0; beam < num_running_seqs; ++beam) {
+                logits.insert(logits.end(), {0, 2.f, 1.f, 0, 10.f, 0, 0, 0});
+            }
+            sampler.sample(
+                {group},
+                ov::Tensor(ov::element::f32, ov::Shape{num_running_seqs, 1, vocab_size}, logits.data()));
+        }
+
+        ASSERT_TRUE(group->has_finished());
+        const auto sequences = group->get_finished_sequences();
+        ASSERT_EQ(sequences.size(), config.num_beams);
+        for (const auto& sequence : sequences) {
+            const auto& ids = sequence->get_generated_ids();
+            ASSERT_EQ(ids.size(), min_new_tokens + 1);
+            EXPECT_EQ(std::count(ids.begin(), ids.end(), stop_token_id), 1);
+            EXPECT_EQ(ids.back(), stop_token_id);
+        }
+    }
+}
