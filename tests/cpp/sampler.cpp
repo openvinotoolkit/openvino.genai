@@ -1270,12 +1270,12 @@ TEST(SamplerMinNewTokens, masks_stop_token_for_every_beam) {
         std::vector<int64_t> input_vector{0, 1, 2, 3, 5};
         ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, input_vector.size()}, input_vector.data());
         auto group = std::make_shared<SequenceGroup>(0, input_tensor, config);
-        group->set_output_seq_len(1);
         Sampler sampler;
 
         for (size_t step = 0; step <= min_new_tokens; ++step) {
             ASSERT_FALSE(group->has_finished()) << "finished after " << step << " tokens";
             group->schedule_tokens(step == 0 ? input_vector.size() : 1);
+            group->set_output_seq_len(1);
             const size_t num_running_seqs = group->num_running_seqs();
             std::vector<float> logits;
             for (size_t beam = 0; beam < num_running_seqs; ++beam) {
