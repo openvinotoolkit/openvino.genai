@@ -96,19 +96,23 @@ std::shared_ptr<Model> apply_qwen3_postprocessing(std::shared_ptr<Model> model,
 
     ov::preprocess::PrePostProcessor processor(model);
 
-    processor.output().postprocess().custom([&output_shape,
-                                             &params](const ov::Output<ov::Node>& node) -> std::shared_ptr<ov::Node> {
+    processor.output().postprocess().custom([&](const ov::Output<ov::Node>& node) -> std::shared_ptr<ov::Node> {
         // to support models with embedded postprocessing like tomaarsen/Qwen3-Reranker-0.6B-seq-cls
         if (output_shape[1] == 1) {
             return std::make_shared<op::v0::Sigmoid>(node);
         }
 
-        auto start = std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1});
-        auto stop = std::make_shared<op::v0::Constant>(ov::element::i64,
-                                                       ov::Shape{1},
-                                                       std::vector<int64_t>{std::numeric_limits<int64_t>::max()});
-        auto step = std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
-        auto axis = std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+        // Find the last unmasked column in each row, regardless of the tokenizer's padding side.
+        const auto mask = model->input("attention_mask");
+        const auto zero = op::v0::Constant::create(element::i64, {}, {0});
+        const auto one = op::v0::Constant::create(element::i64, {}, {1});
+        const auto mask_shape = std::make_shared<op::v3::ShapeOf>(mask);
+        const auto width = std::make_shared<op::v8::Gather>(mask_shape, one, zero);
+        const auto columns = std::make_shared<op::v4::Range>(zero, width, one, element::i64);
+        const auto masked_columns = std::make_shared<op::v1::Multiply>(columns, mask);
+        const auto last_column = std::make_shared<op::v1::ReduceMax>(masked_columns, one);
+        // The decoder can have a longer attention mask than its current hidden states.
+        const auto last_token = std::make_shared<op::v1::Subtract>(last_column, width);
 
         if (auto matmul = ov::as_type_ptr<op::v0::MatMul>(node.get_node_shared_ptr())) {
             const auto act_rank = matmul->input_value(0).get_partial_shape().rank();
@@ -116,49 +120,39 @@ std::shared_ptr<Model> apply_qwen3_postprocessing(std::shared_ptr<Model> model,
             // Gather(axis=0) below must select vocabulary rows, so only plain [V, H] weights qualify.
             if (!matmul->get_transpose_a() && matmul->get_transpose_b() && act_rank.is_static() &&
                 act_rank.get_length() == 3 && wei_rank.is_static() && wei_rank.get_length() == 2) {
-                // Slice hidden states to the last token [B, 1, H] before lm_head MatMul
-                auto last_hidden = std::make_shared<op::v8::Slice>(matmul->input_value(0), start, stop, step, axis);
+                // Select one hidden state per row [B, H] before the lm_head MatMul.
+                auto last_hidden = std::make_shared<op::v8::Gather>(matmul->input_value(0), last_token, one, 1);
 
                 // Gather the 'yes' and 'no' weight rows [1, H] and fold (w_yes - w_no) at compile time
                 auto wei = matmul->input_value(1);
-                auto w_axis =
-                    std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0});
                 auto idx_true = std::make_shared<op::v0::Constant>(ov::element::i64,
                                                                    ov::Shape{1},
                                                                    std::vector<int64_t>{params.token_true_id});
                 auto idx_false = std::make_shared<op::v0::Constant>(ov::element::i64,
                                                                     ov::Shape{1},
                                                                     std::vector<int64_t>{params.token_false_id});
-                auto w_true = std::make_shared<op::v8::Gather>(wei, idx_true, w_axis);
-                auto w_false = std::make_shared<op::v8::Gather>(wei, idx_false, w_axis);
+                auto w_true = std::make_shared<op::v8::Gather>(wei, idx_true, zero);
+                auto w_false = std::make_shared<op::v8::Gather>(wei, idx_false, zero);
                 auto w_diff = std::make_shared<op::v1::Subtract>(w_true, w_false);
 
-                // Compute 1-row score logit [B, 1, 1] and apply Sigmoid(logit_yes - logit_no)
+                // Compute one score logit [B, 1] and apply Sigmoid(logit_yes - logit_no).
                 auto score_mm = std::make_shared<op::v0::MatMul>(last_hidden, w_diff, false, true);
-                auto squeeze_axes =
-                    std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, 2});
-                auto squeezed = std::make_shared<op::v0::Squeeze>(score_mm, squeeze_axes);
+                auto squeezed = std::make_shared<op::v0::Squeeze>(score_mm, one);
                 return std::make_shared<op::v0::Sigmoid>(squeezed);
             }
         }
 
-        auto last_token_slice = std::make_shared<op::v8::Slice>(node, start, stop, step, axis);
-
-        auto squeeze = std::make_shared<op::v0::Squeeze>(last_token_slice, axis);
+        auto last_logits = std::make_shared<op::v8::Gather>(node, last_token, one, 1);
 
         auto indices =
             std::make_shared<op::v0::Constant>(ov::element::i64,
                                                ov::Shape{2},
                                                std::vector<int64_t>{params.token_false_id, params.token_true_id});
-        auto gather_axis = std::make_shared<op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
-        auto gather = std::make_shared<op::v8::Gather>(squeeze, indices, gather_axis);
+        auto gather = std::make_shared<op::v8::Gather>(last_logits, indices, one);
 
         auto softmax = std::make_shared<op::v8::Softmax>(gather, 1);
 
-        auto last_token_slice_2 = std::make_shared<op::v8::Slice>(softmax, start, stop, step, axis);
-
-        auto squeeze_2 = std::make_shared<op::v0::Squeeze>(last_token_slice_2, axis);
-        return squeeze_2;
+        return std::make_shared<op::v8::Gather>(softmax, one, one);
     });
 
     return processor.build();
