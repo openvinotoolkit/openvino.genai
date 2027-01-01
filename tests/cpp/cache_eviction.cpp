@@ -1304,6 +1304,11 @@ const std::vector<CacheRotationCalculatorInputTestStruct> CACHE_ROTATION_CALCULA
             {16, 256, 32, 665.0},
             {0, 1, 2},
             2
+        },
+        {   // rotation delta of the last block equal to the LUT size
+            {8, 4, 4, 1337.0},
+            {0, 1, 2, 3},
+            5
         }
 };
 // clang-format on
@@ -1350,6 +1355,12 @@ const std::vector<CacheRotationCalculatorNumCoefficientsTestStruct> CACHE_ROTATI
                 {16, 1024, 32, 665.0},
                 {24, 25, 26, 27, 28},
                 30,
+                1
+        },
+        {   // rotation delta of the last block equal to the last LUT entry
+                {8, 4, 4, 1337.0},
+                {0, 1, 2},
+                4,
                 1
         }
 };
