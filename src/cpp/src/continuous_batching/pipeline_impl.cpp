@@ -1544,7 +1544,9 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_compute_cache_rotation
     m_current_step_rotated_block_indices_per_sequence.resize(m_num_decoder_layers);
     m_current_step_rotation_deltas.clear();
 
-    std::vector<size_t> num_blocks_to_rotate_for_each_layer(m_num_decoder_layers, 0);
+    // One rotation delta (in blocks) per rotated block, in the same order as the rotated block indices
+    std::vector<std::vector<int32_t>> rotation_deltas_for_each_layer(m_num_decoder_layers);
+    const size_t kv_block_size = m_scheduler->get_block_size(CacheType::KV_CACHE);
 
     for (const auto& seq_id_and_evicted_blocks : m_previous_evicted_block_logical_indices_per_sequence) {
         size_t seq_id = seq_id_and_evicted_blocks.first;
@@ -1569,23 +1571,32 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_compute_cache_rotation
 
                 m_current_step_rotated_block_indices_per_sequence[layer_idx][seq_id].push_back(
                     block_rotation_data.logical_block_idx);
-
-                size_t block_offset = num_blocks_to_rotate_for_each_layer[layer_idx];
-                auto rotation_deltas_tensor_data =
-                    m_rotation_deltas_stores[layer_idx].data<int32_t>() + block_offset;
-                const size_t kv_block_size = m_scheduler->get_block_size(CacheType::KV_CACHE);
-                for (size_t tok_idx = 0; tok_idx < kv_block_size; tok_idx++) {
-                   rotation_deltas_tensor_data[tok_idx] = block_rotation_data.rotation_delta / kv_block_size;
-                }
-                num_blocks_to_rotate_for_each_layer[layer_idx] += 1;
+                rotation_deltas_for_each_layer[layer_idx].push_back(
+                    static_cast<int32_t>(block_rotation_data.rotation_delta / kv_block_size));
             }
         }
     }
-    // Select the previously filled rotation coefficients from the store tensor
+
     for (size_t i = 0; i < m_num_decoder_layers; i++) {
+        const auto& rotation_deltas = rotation_deltas_for_each_layer[i];
+        const size_t num_blocks_to_rotate = rotation_deltas.size();
+
+        // The store is sized from the configured KV block count, which is 0 in dynamic cache mode
+        // and may be outgrown when the cache expands, so grow it on demand before filling.
+        size_t store_capacity = m_rotation_deltas_stores[i].get_shape()[0];
+        if (num_blocks_to_rotate > store_capacity) {
+            size_t new_capacity = std::max(num_blocks_to_rotate, 2 * store_capacity);
+            ov::Tensor store(ov::element::i32, ov::Shape{new_capacity, 1});
+            std::memset(store.data(), 0, store.get_byte_size());
+            m_rotation_deltas_stores[i] = store;
+        }
+
+        if (num_blocks_to_rotate > 0) {
+            std::copy(rotation_deltas.begin(), rotation_deltas.end(), m_rotation_deltas_stores[i].data<int32_t>());
+        }
         m_current_step_rotation_deltas.emplace_back(m_rotation_deltas_stores[i],
                                                     ov::Coordinate{0, 0},
-                                                    ov::Coordinate{num_blocks_to_rotate_for_each_layer[i], 1});
+                                                    ov::Coordinate{num_blocks_to_rotate, 1});
     }
 }
 

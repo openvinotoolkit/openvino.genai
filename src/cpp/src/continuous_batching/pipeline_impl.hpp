@@ -50,7 +50,7 @@ protected:
     // Vocabulary size of the "logits" output, 0 if it is dynamic.
     size_t m_vocab_size = 0;
 
-    // Pre-allocated per-layer storages for the per-token cache re-rotation deltas used in cache eviction case
+    // Per-layer storages for the per-block cache re-rotation deltas used in cache eviction case, grown on demand
     std::vector<ov::Tensor> m_rotation_deltas_stores;
 
     std::map<size_t, std::vector<std::set<size_t>>> m_previous_evicted_block_logical_indices_per_sequence;

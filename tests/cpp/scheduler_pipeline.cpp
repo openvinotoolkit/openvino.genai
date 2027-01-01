@@ -609,3 +609,92 @@ TEST_F(CBFailureBoundaryTest, FailedPipelineRejectsAdmissionWithOriginalFailure)
                           StreamerVariant{});
     });
 }
+
+class CBCacheRotationDataTest : public testing::Test, public ContinuousBatchingPipeline {
+protected:
+    static constexpr size_t BLOCK_SIZE = 4;
+
+    class PipelineTestInstance : public ContinuousBatchingPipeline::ContinuousBatchingImpl {
+    public:
+        // rotation_store_num_kv_blocks is the num_kv_blocks value that the rotation delta stores are sized from;
+        // it is 0 in dynamic cache mode, where the KV cache starts empty and grows on demand.
+        PipelineTestInstance(size_t pool_num_kv_blocks, size_t rotation_store_num_kv_blocks) {
+            SchedulerConfig scheduler_config;
+            scheduler_config.num_kv_blocks = pool_num_kv_blocks;
+            scheduler_config.max_num_batched_tokens = 32;
+            scheduler_config.max_num_seqs = 1;
+            m_scheduler =
+                std::make_shared<ContinuousBatchingScheduler>(init_cache_orchestrator(scheduler_config, BLOCK_SIZE, 1),
+                                                              scheduler_config);
+            m_sampler = std::make_shared<Sampler>();
+            m_num_decoder_layers = 1;
+
+            // Same sizing as _prepare_rotation_data_storage, without a compiled model: only the rotation delta
+            // stores and the rotation calculator are used when computing the rotation data.
+            m_rotation_deltas_stores.emplace_back(ov::element::i32, ov::Shape{rotation_store_num_kv_blocks, 1});
+            m_cache_rotation_calculator =
+                std::make_shared<CacheRotationCalculator>(BLOCK_SIZE,
+                                                          scheduler_config.max_num_batched_tokens / BLOCK_SIZE + 1,
+                                                          /* kv_head_size = */ 8);
+        }
+
+        ~PipelineTestInstance() override {
+            drop_requests();
+        }
+
+        ContinuousBatchingScheduler::Output schedule_prompt(uint64_t request_id, size_t prompt_length) {
+            ov::Tensor input_ids(ov::element::i64, ov::Shape{prompt_length});
+            std::fill_n(input_ids.data<int64_t>(), prompt_length, 1);
+            const auto request = std::make_shared<SequenceGroup>(request_id, input_ids, utils::get_greedy_config());
+            m_requests.push_back(request);
+            m_seq_id = request->get_sequences().front()->get_id();
+            return m_scheduler->schedule(m_requests);
+        }
+
+        // Simulates the previous step evicting the given logical blocks (in the single decoder layer)
+        void set_previous_step_evictions(const std::set<size_t>& evicted_blocks, size_t num_blocks_before_eviction) {
+            m_previous_evicted_block_logical_indices_per_sequence[m_seq_id] = {evicted_blocks};
+            m_previous_num_blocks_before_eviction_per_sequence[m_seq_id] = num_blocks_before_eviction;
+        }
+
+        std::vector<int32_t> compute_rotation_deltas(const ContinuousBatchingScheduler::Output& scheduler_output) {
+            _compute_cache_rotation_data(m_requests, scheduler_output);
+            EXPECT_EQ(m_current_step_rotation_deltas.size(), 1);
+            const ov::Tensor& deltas = m_current_step_rotation_deltas[0];
+            const size_t num_rotated_blocks = deltas.get_shape()[0];
+            EXPECT_EQ(deltas.get_shape(), (ov::Shape{num_rotated_blocks, 1}));
+            EXPECT_EQ(m_current_step_rotated_block_indices_per_sequence[0][m_seq_id].size(), num_rotated_blocks);
+            const int32_t* data = deltas.data<int32_t>();
+            return std::vector<int32_t>(data, data + num_rotated_blocks);
+        }
+
+    private:
+        uint64_t m_seq_id = 0;
+    };
+};
+
+// 20 prompt tokens occupy 5 blocks. Evicting blocks 0 and 2 shifts block 1 by one block and blocks 3, 4 by two blocks.
+const std::set<size_t> EVICTED_BLOCKS = {0, 2};
+const std::vector<int32_t> EXPECTED_ROTATION_DELTAS = {1, 2, 2};
+
+TEST_F(CBCacheRotationDataTest, FillsOneRotationDeltaPerBlockWhenKVCacheIsFull) {
+    // The rotation delta store has one row per KV block, so a fully occupied cache leaves no slack after it
+    PipelineTestInstance pipeline(/* pool_num_kv_blocks = */ 5, /* rotation_store_num_kv_blocks = */ 5);
+    const auto scheduler_output = pipeline.schedule_prompt(0, 20);
+    pipeline.set_previous_step_evictions(EVICTED_BLOCKS, 5);
+
+    EXPECT_EQ(pipeline.compute_rotation_deltas(scheduler_output), EXPECTED_ROTATION_DELTAS);
+}
+
+TEST_F(CBCacheRotationDataTest, GrowsRotationDeltaStoreInDynamicCacheMode) {
+    PipelineTestInstance pipeline(/* pool_num_kv_blocks = */ 8, /* rotation_store_num_kv_blocks = */ 0);
+    const auto scheduler_output = pipeline.schedule_prompt(0, 20);
+
+    // Only block 4 is shifted, by one block
+    pipeline.set_previous_step_evictions({3}, 5);
+    EXPECT_EQ(pipeline.compute_rotation_deltas(scheduler_output), (std::vector<int32_t>{1}));
+
+    // More blocks to rotate than the store has grown to so far
+    pipeline.set_previous_step_evictions(EVICTED_BLOCKS, 5);
+    EXPECT_EQ(pipeline.compute_rotation_deltas(scheduler_output), EXPECTED_ROTATION_DELTAS);
+}
