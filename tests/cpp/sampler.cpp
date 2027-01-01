@@ -8,6 +8,7 @@
 #include <future>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <vector>
 #include "sampling/sampler.hpp"
@@ -1214,6 +1215,66 @@ TEST(SamplerValidationMode, accepted_candidates_update_sequence_score) {
         sum += log_prob;
     }
     EXPECT_FLOAT_EQ(sequence->get_cumulative_log_prob(), sum);
+}
+
+// Beam search scores tokens on its own path. The penalty must cover the prompt and the tokens of the beam itself,
+// but not the tokens of the other beams. Whisper passes log probabilities instead of raw logits.
+TEST(SamplerRepetitionPenalty, penalizes_prompt_and_own_tokens_of_every_beam) {
+    constexpr size_t vocab_size = 8;
+    for (const size_t num_beam_groups : {1, 2}) {
+        for (const LogitsType logits_type : {LogitsType::RAW, LogitsType::LOG_PROBS}) {
+            SCOPED_TRACE(testing::Message() << "num_beam_groups " << num_beam_groups << ", log probabilities "
+                                            << (logits_type == LogitsType::LOG_PROBS));
+            GenerationConfig config;
+            config.max_new_tokens = 10;
+            config.num_beams = 2;
+            config.num_beam_groups = num_beam_groups;
+            config.diversity_penalty = num_beam_groups > 1 ? 0.5f : 0.0f;
+            config.num_return_sequences = 2;
+            config.repetition_penalty = 2.0f;
+            ASSERT_NO_THROW(config.validate());
+            // -1 is a placeholder of an image embedding, it must be skipped
+            std::vector<int64_t> input_vector{0, -1, 0};
+            ov::Tensor input_tensor(ov::element::i64, ov::Shape{1, input_vector.size()}, input_vector.data());
+            auto group = std::make_shared<SequenceGroup>(0, input_tensor, config);
+            group->set_logits_type(logits_type);
+            Sampler sampler;
+
+            auto sample = [&](std::vector<float> row, size_t num_tokens) {
+                if (logits_type == LogitsType::LOG_PROBS) {
+                    float sum = 0.0f;
+                    for (const float logit : row) {
+                        sum += std::exp(logit);
+                    }
+                    for (float& logit : row) {
+                        logit -= std::log(sum);
+                    }
+                }
+                group->schedule_tokens(num_tokens);
+                group->set_output_seq_len(1);
+                const size_t num_running_seqs = group->num_running_seqs();
+                std::vector<float> logits;
+                for (size_t beam = 0; beam < num_running_seqs; ++beam) {
+                    logits.insert(logits.end(), row.begin(), row.end());
+                }
+                sampler.sample(
+                    {group},
+                    ov::Tensor(ov::element::f32, ov::Shape{num_running_seqs, 1, vocab_size}, logits.data()));
+            };
+
+            // token 0 has the largest logit, but it is in the prompt, so the beams start with tokens 1 and 2
+            sample({5.f, 4.9f, 4.8f, 0, 0, 0, 0, 0}, input_vector.size());
+            ASSERT_EQ(group->num_running_seqs(), 2);
+            // each beam takes the token that only the other beam has generated
+            sample({0, 5.f, 4.9f, 0, 0, 0, 0, 0}, 1);
+
+            std::set<TokenIds> generated;
+            for (const auto& sequence : group->get_running_sequences()) {
+                generated.insert(sequence->get_generated_ids());
+            }
+            EXPECT_EQ(generated, (std::set<TokenIds>{{1, 2}, {2, 1}}));
+        }
+    }
 }
 
 // The parallel samples of a request share one logit processor. Each must still see the request's generated length,

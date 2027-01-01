@@ -259,6 +259,7 @@ else:
         {"max_new_tokens": 30, "num_beams": 2, "stop_criteria": StopCriteria.EARLY},
         {"max_new_tokens": 30, "num_beams": 2, "length_penalty": 1.0},
         {"max_new_tokens": 30, "num_beams": 2, "no_repeat_ngram_size": 2},
+        {"max_new_tokens": 30, "num_beams": 2, "repetition_penalty": 1.2},
         {"max_new_tokens": 30, "min_new_tokens": 15, "num_beams": 2, "num_return_sequences": 1},
         {
             "max_new_tokens": 30,
@@ -276,6 +277,7 @@ else:
         "single_group_stop_criteria_early",
         "single_group_lenght_penalty",
         "single_group_no_repeat_ngram_size",
+        "single_group_repetition_penalty",
         "single_group_min_new_tokens",
         "single_group_with_multiple_stop_strings_no_match",
         "echo_with_generation",

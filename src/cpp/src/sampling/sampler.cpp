@@ -373,9 +373,25 @@ void Sampler::GroupBeamSearcher::select_next_tokens(const ov::Tensor& logits,
                 }
             }
 
-            // apply n-gram
             std::vector<int64_t> full_text{m_sequence_group->get_prompt_ids()};
             full_text.insert(full_text.end(), beam.m_sequence->get_generated_ids().begin(), beam.m_sequence->get_generated_ids().end());
+
+            // apply repetition penalty once to every token of the prompt and of this beam
+            if (m_parameters.repetition_penalty != 1.0f) {
+                const std::unordered_set<int64_t> unique_tokens(full_text.begin(), full_text.end());
+                for (const int64_t token_id : unique_tokens) {
+                    // a negative id is a placeholder of an image embedding, not a token to penalize
+                    if (token_id < 0) {
+                        continue;
+                    }
+                    OPENVINO_ASSERT(token_id < tokens.size(), "input_ids token out of bounds");
+                    float& log_prob = tokens[token_id].m_log_prob;
+                    log_prob = log_prob >= 0 ? log_prob / m_parameters.repetition_penalty
+                                             : log_prob * m_parameters.repetition_penalty;
+                }
+            }
+
+            // apply n-gram
             if (full_text.size() > 1 && full_text.size() >= m_parameters.no_repeat_ngram_size) {
                 auto tail_start = full_text.end() - ptrdiff_t(m_parameters.no_repeat_ngram_size) + 1;
                 for (int64_t banned_token : kmp_search(full_text, {tail_start, full_text.end()})) {

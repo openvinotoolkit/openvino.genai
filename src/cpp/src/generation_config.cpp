@@ -347,15 +347,14 @@ void GenerationConfig::validate() const {
             "'top_logprobs' and 'logprob_token_ids' are not supported with assisting generation");
     }
 
-    // generic penalties, but not supported by beam search currently
+    OPENVINO_ASSERT(repetition_penalty > 0.0f, "'repetition_penalty' must be a strictly positive float, but got ", repetition_penalty);
+    // generic penalties, but not supported by beam search currently, except repetition_penalty
     if (!is_beam_search()) {
         OPENVINO_ASSERT(frequency_penalty >= -2.0f && frequency_penalty <= 2.0f, "'frequency_penalty' penalty must be within [-2.0; 2.0], but got ", frequency_penalty);
         OPENVINO_ASSERT(presence_penalty >= -2.0f && presence_penalty <= 2.0f, "'presence_penalty' penalty must be within [-2.0; 2.0], but got ", presence_penalty);
-        OPENVINO_ASSERT(repetition_penalty > 0.0f, "'repetition_penalty' must be a strictly positive float, but got ", repetition_penalty);
     } else {
         OPENVINO_ASSERT(frequency_penalty == 0.0f, "'frequency_penalty' is not currently supported by beam search and should be 0.0f, but got ", frequency_penalty);
         OPENVINO_ASSERT(presence_penalty == 0.0f, "'presence_penalty' is not currently supported by beam search and should be 0.0f, but got ", presence_penalty);
-        OPENVINO_ASSERT(repetition_penalty == 1.0f, "'repetition_penalty' is not currently supported by beam search and should be 1.0f, but got ", repetition_penalty);
     }
 
     // beam search penalties: NaN or inf would otherwise turn beam scores into NaN

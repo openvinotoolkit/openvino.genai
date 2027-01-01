@@ -61,6 +61,7 @@ configs = [
     dict(max_new_tokens=1, num_beams=4, num_beam_groups=2, diversity_penalty=1.0),
     dict(max_new_tokens=1, num_beams=4, length_penalty=1.0),
     dict(max_new_tokens=1, num_beams=4, no_repeat_ngram_size=2),
+    dict(max_new_tokens=1, num_beams=4, repetition_penalty=1.05),
     # parameters requiring beam search are ignored when num_beams == 1
     dict(max_new_tokens=1, num_beam_groups=2), # requiring beam search
     dict(max_new_tokens=1, diversity_penalty=1.0), # requiring beam search
@@ -128,7 +129,7 @@ invalid_configs = [
     ),  # 'diversity_penalty' is used only for grouped beam search
     dict(max_new_tokens=1, num_beams=2, frequency_penalty=1.0),  # 'frequency_penalty' is not supported by beam search
     dict(max_new_tokens=1, num_beams=2, presence_penalty=1.0),  # 'presence_penalty' is not supported by beam search
-    dict(max_new_tokens=1, num_beams=2, repetition_penalty=0.0),  # 'repetition_penalty' is not supported by beam search
+    dict(max_new_tokens=1, num_beams=2, repetition_penalty=0.0),  # 'repetition_penalty' must be positive
     dict(max_new_tokens=1, num_beams=2, length_penalty=float("nan")),  # 'length_penalty' must be finite
     dict(max_new_tokens=1, num_beams=2, length_penalty=float("inf")),  # 'length_penalty' must be finite
     dict(
