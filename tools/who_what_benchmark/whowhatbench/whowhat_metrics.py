@@ -158,18 +158,37 @@ def evaluate_divergency(tokenizer, data_gold, data_prediction):
                     matched = b_indexes[b : b + size + 1]
                     print(matched)
                     print(tokenizer.decode(matched))
+<<<<<<< HEAD
     metric_per_question = {
         "FDT": fdt_list,
         "SDT": sdt_list,
         "FDT norm": np.array(fdt_norms),
+=======
+    fdt_max = np.average(fdt_max)
+    fdt_avg = np.average(fdt_list)
+    if fdt_max == 0:
+        fdt_norm_per_question = np.zeros_like(fdt_list, dtype=float)
+        fdt_norm = np.float64(0.0)
+    else:
+        fdt_norm_per_question = np.array(fdt_list) / fdt_max
+        fdt_norm = fdt_avg / fdt_max
+
+    metric_per_question = {
+        "FDT": fdt_list,
+        "SDT": sdt_list,
+        "FDT norm": fdt_norm_per_question,
+>>>>>>> 661c09d0 ([wwb] Avoid zero division in FDT norm when reference answers are empty)
         "SDT norm": sdtn_list,
     }
 
-    fdt_avg = np.average(fdt_list)
     metric_dict = {
         "FDT": fdt_avg,
         "SDT": np.average(sdt_list),
+<<<<<<< HEAD
         "FDT norm": np.average(fdt_norms),
+=======
+        "FDT norm": fdt_norm,
+>>>>>>> 661c09d0 ([wwb] Avoid zero division in FDT norm when reference answers are empty)
         "SDT norm": np.average(sdtn_list),
     }
 
