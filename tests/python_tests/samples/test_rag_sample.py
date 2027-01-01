@@ -23,6 +23,10 @@ class TestTextEmbeddingPipeline:
         py_command = [sys.executable, py_script, convert_model, "Document 1", "Document 2"]
         py_result = run_sample(py_command)
 
+        # The sample must print a score for every document, so empty output can't pass the comparisons below
+        assert "Document 0 (score: " in py_result.stdout, "Python sample should print a score for Document 0"
+        assert "Document 1 (score: " in py_result.stdout, "Python sample should print a score for Document 1"
+
         # Compare results
         assert py_result.stdout == cpp_result.stdout, "Python and C++ results should match"
 

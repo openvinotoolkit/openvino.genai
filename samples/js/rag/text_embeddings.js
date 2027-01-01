@@ -24,10 +24,23 @@ async function main() {
 
     const device = 'CPU'; // GPU can be used as well
     const config = {
-        'pooling_type': PoolingType.MEAN
+        // BAAI/bge-small-en-v1.5 from the README uses CLS pooling. Use MEAN for models trained with mean pooling.
+        'pooling_type': PoolingType.CLS
     };
 
     const pipeline = await TextEmbeddingPipeline(modelPath, device, config);
 
-    await pipeline.embedDocuments(texts);
+    const documentsEmbeddings = await pipeline.embedDocuments(texts);
+    const query = 'What is the capital of France?';
+    const queryEmbedding = await pipeline.embedQuery(query);
+
+    // Embeddings are L2-normalized by default, so the dot product is the cosine similarity
+    console.log(`Similarity to the query: ${query}`);
+    documentsEmbeddings.forEach((documentEmbedding, index) => {
+        let similarity = 0;
+        for (let i = 0; i < queryEmbedding.length; i++) {
+            similarity += queryEmbedding[i] * documentEmbedding[i];
+        }
+        console.log(`Document ${index} (score: ${similarity.toFixed(4)}): ${texts[index]}`);
+    });
 }
