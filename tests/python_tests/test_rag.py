@@ -1336,3 +1336,21 @@ def test_qwen3_rerank_documents(llm_model: OVConvertedModelSchema, query, task, 
     )
 
     assert_rerank_results(opt_result, genai_result, score_diff_max=1e-5)
+
+
+@pytest.mark.parametrize("llm_model", [QWEN3_RERANK], indirect=True)
+@pytest.mark.parametrize("padding_side", ["left", "right"])
+def test_qwen3_rerank_batch_matches_individual_documents(llm_model, padding_side):
+    query = qwen3_reranker_format_queries("Which planet is known as the Red Planet?")
+    documents = [
+        "Mars.",
+        "Jupiter is the largest planet in the solar system and is known for its Great Red Spot.",
+        "Venus is the second planet from the Sun.",
+    ]
+    documents = [qwen3_reranker_format_document(text) for text in documents]
+    config = TextRerankPipeline.Config(top_n=len(documents), padding_side=padding_side)
+    pipeline = TextRerankPipeline(llm_model.models_path, "CPU", config, INFERENCE_PRECISION_HINT="f32")
+
+    individual = [(i, pipeline.rerank(query, [doc])[0][1]) for i, doc in enumerate(documents)]
+    individual.sort(key=lambda result: result[1], reverse=True)
+    assert_rerank_results(individual, pipeline.rerank(query, documents), score_diff_max=1e-3)
