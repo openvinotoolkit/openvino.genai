@@ -717,7 +717,7 @@ public:
     bool include_stop_str_in_output = false;
     std::set<int64_t> stop_token_ids;
 
-    // penalties (not used in beam search)
+    // penalties (presence_penalty and frequency_penalty are not supported by beam search)
     float repetition_penalty = 1.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
