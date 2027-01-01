@@ -275,9 +275,13 @@ class TextAgentEvaluator(BaseEvaluator):
 
         if hasattr(tokenizer, "get_chat_template"):
             try:
-                return tokenizer.get_chat_template()
+                template = tokenizer.get_chat_template()
+                if template is not None:
+                    return template
             except Exception:
-                return getattr(tokenizer, "chat_template", None)
+                pass
+
+        return getattr(tokenizer, "chat_template", None)
 
     def _load_chat_template(self, model, tokenizer):
         chat_template_source = self._get_chat_template_for_model(model, tokenizer)
