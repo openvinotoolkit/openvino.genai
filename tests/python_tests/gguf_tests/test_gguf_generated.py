@@ -353,17 +353,13 @@ def test_generated_gguf_recurrent_chat_cancel(generated_model, numeric_tokenizer
     pipeline = genai.LLMPipeline(model, numeric_tokenizer, "CPU", **config)
     inputs = lambda ids: ov.Tensor(np.array([ids], dtype=np.int64))
     prompt = references[0]["input_ids"]
-    pipeline.start_chat()
-    try:
-        first = pipeline.generate(inputs(prompt), generation_config()).tokens[0]
-        pipeline.generate(
-            inputs([4, 5]),
-            generation_config(),
-            streamer=lambda text: genai.StreamingStatus.CANCEL,
-        )
-        actual = pipeline.generate(inputs([6, 7]), generation_config()).tokens
-    finally:
-        pipeline.finish_chat()
+    first = pipeline.generate(inputs(prompt), generation_config()).tokens[0]
+    pipeline.generate(
+        inputs(prompt + first + [4, 5]),
+        generation_config(),
+        streamer=lambda text: genai.StreamingStatus.CANCEL,
+    )
+    actual = pipeline.generate(inputs(prompt + first + [6, 7]), generation_config()).tokens
 
     reference = genai.LLMPipeline(model, numeric_tokenizer, "CPU", **config)
     expected = reference.generate(inputs(prompt + first + [6, 7]), generation_config()).tokens

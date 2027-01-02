@@ -139,29 +139,18 @@ DecodedResults StatefulLLMPipeline::generate(
     ov::genai::TokenizedInputs tokenized_input;
     auto tokenization_start_time = start_time;
     std::optional<float> chat_template_duration_us;
-    if (m_is_chat_conversation) {
-        m_history.push_back({{"role", "user"}, {"content", prompt}});
+    if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
+        ChatHistory history({{{"role", "user"}, {"content", prompt}}});
         constexpr bool add_generation_prompt = true;
         const auto template_start_time = std::chrono::steady_clock::now();
-        prompt = m_tokenizer.apply_chat_template(m_history, add_generation_prompt);
+        auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
         chat_template_duration_us = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - template_start_time);
         tokenization_start_time = std::chrono::steady_clock::now();
-        // for chat ov::genai::add_special_tokens(false) is aligned with stateful pipeline and HF
-        tokenized_input = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(false));
+        tokenized_input = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false));
     } else {
-        if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
-            ChatHistory history({{{"role", "user"}, {"content", prompt}}});
-            constexpr bool add_generation_prompt = true;
-            const auto template_start_time = std::chrono::steady_clock::now();
-            auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
-            chat_template_duration_us = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - template_start_time);
-            tokenization_start_time = std::chrono::steady_clock::now();
-            tokenized_input = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false));
-        } else {
-            // in case when chat_template was not found in tokenizer_config.json or set
-            tokenization_start_time = std::chrono::steady_clock::now();
-            tokenized_input = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(true));
-        }
+        // in case when chat_template was not found in tokenizer_config.json or set
+        tokenization_start_time = std::chrono::steady_clock::now();
+        tokenized_input = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(true));
     }
 
     auto encode_stop_time =  std::chrono::steady_clock::now();
@@ -173,15 +162,6 @@ DecodedResults StatefulLLMPipeline::generate(
     decoded_results.scores = encoded_results.scores;
     decoded_results.finish_reasons = encoded_results.finish_reasons;
     auto decode_stop_time =  std::chrono::steady_clock::now();
-
-    if (m_is_chat_conversation) {
-        auto answer = decoded_results.texts[0];
-        if (m_chat_generation_finish_status == GenerationStatus::CANCEL)
-            // If chat generation process was cancelled by user, let's rollback to previous state of history
-            m_history.pop_back();
-        else
-            m_history.push_back({{"role", "assistant"}, {"content", answer}});
-    }
 
     // Update perf metrics
     decoded_results.perf_metrics = encoded_results.perf_metrics;
@@ -393,7 +373,6 @@ EncodedResults StatefulLLMPipeline::generate(
     if (results.finish_reasons[0] == GenerationFinishReason::NONE && sequence_group->handle_stopped()) {
         results.finish_reasons[0] = sequence_group->get_generation_stream()->get_finish_reason();
     }
-    m_chat_generation_finish_status = sequence_group->get_generation_stream()->get_status();
     m_sampler.clear_request_info(sequence_group->get_request_id());
 
     auto stop_time = std::chrono::steady_clock::now();
@@ -407,18 +386,6 @@ EncodedResults StatefulLLMPipeline::generate(
     metrics.evaluate_statistics(start_time);
     return results;
 }
-
-void StatefulLLMPipeline::start_chat(const std::string& system_message) {
-    if (!system_message.empty()) {
-        m_history.push_back({{"role", "system"}, {"content", system_message}});
-    }
-    m_is_chat_conversation = true;
-};
-
-void StatefulLLMPipeline::finish_chat() {
-    m_is_chat_conversation = false;
-    m_history.clear();
-};
 
 StatefulLLMPipeline::~StatefulLLMPipeline() {
     m_request.get_compiled_model().release_memory();

@@ -124,10 +124,11 @@ DecodedResults StatefulLLMPipeline::get_decoded_results(
     StreamerVariant streamer,
     std::chrono::steady_clock::time_point start_time,
     std::chrono::steady_clock::time_point tokenization_start_time,
-    std::optional<float> chat_template_duration_us
+    std::optional<float> chat_template_duration_us,
+    const bool continue_history
 ) {
     auto encode_stop_time =  std::chrono::steady_clock::now();
-    auto encoded_results = generate(encoded_input, generation_config, streamer);
+    auto encoded_results = generate_tokens(encoded_input, generation_config, streamer, continue_history);
 
     auto decode_start_time =  std::chrono::steady_clock::now();
     DecodedResults decoded_results;
@@ -158,14 +159,8 @@ DecodedResults StatefulLLMPipeline::get_decoded_results(
 DecodedResults StatefulLLMPipeline::generate(
     StringInputs inputs,
     OptionalGenerationConfig generation_config,
-    StreamerVariant streamer) {
-    if (is_chat_conversation && m_chat_input_type == ov::genai::utils::GenerationChatInputsType::UNDEF)
-        m_chat_input_type = ov::genai::utils::GenerationChatInputsType::STRING;
-
-    if (is_chat_conversation)
-        OPENVINO_ASSERT(m_chat_input_type == ov::genai::utils::GenerationChatInputsType::STRING,
-                        "Chat doesn't support switching between input types. Please, continue using StringInputs or restart the chat.");
-
+    StreamerVariant streamer
+) {
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = resolve_generation_config(generation_config);
@@ -176,23 +171,7 @@ DecodedResults StatefulLLMPipeline::generate(
     std::optional<float> chat_template_duration_us;
 
     if (auto input_vector = std::get_if<std::vector<std::string>>(&inputs)) {
-        if (is_chat_conversation) {
-            OPENVINO_ASSERT(input_vector->size() == 1, "Can't chat with multiple prompts");
-            m_history.push_back({{"role", "user"}, {"content", (*input_vector)[0]}});
-            constexpr bool add_generation_prompt = true;
-            const auto template_start_time = std::chrono::steady_clock::now();
-            auto new_templated_chat_history = m_tokenizer.apply_chat_template(m_history, add_generation_prompt);
-            chat_template_duration_us = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - template_start_time);
-            tokenization_start_time = std::chrono::steady_clock::now();
-            auto new_chat_tokens = m_tokenizer.encode(new_templated_chat_history, ov::genai::add_special_tokens(false));
-
-            if (m_use_full_chat_history) {
-                encoded_input = new_chat_tokens;
-            } else {
-                ov::genai::align_cache_and_history(new_chat_tokens.input_ids, m_cache_state);
-                encoded_input = get_chat_encoded_input(new_chat_tokens.input_ids, m_cache_state);
-            }
-        } else if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
+        if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
             std::vector<std::string> templated_input_vector;
             for (auto& input : *input_vector) {
                 ChatHistory history({{{"role", "user"}, {"content", input}}});
@@ -212,62 +191,30 @@ DecodedResults StatefulLLMPipeline::generate(
     } else if (auto input_prompt = std::get_if<std::string>(&inputs)) {
         std::string& prompt = *input_prompt;
 
-        if (is_chat_conversation) {
-            m_history.push_back({{"role", "user"}, {"content", prompt}});
+        if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
+            ChatHistory history({{{"role", "user"}, {"content", prompt}}});
             constexpr bool add_generation_prompt = true;
             const auto template_start_time = std::chrono::steady_clock::now();
-            auto new_templated_chat_history = m_tokenizer.apply_chat_template(m_history, add_generation_prompt);
+            auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
             chat_template_duration_us = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - template_start_time);
             tokenization_start_time = std::chrono::steady_clock::now();
-            // Do not add special tokens in chat scenario to be aligned with HF.
-            auto new_chat_tokens = m_tokenizer.encode(new_templated_chat_history, ov::genai::add_special_tokens(false));
-
-            if (m_use_full_chat_history) {
-                encoded_input = new_chat_tokens;
-            } else {
-                ov::genai::align_cache_and_history(new_chat_tokens.input_ids, m_cache_state);
-                encoded_input = get_chat_encoded_input(new_chat_tokens.input_ids, m_cache_state);
-            }
-            // TODO: Forbid LoRA config change if we are in the chat mode, because it requires regenerating the history with LoRA applied
+            encoded_input = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false));
         } else {
-            if (config.apply_chat_template && !m_tokenizer.get_chat_template().empty()) {
-                ChatHistory history({{{"role", "user"}, {"content", prompt}}});
-                constexpr bool add_generation_prompt = true;
-                const auto template_start_time = std::chrono::steady_clock::now();
-                auto templated_prompt = m_tokenizer.apply_chat_template(history, add_generation_prompt);
-                chat_template_duration_us = PerfMetrics::get_microsec(std::chrono::steady_clock::now() - template_start_time);
-                tokenization_start_time = std::chrono::steady_clock::now();
-                encoded_input = m_tokenizer.encode(templated_prompt, ov::genai::add_special_tokens(false));
-            } else {
-                // in case when chat_template was not found in tokenizer_config.json or set
-                tokenization_start_time = std::chrono::steady_clock::now();
-                encoded_input = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(true));
-            }
+            // in case when chat_template was not found in tokenizer_config.json or set
+            tokenization_start_time = std::chrono::steady_clock::now();
+            encoded_input = m_tokenizer.encode(prompt, ov::genai::add_special_tokens(true));
         }
     }
 
-    DecodedResults decoded_results = get_decoded_results(
+    return get_decoded_results(
         encoded_input,
         config,
         streamer,
         start_time,
         tokenization_start_time,
-        chat_template_duration_us
+        chat_template_duration_us,
+        false
     );
-
-    if (is_chat_conversation) {
-        if (m_chat_generation_finish_status == ov::genai::GenerationStatus::CANCEL) {
-            // If chat generation process was cancelled by user, let's rollback to previous state of history
-            m_history.pop_back();
-        } else {
-            // Tail of chat template is missing in KV cache.
-            // Find the tail to concatenate it with the next input prompt.
-            auto answer = decoded_results.texts[0];
-            m_history.push_back({{"role", "assistant"}, {"content", std::move(answer)}});
-        }
-    }
-
-    return decoded_results;
 }
 
 DecodedResults StatefulLLMPipeline::generate(
@@ -275,15 +222,6 @@ DecodedResults StatefulLLMPipeline::generate(
     OptionalGenerationConfig generation_config,
     StreamerVariant streamer
 ) {
-    is_chat_conversation = true;
-
-    if (is_chat_conversation && m_chat_input_type == ov::genai::utils::GenerationChatInputsType::UNDEF)
-        m_chat_input_type = ov::genai::utils::GenerationChatInputsType::CHAT_HISTORY;
-
-    if (is_chat_conversation)
-        OPENVINO_ASSERT(m_chat_input_type == ov::genai::utils::GenerationChatInputsType::CHAT_HISTORY,
-                        "Chat doesn't support switching between input types. Please, continue using ChatHistory or restart the chat.");
-
     auto start_time = std::chrono::steady_clock::now();
 
     GenerationConfig config = resolve_generation_config(generation_config);
@@ -293,7 +231,8 @@ DecodedResults StatefulLLMPipeline::generate(
     OPENVINO_ASSERT(!m_tokenizer.get_chat_template().empty(), "Chat template must not be empty when using ChatHistory in generate method.");
     OPENVINO_ASSERT(!history.empty(), "Chat history must not be empty when using ChatHistory in generate method.");
 
-    bool is_history_continuation = history.size() > m_history.size();
+    // An empty m_history means the KV cache holds no conversation, for example after a string or token generate().
+    bool is_history_continuation = !m_history.empty() && history.size() > m_history.size();
     if (is_history_continuation) {
         for (size_t i = 0; i < m_history.size(); ++i) {
             if (history[i] != m_history[i]) {
@@ -304,9 +243,7 @@ DecodedResults StatefulLLMPipeline::generate(
     }
 
     if (!is_history_continuation) {
-        reset_state();
-        m_model_runner.get_tensor("attention_mask").set_shape({1, 0});
-        m_cache_state.reset_state();
+        drop_cached_history();
     }
 
     m_history = history;
@@ -330,26 +267,27 @@ DecodedResults StatefulLLMPipeline::generate(
         streamer,
         start_time,
         tokenization_start_time,
-        PerfMetrics::get_microsec(tokenization_start_time - template_start_time)
+        PerfMetrics::get_microsec(tokenization_start_time - template_start_time),
+        true
     );
 }
 
 EncodedResults StatefulLLMPipeline::generate(
     const EncodedInputs& inputs,
     OptionalGenerationConfig generation_config,
-    StreamerVariant streamer) {
-    if (is_chat_conversation && m_chat_input_type == ov::genai::utils::GenerationChatInputsType::UNDEF)
-        m_chat_input_type = ov::genai::utils::GenerationChatInputsType::ENCODED_INPUTS;
+    StreamerVariant streamer
+) {
+    return generate_tokens(inputs, generation_config, streamer, false);
+}
 
-    if (is_chat_conversation)
-        // if chat was run in StringInputs mode, but it was called EncodedInputs generate, last m_history entry will be with assistant role
-        OPENVINO_ASSERT(m_chat_input_type == ov::genai::utils::GenerationChatInputsType::ENCODED_INPUTS || m_history.last()["role"] == "user",
-                        "Chat doesn't support switching between input types. Please, continue using StringInputs or restart the chat.");
-
-    if (!is_chat_conversation) {
-        reset_state();
-        m_model_runner.get_tensor("attention_mask").set_shape({1, 0});
-        m_cache_state.reset_state();
+EncodedResults StatefulLLMPipeline::generate_tokens(
+    const EncodedInputs& inputs,
+    OptionalGenerationConfig generation_config,
+    StreamerVariant streamer,
+    const bool continue_history
+) {
+    if (!continue_history) {
+        drop_cached_history();
     }
 
     auto start_time = std::chrono::steady_clock::now();
@@ -385,23 +323,8 @@ EncodedResults StatefulLLMPipeline::generate(
         data->attention_mask.copy_to(attention_mask);
     }
 
-    if (is_chat_conversation && m_chat_input_type == ov::genai::utils::GenerationChatInputsType::ENCODED_INPUTS)
-        std::copy(input_ids.data<int64_t>(), input_ids.data<int64_t>() + input_ids.get_size(), std::back_inserter(m_tokenized_chat_history));
-
-    size_t real_input_ids_size = input_ids.get_shape().at(1);
-
-    if (is_chat_conversation && m_use_full_chat_history)
+    if (continue_history && m_use_full_chat_history)
         m_cache_state.reset_state();
-
-    // Tail of previous output in chat mode is missing in KV cache.
-    if (is_chat_conversation && m_chat_input_type == ov::genai::utils::GenerationChatInputsType::ENCODED_INPUTS) {
-        ov::Tensor new_chat_tokens = ov::Tensor{ov::element::i64, {1, m_tokenized_chat_history.size()}, m_tokenized_chat_history.data()};
-        ov::genai::align_cache_and_history(new_chat_tokens, m_cache_state);
-
-        auto encoded_input = get_chat_encoded_input(new_chat_tokens, m_cache_state);
-        input_ids = encoded_input.input_ids;
-        attention_mask = encoded_input.attention_mask;
-    }
 
     GenerationConfig config = resolve_generation_config(generation_config);
 
@@ -430,7 +353,7 @@ EncodedResults StatefulLLMPipeline::generate(
                     "(input_ids, attention_mask, position_ids, beam_idx) "
                     "but you have '" + std::to_string(num_inputs) + "' inputs");
 
-    if (is_chat_conversation) {
+    if (continue_history) {
         if (m_use_full_chat_history)
             reset_state();
         else
@@ -439,7 +362,7 @@ EncodedResults StatefulLLMPipeline::generate(
 
     size_t cache_len = 0;
     ov::Tensor concatenated_attention_mask;
-    if (is_chat_conversation && !m_cache_state.get_state().empty() && !m_use_full_chat_history) {
+    if (continue_history && !m_cache_state.get_state().empty() && !m_use_full_chat_history) {
         OPENVINO_ASSERT(batch_size == 1, "continuation of generation is possible only for batch 1");
         // If history is saved in KV cache, concatenate new attention_mask with the already existing.
         // Between subsequent runs attention_mask should not be modified.
@@ -477,7 +400,7 @@ EncodedResults StatefulLLMPipeline::generate(
 
     for (size_t request_id = 0; request_id < batch_size; request_id++) {
         SequenceGroup::Ptr sequence_group;
-        if (is_chat_conversation) {
+        if (continue_history) {
             std::vector<int64_t>& state = m_cache_state.get_state();
             std::vector<int64_t> tokenized_chat_hist;
             tokenized_chat_hist.reserve(state.size() + input_ids.get_size());
@@ -518,18 +441,9 @@ EncodedResults StatefulLLMPipeline::generate(
         max_kv_cache_size
     );
     ov::genai::EncodedResults& result = finish_info.results;
-    m_chat_generation_finish_status = finish_info.streaming_finish_status;
 
-    if (is_chat_conversation) {
+    if (continue_history) {
         m_cache_state.num_tokens_to_trim = 0;
-
-        if (m_chat_input_type == ov::genai::utils::GenerationChatInputsType::ENCODED_INPUTS) {
-            if (m_chat_generation_finish_status == ov::genai::GenerationStatus::CANCEL) {
-                m_tokenized_chat_history.resize(m_tokenized_chat_history.size() - real_input_ids_size);
-            } else {
-                std::copy(result.tokens[0].begin(), result.tokens[0].end(), std::back_inserter(m_tokenized_chat_history));
-            }
-        }
         if (config.is_beam_search()) {
             m_cache_state.num_tokens_to_trim = m_model_runner.get_tensor("attention_mask").get_shape()[1] - prev_attn_mask_size;
         }
@@ -546,16 +460,6 @@ EncodedResults StatefulLLMPipeline::generate(
     return result;
 }
 
-void StatefulLLMPipeline::start_chat(const std::string& system_message) {
-    finish_chat();
-    is_chat_conversation = true;
-
-    if (system_message.empty())
-        return;
-
-    m_history.push_back({{"role", "system"}, {"content", system_message}});
-}
-
 void StatefulLLMPipeline::reset_state() {
     if(m_adapter_controller) {
         for(auto& state: m_model_runner.query_state()) {
@@ -568,17 +472,11 @@ void StatefulLLMPipeline::reset_state() {
     }
 }
 
-void StatefulLLMPipeline::finish_chat() {
-    is_chat_conversation = false;
-    m_chat_input_type = ov::genai::utils::GenerationChatInputsType::UNDEF;
-    bool have_state = 0 != m_model_runner.get_tensor("attention_mask").get_size();
-    if (!m_cache_state.get_state().empty() || have_state) {
-        reset_state();
-        m_model_runner.get_tensor("attention_mask").set_shape({1, 0});
-        m_history.clear();
-        m_tokenized_chat_history.clear();
-        m_cache_state.reset_state();
-    }
+void StatefulLLMPipeline::drop_cached_history() {
+    reset_state();
+    m_model_runner.get_tensor("attention_mask").set_shape({1, 0});
+    m_history.clear();
+    m_cache_state.reset_state();
 }
 
 StatefulLLMPipeline::~StatefulLLMPipeline() {

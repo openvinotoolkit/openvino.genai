@@ -104,7 +104,7 @@ public:
 
     void update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status) override;
 
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
     void finish_chat() override;
 

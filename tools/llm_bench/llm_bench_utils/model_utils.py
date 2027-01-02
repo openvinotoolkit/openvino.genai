@@ -43,7 +43,7 @@ def get_param_from_file(args, input_key):
     if args['prompt_file'] is None:
         if not isinstance(input_key, (list, tuple)):
             if args[input_key] is None:
-                if args["use_case"].task in ["text_gen", "text_gen_chat", "text_embed", "text2speech"]:
+                if args["use_case"].task in ["text_gen", "text_gen_chat", "text_embed", "text_to_speech"]:
                     data_list.append("What is OpenVINO?")
                 elif args["use_case"].task in ["text_rerank"]:
                     data_list.append("What are the main features of Intel Core Ultra processors?")
@@ -160,7 +160,8 @@ def resolve_model_dir(model_path: str | Path) -> Path:
     # Accepts a model dir or a path to an OpenVINO .xml; returns the dir holding the model.
     p = Path(model_path)
     if p.name.endswith("xml"):
-        return p.parents[2]
+        # The IR file sits in the model directory (openvino_model.xml next to config.json).
+        return p.parent
     return p
 
 

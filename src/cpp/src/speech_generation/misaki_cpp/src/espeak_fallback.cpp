@@ -348,12 +348,7 @@ std::optional<std::string> raw_espeak_phonemize(EspeakApi &api,
     raw += chunk;
   }
 
-  raw = trim(raw);
-  if (raw.empty()) {
-    return std::nullopt;
-  }
-
-  return raw;
+  return trim(raw);
 }
 
 std::string normalize_espeak_generic_to_misaki(std::string ps, const std::string &version) {
@@ -481,24 +476,19 @@ std::optional<std::string> phonemize_generic_with_espeak_api(EspeakApi &api,
     return candidates;
   };
 
-  auto is_preserved_punctuation = [](char c) {
-    switch (c) {
-    case '.':
-    case ',':
-    case '!':
-    case '?':
-    case ':':
-    case ';':
-    case '(':
-    case ')':
-    case '[':
-    case ']':
-    case '{':
-    case '}':
-      return true;
-    default:
-      return false;
+  // Same marks as Python misaki (« » become “ ” below). Some take several bytes in UTF-8, so match whole strings.
+  static const std::vector<std::string> kPreservedPunctuation = {
+      ".", ",", "!", "?", ":", ";", "(", ")", "[", "]", "{", "}", "\"",
+      as_utf8(u8"“"), as_utf8(u8"”"), as_utf8(u8"—"), as_utf8(u8"…"), as_utf8(u8"¿"), as_utf8(u8"¡"),
+  };
+
+  auto preserved_punctuation_size = [](const std::string& value, std::size_t pos) -> std::size_t {
+    for (const auto& mark : kPreservedPunctuation) {
+      if (value.compare(pos, mark.size(), mark) == 0) {
+        return mark.size();
+      }
     }
+    return 0;
   };
 
   auto count_leading_spaces = [](const std::string& value) {
@@ -549,28 +539,33 @@ std::optional<std::string> phonemize_generic_with_espeak_api(EspeakApi &api,
     }
 
     const auto normalized = normalize_espeak_generic_to_misaki(*raw, version);
-    if (normalized.empty()) {
-      return false;
+    // A piece with nothing to speak (e.g. a lone quote) is not an error. Like Python misaki, drop the space before it.
+    if (!normalized.empty()) {
+      out.append(leading_spaces, ' ');
     }
-
-    out.append(leading_spaces, ' ');
     out += normalized;
     out.append(trailing_spaces, ' ');
 
     return true;
   };
 
+  replace_all(text, as_utf8(u8"«"), as_utf8(u8"“"));
+  replace_all(text, as_utf8(u8"»"), as_utf8(u8"”"));
+
   std::string current;
-  for (char c : text) {
-    if (is_preserved_punctuation(c)) {
-      if (!process_text_chunk(current)) {
-        return std::nullopt;
-      }
-      current.clear();
-      out.push_back(c);
+  for (std::size_t i = 0; i < text.size();) {
+    const std::size_t mark_size = preserved_punctuation_size(text, i);
+    if (mark_size == 0) {
+      current.push_back(text[i]);
+      ++i;
       continue;
     }
-    current.push_back(c);
+    if (!process_text_chunk(current)) {
+      return std::nullopt;
+    }
+    current.clear();
+    out.append(text, i, mark_size);
+    i += mark_size;
   }
 
   if (!process_text_chunk(current)) {

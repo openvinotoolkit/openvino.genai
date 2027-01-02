@@ -62,14 +62,11 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedder::IInputsEmbedder::g
     return get_position_ids(inputs_embeds_size, history_size);
 }
 
-void InputsEmbedder::IInputsEmbedder::start_chat(const std::string& system_message) {
+void InputsEmbedder::IInputsEmbedder::start_chat() {
     m_is_chat_conversation = true;
     m_cached_text_embeds = ov::Tensor();
     if (!m_cache_state.get_state().empty()) {
         m_cache_state.reset_state();
-    }
-    if (system_message.empty()) {
-        return;
     }
 }
 
@@ -536,8 +533,8 @@ Tokenizer InputsEmbedder::get_tokenizer() const {
     return m_impl->get_tokenizer();
 }
 
-void InputsEmbedder::start_chat(const std::string& system_message) {
-    m_impl->start_chat(system_message);
+void InputsEmbedder::start_chat() {
+    m_impl->start_chat();
 }
 
 void InputsEmbedder::update_chat_history(const std::string& decoded_results, const ov::genai::GenerationStatus generation_finish_status) {

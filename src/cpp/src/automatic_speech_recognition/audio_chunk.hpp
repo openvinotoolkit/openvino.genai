@@ -15,6 +15,8 @@ constexpr size_t MAX_ASR_INPUT_SECONDS = 1200;
 // Half-width of the window around a nominal cut searched for the lowest-energy chunk boundary.
 // A chunk may exceed its nominal maximum duration by up to this value.
 constexpr size_t CHUNK_BOUNDARY_SEARCH_SECONDS = 5;
+// Shorter chunks are zero-padded to this duration before inference.
+constexpr float MIN_ASR_INPUT_SECONDS = 0.5f;
 
 struct AudioChunk {
     /**

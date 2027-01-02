@@ -59,8 +59,6 @@ public:
         StreamerVariant streamer
     ) override;
 
-    void start_chat(const std::string& system_message) override;
-    void finish_chat() override;
     ~StatefulLLMPipeline();
 
 private:
@@ -69,10 +67,6 @@ private:
     ov::InferRequest m_request;
 
     Sampler m_sampler;
-
-    bool m_is_chat_conversation = false;
-    ChatHistory m_history;
-    ov::genai::GenerationStatus m_chat_generation_finish_status = ov::genai::GenerationStatus::RUNNING;
 };
 
 }  // namespace static_llm

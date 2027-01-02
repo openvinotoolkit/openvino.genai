@@ -35,13 +35,15 @@ std::string patch_qwen4_chat_template(const std::string& chat_template) {
 
 }  // namespace
 
-InputsEmbedderQwen4::InputsEmbedderQwen4(const VLMConfig& vlm_config,
-                                                 const VLMModelSource& source,
-                                                 const Tokenizer& tokenizer,
-                                                 const std::string& device,
-                                                 const ov::AnyMap device_config)
-    : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config) {
+InputsEmbedderQwen4::InputsEmbedderQwen4(
+    const VLMConfig& vlm_config,
+    const VLMModelSource& source,
+    const Tokenizer& tokenizer,
+    const std::string& device,
+    const ov::AnyMap device_config
+) : InputsEmbedderQwen3_5(vlm_config, source, tokenizer, device, device_config) {
     set_chat_template_patcher(m_tokenizer, patch_qwen4_chat_template);
+
     m_has_ngram_embeddings = source.has_model("ngram_embeddings");
 
     if (!m_has_ngram_embeddings) {
@@ -201,8 +203,8 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4::get_position_
     return {m_position_ids, m_rope_delta};
 }
 
-void InputsEmbedderQwen4::start_chat(const std::string& system_message) {
-    InputsEmbedderQwen3_5::start_chat(system_message);
+void InputsEmbedderQwen4::start_chat() {
+    InputsEmbedderQwen3_5::start_chat();
     m_lm_extra_inputs.clear();
 }
 
@@ -296,6 +298,16 @@ std::pair<ov::Tensor, int64_t> InputsEmbedderQwen4::create_position_ids(
         positions + position_ids.get_size()
     );
     return {position_ids, maximum_position + 1 - static_cast<int64_t>(sequence_length)};
+}
+
+std::string InputsEmbedderQwen4::get_expanded_video_tag(const EncodedVideo& encoded_video) const {
+    std::string frames_tag = InputsEmbedderQwen3_5::get_expanded_video_tag(encoded_video);
+
+    const bool is_qwen4vl_processor = m_vision_encoder->get_processor_config().processor_class == "Qwen4VLProcessor";
+    if (is_qwen4vl_processor) {
+        return m_vlm_config.vision_start_token + frames_tag + m_vlm_config.vision_end_token;
+    }
+    return frames_tag;
 }
 
 std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen4::get_generation_phase_position_ids(

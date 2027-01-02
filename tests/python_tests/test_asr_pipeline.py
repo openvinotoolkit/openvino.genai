@@ -505,6 +505,7 @@ def test_asr_config_constructor(model_descr, pipeline_type):
     if "task_to_id" in original_config:
         assert original_config["task_to_id"]["translate"] == config.translate_token_id
         assert original_config["task_to_id"]["transcribe"] == config.transcribe_token_id
+    assert original_config["prev_sot_token_id"] == config.prev_sot_token_id
     assert original_config["no_timestamps_token_id"] == config.no_timestamps_token_id
     assert original_config["is_multilingual"] == config.is_multilingual
 
@@ -517,12 +518,14 @@ def test_asr_config_constructor(model_descr, pipeline_type):
         begin_suppress_tokens=[3, 4],
         max_new_tokens=100,
         lang_to_id={"<|_ru|>": 42},
+        prev_sot_token_id=43,
     )
 
     assert set(config.suppress_tokens) == set([1, 2])
     assert set(config.begin_suppress_tokens) == set([3, 4])
     assert config.max_new_tokens == 100
     assert config.lang_to_id["<|_ru|>"] == 42
+    assert config.prev_sot_token_id == 43
 
 
 @pytest.mark.transformers_lower_v5(reason="CVS-185784")
@@ -1698,6 +1701,37 @@ def test_perf_metrics(sample_from_dataset, pipelines_fixture, request):
     assert len(smp_raw_dur) > 0
     assert np.allclose(mean_dur, np.mean(smp_raw_dur))
     assert np.allclose(std_dur, np.std(smp_raw_dur))
+
+
+@pytest.mark.parametrize("model_descr", get_whisper_models_list(tiny_only=True))
+@pytest.mark.parametrize("sample_from_dataset", [{"sample_id": 0}], indirect=True)
+def test_perf_metrics_accumulation(model_descr, sample_from_dataset, pipeline_type):
+    _, _, _, genai_pipe = read_asr_model(model_descr, pipeline_type=pipeline_type)
+    first = genai_pipe.generate(sample_from_dataset).perf_metrics
+    second = genai_pipe.generate(sample_from_dataset).perf_metrics
+
+    raw_metrics_names = (
+        "features_extraction_durations",
+        "encode_inference_durations",
+        "decode_inference_durations",
+    )
+    expected = {
+        name: getattr(get_raw_metrics(first, pipeline_type), name)
+        + getattr(get_raw_metrics(second, pipeline_type), name)
+        for name in raw_metrics_names
+    }
+
+    accumulated = first + second
+    accumulated_in_place = first
+    accumulated_in_place += second
+
+    for metrics in (accumulated, accumulated_in_place):
+        assert type(metrics) is type(second)
+        assert len(metrics.raw_metrics.generate_durations) == 2
+        for name in raw_metrics_names:
+            assert getattr(get_raw_metrics(metrics, pipeline_type), name) == expected[name]
+        encode_durations = np.array(expected["encode_inference_durations"]) / 1000
+        assert np.allclose(metrics.get_encode_inference_duration().mean, np.mean(encode_durations))
 
 
 @pytest.fixture(params=["Streamer", "streamer_callback", "streamer_bool_callback"])

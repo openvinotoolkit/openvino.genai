@@ -77,7 +77,7 @@ public:
         int64_t rope_delta
     ) override;
 
-    void start_chat(const std::string& system_message) override;
+    void start_chat() override;
 
     void finish_chat() override;
 
