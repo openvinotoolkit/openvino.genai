@@ -1304,6 +1304,11 @@ const std::vector<CacheRotationCalculatorInputTestStruct> CACHE_ROTATION_CALCULA
             {16, 256, 32, 665.0},
             {0, 1, 2},
             2
+        },
+        {   // rotation delta equal to LUT size (out of bounds)
+            {2, 4, 8, 10000.0},
+            {0, 1, 2, 3},
+            5
         }
 };
 // clang-format on
