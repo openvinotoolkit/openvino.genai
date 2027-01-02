@@ -637,6 +637,11 @@ def check_args(args):
         raise ValueError("--torch-dtype requires --hf")
     if args.speaker_embeddings is not None and not os.path.exists(args.speaker_embeddings):
         raise ValueError(f"Speaker embedding file does not exist: {args.speaker_embeddings}")
+    if args.target_data is not None and not os.path.exists(args.target_data) and args.target_model is None:
+        raise ValueError(
+            f"Target data file does not exist: {args.target_data}. "
+            "Check the --target-data path or provide --target-model to generate the answers."
+        )
     if args.gt_data is not None and os.path.isdir(args.gt_data):
         raise ValueError(f"--gt-data must be a file path, not a directory: '{args.gt_data}'")
     if args.output is not None and os.path.isfile(args.output):
