@@ -418,3 +418,110 @@ TEST(TestModelRunnerHiddenStateExport, unscheduled_sequence_keeps_its_rows) {
     EXPECT_EQ(tensor_values<float>(second_sequence->get_hidden_state()), (std::vector<float>{9}));
     EXPECT_EQ(second_sequence->get_hidden_state_first_position(), 3);
 }
+
+namespace {
+
+std::shared_ptr<ov::Model> create_dummy_eviction_outputs_model(bool with_adaptive_rkv) {
+    ov::ParameterVector params;
+    auto add_input = [&](const std::string& name, const ov::element::Type& type, const ov::PartialShape& pshape) {
+        auto p = std::make_shared<ov::op::v0::Parameter>(type, pshape);
+        p->output(0).get_tensor().set_names({name});
+        params.push_back(p);
+    };
+    add_input("input_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("position_ids", ov::element::i64, ov::PartialShape::dynamic(1));
+    add_input("past_lens", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("subsequence_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("block_indices_begins", ov::element::i32, ov::PartialShape::dynamic(1));
+    add_input("max_context_len", ov::element::i32, ov::PartialShape{});
+    if (with_adaptive_rkv) {
+        add_input("adaptive_rkv_start_size", ov::element::i32, ov::PartialShape{});
+        add_input("adaptive_rkv_evictable_sizes", ov::element::i32, ov::PartialShape::dynamic(1));
+        add_input("adaptive_rkv_diversity_block_set_indices_begins.0", ov::element::i32, ov::PartialShape::dynamic(1));
+        add_input("adaptive_rkv_diversity_block_set_indices.0", ov::element::i32, ov::PartialShape::dynamic(1));
+    }
+
+    auto logits = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 8}, {0.0f});
+    logits->output(0).get_tensor().set_names({"logits"});
+    auto scores = ov::op::v0::Constant::create(ov::element::f32, {4}, {1.0f, 2.0f, 3.0f, 4.0f});
+    scores->output(0).get_tensor().set_names({"scores.0"});
+
+    ov::OutputVector outputs{logits, scores};
+    if (with_adaptive_rkv) {
+        auto diversities = ov::op::v0::Constant::create(ov::element::f32, {4}, {10.0f, 20.0f, 30.0f, 40.0f});
+        diversities->output(0).get_tensor().set_names({"adaptive_rkv_diversity.0"});
+        outputs.push_back(diversities);
+    }
+    return std::make_shared<ov::Model>(outputs, params);
+}
+
+}  // namespace
+
+TEST(TestModelRunnerEvictionOutputs, attention_scores_are_copied_from_request_output) {
+    ov::Core core;
+    ov::InferRequest request =
+        core.compile_model(create_dummy_eviction_outputs_model(/*with_adaptive_rkv=*/false), "CPU").create_infer_request();
+    ModelRunner runner(request,
+                       /*block_size=*/4,
+                       /*num_decoder_layers=*/1,
+                       /*collect_attention_scores=*/true);
+
+    const std::vector<int64_t> prompt_tokens = {1, 2, 3, 4};
+    auto group = std::make_shared<SequenceGroup>(
+        0, ov::Tensor(ov::element::i64, {prompt_tokens.size()}, const_cast<int64_t*>(prompt_tokens.data())), utils::get_greedy_config());
+    group->schedule_tokens(prompt_tokens.size());
+    const auto seq_id = group->get_running_sequences()[0]->get_id();
+
+    auto out = make_output_for_single_sequence(seq_id, prompt_tokens.size(), BlocksPerLayer{std::make_shared<CacheBlock>(0)});
+    out.set_score_aggregation_window(seq_id, 1);
+
+    std::ignore = runner.forward({group}, out);
+
+    const ov::Tensor stored_scores = runner.get_last_attention_scores().at(seq_id).at(0);
+    ASSERT_EQ(tensor_values<float>(stored_scores), (std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f}));
+
+    ov::Tensor request_scores = runner.get_infer_request().get_tensor("scores.0");
+    request_scores.data<float>()[0] = 999.0f;
+
+    EXPECT_NE(stored_scores.data<const float>(), request_scores.data<const float>());
+    EXPECT_EQ(tensor_values<float>(stored_scores), (std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f}));
+}
+
+TEST(TestModelRunnerEvictionOutputs, adaptive_rkv_diversities_are_copied_from_request_output) {
+    ov::Core core;
+    ov::InferRequest request =
+        core.compile_model(create_dummy_eviction_outputs_model(/*with_adaptive_rkv=*/true), "CPU").create_infer_request();
+    ModelRunner runner(request,
+                       /*block_size=*/4,
+                       /*num_decoder_layers=*/1,
+                       /*collect_attention_scores=*/false,
+                       /*use_per_layer_kv_block_indices=*/false,
+                       /*is_use_rotation_inputs=*/false,
+                       /*is_aggregate_attention_scores=*/false,
+                       /*is_use_xattention_inputs=*/false,
+                       /*is_use_adaptive_rkv_inputs=*/true);
+
+    const std::vector<int64_t> prompt_tokens = {1, 2, 3};
+    auto group = std::make_shared<SequenceGroup>(
+        0, ov::Tensor(ov::element::i64, {prompt_tokens.size()}, const_cast<int64_t*>(prompt_tokens.data())), utils::get_greedy_config());
+    group->update_processed_tokens_num(prompt_tokens.size());
+    auto running_sequence = group->get_running_sequences()[0];
+    running_sequence->append_token(4, 0.0f);
+    group->schedule_tokens(1);
+    const auto seq_id = running_sequence->get_id();
+
+    auto out = make_output_for_single_sequence(seq_id, /*num_scheduled_tokens=*/1, BlocksPerLayer{std::make_shared<CacheBlock>(0)});
+    out.set_adaptive_rkv_evictable_size(seq_id, /*evictable_size=*/4);
+
+    std::ignore = runner.forward({group}, out);
+
+    const ov::Tensor stored_diversities = runner.get_last_block_diversities().at(seq_id).at(0);
+    ASSERT_EQ(tensor_values<float>(stored_diversities), (std::vector<float>{10.0f, 20.0f, 30.0f, 40.0f}));
+
+    ov::Tensor request_diversities = runner.get_infer_request().get_tensor("adaptive_rkv_diversity.0");
+    request_diversities.data<float>()[0] = 999.0f;
+
+    EXPECT_NE(stored_diversities.data<const float>(), request_diversities.data<const float>());
+    EXPECT_EQ(tensor_values<float>(stored_diversities), (std::vector<float>{10.0f, 20.0f, 30.0f, 40.0f}));
+}

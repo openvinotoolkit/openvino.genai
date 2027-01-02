@@ -1842,7 +1842,7 @@ private:
                 auto scores_for_cache_of_current_sequence_group = ov::Tensor(attention_score, ov::Coordinate{span.first}, ov::Coordinate{span.second});
                 auto copied_tensor = ov::Tensor(scores_for_cache_of_current_sequence_group.get_element_type(), ov::Shape{span.second - span.first});
                 scores_for_cache_of_current_sequence_group.copy_to(copied_tensor);
-                attention_scores_across_decoder_layers_for_current_sequence[decoder_layer_id] = scores_for_cache_of_current_sequence_group;
+                attention_scores_across_decoder_layers_for_current_sequence[decoder_layer_id] = std::move(copied_tensor);
             }
             m_last_attention_scores[global_sequence_id] = attention_scores_across_decoder_layers_for_current_sequence;
         }
@@ -1895,7 +1895,7 @@ private:
                 auto diversities_of_current_sequence_group = ov::Tensor(diversities_in_this_layer, ov::Coordinate{span.first}, ov::Coordinate{span.second});
                 auto copied_tensor = ov::Tensor(diversities_of_current_sequence_group.get_element_type(), ov::Shape{span.second - span.first});
                 diversities_of_current_sequence_group.copy_to(copied_tensor);
-                block_diversities_across_decoder_layers_for_current_sequence[decoder_layer_id] = diversities_of_current_sequence_group;
+                block_diversities_across_decoder_layers_for_current_sequence[decoder_layer_id] = std::move(copied_tensor);
             }
             m_last_block_diversities[global_sequence_id] = block_diversities_across_decoder_layers_for_current_sequence;
         }
