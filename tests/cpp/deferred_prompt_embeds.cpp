@@ -179,3 +179,40 @@ TEST(TestDeferredPromptEmbeds, text_prompt_has_one_cache_key) {
     EXPECT_EQ(hash(text), expected);
     EXPECT_NE(hash(media), expected);
 }
+
+TEST(TestDeferredPromptEmbeds, skips_rows_already_filled_by_the_shifted_draft) {
+    const auto main = make_deferred_group(0, {10, 11, 12, 13, 14, 15});
+    const auto draft = make_deferred_group(0, {11, 12, 13, 14, 15});
+    draft->share_input_embeds(main, 1);
+
+    draft->schedule_tokens(3);
+    draft->set_input_embeds(0, embed(draft->get_prompt_ids(), 0, 3));
+    main->schedule_tokens(6);
+    // The draft filled rows 1..3. Neither missing span should cross them.
+    ASSERT_EQ(main->get_missing_input_embeds_range(), std::make_pair(size_t{0}, size_t{1}));
+    main->set_input_embeds(0, embed(main->get_prompt_ids(), 0, 1));
+    ASSERT_EQ(main->get_missing_input_embeds_range(), std::make_pair(size_t{4}, size_t{6}));
+    main->set_input_embeds(4, embed(main->get_prompt_ids(), 4, 6));
+    const auto range = main->get_missing_input_embeds_range();
+    EXPECT_EQ(range.first, range.second);
+    for (size_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(main->get_input_embeds_row(i), std::vector<float>(HIDDEN_SIZE, 10.f + i));
+    }
+}
+
+TEST(TestDeferredPromptEmbeds, draft_releases_its_unused_row_table) {
+    constexpr size_t length = 131072;
+    const auto main = make_deferred_group(0, TokenIds(length + 1, 42));
+    const auto draft = make_deferred_group(0, TokenIds(length, 42));
+    const auto bytes = [&] { return draft->get_input_embeds().capacity() * sizeof(std::vector<float>); };
+    const size_t before = bytes();
+    draft->share_input_embeds(main, 1);
+    RecordProperty("draft_table_bytes_before", std::to_string(before));
+    RecordProperty("draft_table_bytes_after", std::to_string(bytes()));
+    EXPECT_EQ(bytes(), 0u);
+    EXPECT_EQ(draft->get_hidden_size(), HIDDEN_SIZE);
+    EXPECT_EQ(draft->get_prompt_len(), length);
+    draft->set_input_embeds(length - 1, embed(draft->get_prompt_ids(), length - 1, length));
+    EXPECT_EQ(main->get_input_embeds_row(length), std::vector<float>(HIDDEN_SIZE, 42.f));
+    EXPECT_THROW(draft->set_input_embeds(length, embed(draft->get_prompt_ids(), 0, 1)), ov::Exception);
+}

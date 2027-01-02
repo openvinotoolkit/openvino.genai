@@ -760,7 +760,7 @@ public:
 
     size_t get_prompt_len() const {
         if (m_sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-            return m_input_embeds.size();
+            return m_has_deferred_embeds ? m_prompt_ids.size() : m_input_embeds.size();
         }
         else if (m_sequence_group_type == SequenceGroupType::TOKENS) {
             return m_prompt_ids.size();
@@ -1081,7 +1081,7 @@ public:
 
     size_t get_hidden_size() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
-        OPENVINO_ASSERT(m_input_embeds.size() > 0, "Embeddings should be set to get hidden size.");
+        OPENVINO_ASSERT(get_prompt_len() > 0, "Embeddings should be set to get hidden size.");
         return m_hidden_size;
     }
 
@@ -1110,6 +1110,8 @@ public:
                         "Prompt embeddings can be shared only between requests with the same tokens");
         m_input_embeds_owner = owner;
         m_input_embeds_offset = offset;
+        // The owner stores the rows. Keep only the draft's IDs and offset, even for very long prompts.
+        std::vector<std::vector<float>>().swap(m_input_embeds);
     }
 
     const std::vector<float>& get_input_embeds_row(size_t position) const {
@@ -1117,16 +1119,20 @@ public:
                                     : m_input_embeds.at(position);
     }
 
-    // Prompt rows [first, second) that the scheduled tokens need and that have no embeddings yet.
-    std::pair<size_t, size_t> get_missing_input_embeds_range() const {
+    // First contiguous missing span of the scheduled prompt at or after cursor.
+    // A shifted draft can fill the middle of the main request's span first.
+    std::pair<size_t, size_t> get_missing_input_embeds_range(size_t cursor = 0) const {
         if (!m_has_deferred_embeds) {
             return {0, 0};
         }
-        const size_t end = std::min(get_num_processed_tokens() + get_num_scheduled_tokens(), m_input_embeds.size());
-        size_t begin = std::min(get_num_processed_tokens(), end);
-        // rows stay filled when a preempted request starts again
-        while (begin < end && !get_input_embeds_row(begin).empty()) {
+        const size_t limit = std::min(get_num_processed_tokens() + get_num_scheduled_tokens(), get_prompt_len());
+        size_t begin = std::min(std::max(get_num_processed_tokens(), cursor), limit);
+        while (begin < limit && !get_input_embeds_row(begin).empty()) {
             ++begin;
+        }
+        size_t end = begin;
+        while (end < limit && get_input_embeds_row(end).empty()) {
+            ++end;
         }
         return {begin, end};
     }
@@ -1134,7 +1140,7 @@ public:
     void set_input_embeds(size_t begin, const ov::Tensor& embeds) {
         const auto& shape = embeds.get_shape();
         OPENVINO_ASSERT(m_has_deferred_embeds && shape.size() == 3 && shape[0] == 1 && shape[2] == m_hidden_size &&
-                            begin + shape[1] <= m_input_embeds.size(),
+                            begin <= get_prompt_len() && shape[1] <= get_prompt_len() - begin,
                         "Unexpected prompt embeddings of shape ", shape, " for row ", begin);
         auto& rows = m_input_embeds_owner ? m_input_embeds_owner->m_input_embeds : m_input_embeds;
         const float* data = embeds.data<const float>();

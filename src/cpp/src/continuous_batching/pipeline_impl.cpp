@@ -347,10 +347,15 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_prepare_rotation_data_
 
 void ContinuousBatchingPipeline::ContinuousBatchingImpl::embed_scheduled_prompt_tokens() {
     for (const auto& request : m_requests) {
-        const auto [begin, end] = request->get_missing_input_embeds_range();
-        if (begin < end) {
+        size_t cursor = 0;
+        while (true) {
+            const auto [begin, end] = request->get_missing_input_embeds_range(cursor);
+            if (begin == end) {
+                break;
+            }
             const int64_t* token_ids = request->get_prompt_ids().data() + begin;
             request->set_input_embeds(begin, m_inputs_embedder->embed_tokens(token_ids, end - begin));
+            cursor = end;
         }
     }
 }
