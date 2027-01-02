@@ -1322,7 +1322,8 @@ TEST_P(CacheRotationCalculatorInvalidInputParameterizedTest, ThrowsForInvalidEvi
                                                    init_params.kv_head_size,
                                                    init_params.rope_theta);
     EXPECT_THROW(calc.get_rotation_data(test_struct.evicted_block_logical_indices,
-                                                test_struct.num_logical_blocks_before_eviction),
+                                                test_struct.num_logical_blocks_before_eviction,
+                                                /* deltas_only = */ false),
                  ov::Exception);
 }
 
