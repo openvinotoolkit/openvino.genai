@@ -826,7 +826,7 @@ class MemorySampler(dict, SamplerTiming):
             mti = self.get_real_interval_for_marker(marker, count)
             outstr += f"\treal interval: {mti}\n"
             if count == 0:
-                return outstr
+                continue
             for metric in self.metrics:
                 outstr += self.repr_metric(marker, metric)
         return outstr
@@ -1584,9 +1584,9 @@ class MemoryMarkerMonitor(list):
         set flush_all). The buffer is time-ordered, so the finalized samples are
         a contiguous prefix. Each entry is ``(ts, *raw_vals)``."""
         cutoff = math.inf if self.flush_all else self.watermark_ts
-        finalized = []
-        while self and self[0][0] < cutoff:
-            finalized.append(self.pop(0))
+        count = bisect.bisect_left(self, cutoff, key=lambda sample: sample[0])
+        finalized = self[:count]
+        del self[:count]
         return finalized
 
     def write_chunk(self):
@@ -1637,6 +1637,11 @@ class MemoryMarkerHandler:
         cooldown = args.memory_consumption_cooldown
         interval = args.memory_consumption_interval
         report_path = args.memory_consumption_dir
+        if not report_path:
+            # Process mode writes all of its data (samples, summary) to disk,
+            # so it cannot run without a directory: fall back to a default one.
+            report_path = str(Path.cwd() / "memory_consumption")
+            log.info(f"MemoryMonitor: --memory_consumption_dir not set, saving data to {report_path}")
         sampler_type = getattr(args, "memory_sampler", "base")
 
         # Check win-gpu support (platform and the 'wmi' package) in the main
@@ -1735,7 +1740,11 @@ class MemoryMarkerHandler:
             s_event.set()
 
     def update_marker(self, marker):
-        if not self.background_process or not self.background_process.is_alive():
+        if self.background_process is None:
+            # Stopped on purpose by stop(), e.g. after warm-up in mode 3:
+            # later markers are expected and dropped silently.
+            return False
+        if not self.background_process.is_alive():
             print(f"Warning: Cannot send marker '{marker}' - process not alive")
             return False
 
