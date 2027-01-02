@@ -5,6 +5,9 @@
 Metrics for text similarity
 """
 
+import json
+import re
+from collections import Counter
 from difflib import SequenceMatcher
 from transformers import AutoTokenizer
 from PIL import Image
@@ -25,6 +28,8 @@ from sklearn.metrics.pairwise import cosine_similarity
 # Reduce INFO log messages printed during SentenceTransformer and CLIP initialization
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("transformers").setLevel(logging.ERROR)
+
+logger = logging.getLogger(__name__)
 
 
 def evaluate_similarity(
@@ -232,6 +237,65 @@ class TranscriptSimilarity:
             )
         ]
         return {"similarity": self._similarity(references, hypotheses)}, {"similarity": per_prompt}
+
+
+class ToolCallMatch:
+    """Compares function names and arguments of <tool_call>{"name": ..., "arguments": {...}}</tool_call> blocks."""
+
+    # The closing tag is missing when generation stops at the token limit.
+    _CALL_PATTERN = re.compile(r"<tool_call>(.*?)(?:</tool_call>|\Z)", re.DOTALL)
+
+    @staticmethod
+    def _parse_float(value: str) -> int | float:
+        # 2.0 and 2 are the same JSON number.
+        number = float(value)
+        return int(number) if number.is_integer() else number
+
+    def _parse_calls(self, answer: str) -> tuple[Counter, int]:
+        """Returns the valid calls in a comparable form and the number of invalid calls."""
+        calls = Counter()
+        num_invalid = 0
+        for text in self._CALL_PATTERN.findall(answer):
+            try:
+                call = json.loads(text, parse_float=self._parse_float)
+            except (ValueError, RecursionError):
+                call = None
+            if isinstance(call, dict) and isinstance(call.get("name"), str) and isinstance(call.get("arguments"), dict):
+                # Comparing dumps ignores key order and layout but, unlike ==, tells true from 1.
+                calls[json.dumps([call["name"], call["arguments"]], sort_keys=True)] += 1
+            else:
+                num_invalid += 1
+        return calls, num_invalid
+
+    def evaluate(self, gt, prediction):
+        scores = []
+        invalid_calls = []
+        for reference, answer in zip(gt["answers"].values, prediction["answers"].values):
+            expected, num_invalid_expected = self._parse_calls(reference)
+            actual, num_invalid = self._parse_calls(answer)
+            num_calls = max(expected.total(), actual.total() + num_invalid)
+            if num_invalid_expected or num_calls == 0:
+                scores.append(float("nan"))
+            else:
+                scores.append((expected & actual).total() / num_calls)
+            # An unreadable reference means another call format, so the answer may be valid in that format.
+            invalid_calls.append(float("nan") if num_invalid_expected else num_invalid)
+
+        num_skipped = int(np.isnan(scores).sum())
+        if num_skipped:
+            logger.warning(
+                "tool_call is not computed for %d of %d prompts: neither answer has a <tool_call> block, "
+                "or the reference call is not a JSON object with a name and arguments.",
+                num_skipped,
+                len(scores),
+            )
+
+        # Series skips empty values; min_count keeps the total empty when there is nothing to count.
+        metric_dict = {
+            "tool_call": pd.Series(scores).mean(),
+            "tool_call_invalid": pd.Series(invalid_calls).sum(min_count=1),
+        }
+        return metric_dict, {"tool_call": scores, "tool_call_invalid": invalid_calls}
 
 
 class KLDivergency:

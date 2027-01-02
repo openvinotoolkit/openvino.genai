@@ -31,6 +31,7 @@ class Metrics(Enum):
     DIVERGENCY = "divergency"
     KL_DIVERGENCY = "kl_divergency"
     TOKEN_SIMILARITY = "token_similarity"
+    TOOL_CALL = "tool_call"
 
 
 class MetricStorageKind(Enum):

@@ -576,15 +576,18 @@ def parse_args():
             Metrics.DIVERGENCY.value,
             Metrics.KL_DIVERGENCY.value,
             Metrics.TOKEN_SIMILARITY.value,
+            Metrics.TOOL_CALL.value,
         ],
         required=False,
         default=[Metrics.SIMILARITY.value],
-        help="List of metrics to compute. It applicable for text generation now.\n"
+        help="List of metrics to compute. Applicable to --model-type text, text-agent and visual-text-agent.\n"
         "similarity: Compute the similarity between generated and reference text. Default. \n"
         "divergency: Compute the FDT, FDT norm, SDT, SDT norm between generated and reference encoded answer. \n"
         "kl_divergency: Compute the KL divergence for the prompt tokens. Prompt is divided into two parts: prefix and scored tail. "
         "Scored tail is used for the actual KL divergence computation. Context/scoring range may be adjasted with --kld-ctx, --kld-chunk. \n"
-        "token_similarity: Collect the tokenized prompt and generated results, no checks are performed at that moment.",
+        "token_similarity: Collect the tokenized prompt and generated results, no checks are performed at that moment. \n"
+        "tool_call: Compare function names and arguments of the JSON tool calls inside <tool_call> tags. "
+        "Applicable only to --model-type text-agent and visual-text-agent, which support similarity and tool_call.",
     )
     parser.add_argument(
         "--kld-ctx",
@@ -658,8 +661,16 @@ def check_args(args):
     if args.dataset_field is None and args.model_type != "speech-recognition":
         args.dataset_field = "text"
 
-    if args.metrics != [Metrics.SIMILARITY.value] and args.model_type != "text":
-        raise ValueError(f"For --model-type {args.model_type}, only --metrics={Metrics.SIMILARITY.value} is supported.")
+    if args.model_type == "text":
+        supported_metrics = [metric.value for metric in Metrics if metric != Metrics.TOOL_CALL]
+    elif args.model_type in ("text-agent", "visual-text-agent"):
+        supported_metrics = [Metrics.SIMILARITY.value, Metrics.TOOL_CALL.value]
+    else:
+        supported_metrics = [Metrics.SIMILARITY.value]
+    if not set(args.metrics) <= set(supported_metrics):
+        raise ValueError(
+            f"For --model-type {args.model_type}, only --metrics {' '.join(supported_metrics)} is supported."
+        )
 
 
 def load_prompts_reranking(args):
@@ -1443,6 +1454,7 @@ def create_evaluator(base_model, args):
                 gt_data=args.gt_data,
                 test_data=dataset_records,
                 tokenizer=tokenizer,
+                metrics=args.metrics,
                 similarity_model_id=args.data_encoder,
                 max_new_tokens=args.max_new_tokens,
                 num_samples=args.num_samples,
@@ -1730,7 +1742,7 @@ def print_text_results_metrics_list(evaluator, metric_of_interest=None):
         logger.info("## Prompt %d:\n%s\n", i + 1, e["prompt"])
         logger.info("## %s value:%.4f\n", metric_of_interest, e[metric_of_interest])
 
-        if metric_of_interest in [Metrics.DIVERGENCY.value, Metrics.SIMILARITY.value]:
+        if metric_of_interest in [Metrics.DIVERGENCY.value, Metrics.SIMILARITY.value, Metrics.TOOL_CALL.value]:
             ref_text = ""
             actual_text = ""
             diff = ""
@@ -2054,17 +2066,15 @@ def main():
 
     if args.verbose and (args.target_model or args.target_data):
         if args.model_type in [
-            "text-agent",
             "text-chat",
             "visual-text",
-            "visual-text-agent",
             "visual-video-text",
             "visual-text-chat",
             "speech-recognition",
             "visual-text-only",
         ]:
             print_text_results(evaluator)
-        elif args.model_type in ["text"]:
+        elif args.model_type in ["text", "text-agent", "visual-text-agent"]:
             for metrcis in args.metrics:
                 print_text_results_metrics_list(evaluator, metrcis)
         elif (

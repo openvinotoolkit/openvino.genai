@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import inspect
 import json
@@ -16,7 +16,7 @@ from transformers import AutoTokenizer
 
 from .registry import BaseEvaluator, register_evaluator
 from .utils import get_ignore_parameters_flag, patch_awq_for_inference
-from .whowhat_metrics import TextDivergency, TextSimilarity
+from .whowhat_metrics import TextDivergency, TextSimilarity, ToolCallMatch
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ class TextAgentEvaluator(BaseEvaluator):
         tokenizer: Any = None,
         gt_data: str = None,
         test_data: Optional[List[Dict[str, Any]]] = None,
-        metrics: str = "similarity",
+        metrics: Union[str, List[str]] = "similarity",
         similarity_model_id: str = "sentence-transformers/all-mpnet-base-v2",
         max_new_tokens: int = 1024,
         num_samples: Optional[int] = None,
@@ -65,12 +65,15 @@ class TextAgentEvaluator(BaseEvaluator):
 
         self.similarity = None
         self.divergency = None
+        self.tool_call = None
         if "similarity" in self.metrics:
             self.similarity = TextSimilarity(similarity_model_id)
         if "divergency" in self.metrics:
             if tokenizer is None:
                 raise ValueError("tokenizer must be provided when divergency metric is enabled")
             self.divergency = TextDivergency(tokenizer)
+        if "tool_call" in self.metrics:
+            self.tool_call = ToolCallMatch()
 
         self.last_cmp = None
 
@@ -160,6 +163,11 @@ class TextAgentEvaluator(BaseEvaluator):
 
         if self.divergency:
             metric_dict, metric_per_question = self.divergency.evaluate(gt_data_text, predictions_text)
+            all_metrics.update(metric_dict)
+            all_metrics_per_prompt.update(metric_per_question)
+
+        if self.tool_call:
+            metric_dict, metric_per_question = self.tool_call.evaluate(gt_data_text, predictions_text)
             all_metrics.update(metric_dict)
             all_metrics_per_prompt.update(metric_per_question)
 
