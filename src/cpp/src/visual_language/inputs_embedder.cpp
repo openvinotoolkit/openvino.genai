@@ -408,6 +408,31 @@ InputsEmbedder::InputsEmbedder(const VLMModelSource& source,
     }
 }
 
+std::optional<ov::Tensor> InputsEmbedder::get_text_prompt_ids(const std::string& prompt,
+                                                             ov::genai::VLMPerfMetrics& metrics) {
+    return m_impl->get_text_prompt_ids(prompt, metrics);
+}
+
+size_t InputsEmbedder::get_token_embedding_size() const {
+    return m_impl->get_embedding_model()->get_hidden_size();
+}
+
+bool InputsEmbedder::is_text_prompt(const ov::Tensor& prompt_ids) const {
+    return m_impl->is_text_prompt(prompt_ids);
+}
+
+ov::Tensor InputsEmbedder::embed_tokens(const int64_t* token_ids, size_t count) const {
+    const auto embedding = m_impl->get_embedding_model();
+    CircularBufferQueueElementGuard<EmbeddingsRequest> guard(embedding->get_request_queue().get());
+    // const_cast is safe as ov::Tensor only views the data and doesn't modify it.
+    const ov::Tensor input_ids(ov::element::i64, {1, count}, const_cast<int64_t*>(token_ids));
+    const ov::Tensor view = embedding->infer(guard.get(), input_ids);
+    // the request is reused as soon as the guard is gone
+    ov::Tensor embeds(view.get_element_type(), view.get_shape());
+    view.copy_to(embeds);
+    return embeds;
+}
+
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings, const std::vector<size_t>& image_sequence) {
     return m_impl->get_inputs_embeds(prompt, images, metrics, recalculate_merged_embeddings, image_sequence);
 }

@@ -345,6 +345,21 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_prepare_rotation_data_
     m_model_runner->set_cache_rotation_trig_lut(std::move(rotation_trig_lut));
 }
 
+void ContinuousBatchingPipeline::ContinuousBatchingImpl::embed_scheduled_prompt_tokens() {
+    for (const auto& request : m_requests) {
+        size_t cursor = 0;
+        while (true) {
+            const auto [begin, end] = request->get_missing_input_embeds_range(cursor);
+            if (begin == end) {
+                break;
+            }
+            const int64_t* token_ids = request->get_prompt_ids().data() + begin;
+            request->set_input_embeds(begin, m_inputs_embedder->embed_tokens(token_ids, end - begin));
+            cursor = end;
+        }
+    }
+}
+
 GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request(
     uint64_t request_id,
     const ov::Tensor& input_ids,
@@ -407,13 +422,26 @@ GenerationHandle ContinuousBatchingPipeline::ContinuousBatchingImpl::add_request
     std::shared_ptr<SequenceGroup> sequence_group;
     if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         const auto [position_ids, rope_delta] = m_inputs_embedder->get_position_ids(input_ids.get_shape()[1], 0);
+        // Token IDs instead of embeddings: embed_scheduled_prompt_tokens() embeds them right before they run.
+        // prompt_ids tell that the embedder has prepared this prompt. The public add_request() with token IDs has none,
+        // and its positions would be those of an earlier prompt.
+        const size_t deferred_hidden_size =
+            input_ids.get_element_type() == ov::element::i64 && prompt_ids.has_value()
+                ? m_inputs_embedder->get_token_embedding_size()
+                : 0;
         sequence_group = std::make_shared<SequenceGroup>(request_id,
                                                          input_ids,
                                                          sampling_params_copy,
                                                          lm_extra_inputs,
                                                          position_ids,
                                                          rope_delta,
-                                                         prompt_ids);
+                                                         prompt_ids,
+                                                         deferred_hidden_size);
+        // The same text gets the same key in the prefix cache, whether it came as embeddings or as token IDs.
+        if (input_ids.get_element_type() == ov::element::f32 && prompt_ids.has_value() &&
+            prompt_ids->get_size() == sequence_group->get_prompt_len() && m_inputs_embedder->is_text_prompt(*prompt_ids)) {
+            sequence_group->set_identified_by_prompt_ids();
+        }
     }
     else {
         sequence_group = std::make_shared<SequenceGroup>(request_id,
@@ -824,6 +852,7 @@ void ContinuousBatchingPipeline::ContinuousBatchingImpl::_step() {
         static ManualTimer timer("forward");
         const auto infer_start = std::chrono::steady_clock::now();
         timer.start();
+        embed_scheduled_prompt_tokens();
         logits = m_model_runner->forward(m_requests, scheduler_output);
         const auto infer_end = std::chrono::steady_clock::now();
         m_pipeline_metrics.inference_duration = PerfMetrics::get_microsec(infer_end - infer_start);

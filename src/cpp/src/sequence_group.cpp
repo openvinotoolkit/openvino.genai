@@ -28,7 +28,11 @@ size_t Sequence::_make_hash(size_t content_length, size_t block_size) {
     }
 
     // get tokens corresponding to current block
-    if (sequence_group->get_sequence_group_type() == SequenceGroupType::TOKENS) {
+    if (sequence_group->get_sequence_group_type() == SequenceGroupType::TOKENS ||
+        sequence_group->has_deferred_embeds() ||
+        // An embeddings-only key is kept where token IDs are optional, see pipeline_base.cpp
+        (sequence_group->is_identified_by_prompt_ids() &&
+         m_prefix_publication_limit != std::numeric_limits<size_t>::max())) {
         const auto& prompt_ids = sequence_group->get_prompt_ids();
         OPENVINO_ASSERT(content_length <= prompt_ids.size() + m_generated_ids.size());
         if (block_start_idx < prompt_ids.size()) {

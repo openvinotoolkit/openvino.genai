@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <vector>
 #include <cassert>
 #include <chrono>
@@ -544,6 +545,12 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     ov::genai::GenerationConfig m_sampling_params;
     TokenIds m_prompt_ids;
     std::vector<std::vector<float>> m_input_embeds;
+    // Set for a request whose prompt is another request's without its first tokens: the rows are read from that request.
+    std::shared_ptr<SequenceGroup> m_input_embeds_owner;
+    size_t m_input_embeds_offset = 0;
+    size_t m_hidden_size = 0;
+    bool m_has_deferred_embeds = false;
+    bool m_is_identified_by_prompt_ids = false;
     std::optional<std::vector<int64_t>> m_token_type_ids;
 
     ov::Tensor m_deepstack_visual_embeds;
@@ -638,10 +645,13 @@ public:
                   const std::optional<std::unordered_map<std::string, ov::Tensor>>& lm_extra_inputs = std::nullopt,
                   const std::optional<ov::Tensor>& position_ids = std::nullopt,
                   const std::optional<int64_t>& rope_delta = std::nullopt,
-                  const std::optional<ov::Tensor>& prompt_ids = std::nullopt)
+                  const std::optional<ov::Tensor>& prompt_ids = std::nullopt,
+                  // Not 0: input_ids are the token IDs of an embeddings request. Its rows start empty and are filled with
+                  // set_input_embeds() right before they run, so a prefix restored from the cache is never embedded.
+                  size_t deferred_hidden_size = 0)
         : SequenceGroup(request_id, sampling_params) {
         size_t prompt_len;
-        size_t hidden_size = 0;
+        size_t hidden_size = deferred_hidden_size;
         if (input_ids.get_shape().size() > 1) {
             prompt_len = input_ids.get_shape()[1];
         } else {
@@ -652,7 +662,14 @@ public:
         if (input_ids.get_element_type() == ov::element::i64) {
             m_prompt_ids.resize(prompt_len);
             std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
-            m_sequence_group_type = SequenceGroupType::TOKENS;
+            if (deferred_hidden_size > 0) {
+                m_has_deferred_embeds = true;
+                m_is_identified_by_prompt_ids = true;
+                m_input_embeds.resize(prompt_len);
+                m_sequence_group_type = SequenceGroupType::EMBEDDINGS;
+            } else {
+                m_sequence_group_type = SequenceGroupType::TOKENS;
+            }
         } else if (input_ids.get_element_type() == ov::element::f32) {
             hidden_size = input_ids.get_shape()[2];
             m_input_embeds.resize(prompt_len);
@@ -707,6 +724,7 @@ public:
         else {
             OPENVINO_THROW("Unknown tensor format.");
         }
+        m_hidden_size = hidden_size;
         m_prompt_log_probs.reserve(prompt_len);
         if (m_sampling_params.echo) {
             // The first prompt token keeps empty results: no token precedes it.
@@ -742,7 +760,7 @@ public:
 
     size_t get_prompt_len() const {
         if (m_sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-            return m_input_embeds.size();
+            return m_has_deferred_embeds ? m_prompt_ids.size() : m_input_embeds.size();
         }
         else if (m_sequence_group_type == SequenceGroupType::TOKENS) {
             return m_prompt_ids.size();
@@ -1063,8 +1081,72 @@ public:
 
     size_t get_hidden_size() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
-        OPENVINO_ASSERT(m_input_embeds.size() > 0, "Embeddings should be set to get hidden size.");
-        return m_input_embeds[0].size();
+        OPENVINO_ASSERT(get_prompt_len() > 0, "Embeddings should be set to get hidden size.");
+        return m_hidden_size;
+    }
+
+    // True if the prompt was given as token IDs.
+    bool has_deferred_embeds() const {
+        return m_has_deferred_embeds;
+    }
+
+    // True if the prompt embeddings are the embeddings of the prompt token IDs and nothing else, so the IDs alone
+    // identify the prompt in the prefix cache.
+    bool is_identified_by_prompt_ids() const {
+        return m_is_identified_by_prompt_ids;
+    }
+
+    void set_identified_by_prompt_ids() {
+        OPENVINO_ASSERT(m_prompt_ids.size() == get_prompt_len(), "One token ID per prompt embedding is expected");
+        m_is_identified_by_prompt_ids = true;
+    }
+
+    // Row i of this request is row i + offset of the owner, so a token both of them run is embedded once.
+    void share_input_embeds(const std::shared_ptr<SequenceGroup>& owner, size_t offset) {
+        OPENVINO_ASSERT(owner && owner.get() != this && !owner->m_input_embeds_owner, "Unexpected owner of prompt embeddings");
+        OPENVINO_ASSERT(m_has_deferred_embeds && owner->m_has_deferred_embeds && m_hidden_size == owner->m_hidden_size &&
+                            m_prompt_ids.size() + offset == owner->m_prompt_ids.size() &&
+                            std::equal(m_prompt_ids.begin(), m_prompt_ids.end(), owner->m_prompt_ids.begin() + offset),
+                        "Prompt embeddings can be shared only between requests with the same tokens");
+        m_input_embeds_owner = owner;
+        m_input_embeds_offset = offset;
+        // The owner stores the rows. Keep only the draft's IDs and offset, even for very long prompts.
+        std::vector<std::vector<float>>().swap(m_input_embeds);
+    }
+
+    const std::vector<float>& get_input_embeds_row(size_t position) const {
+        return m_input_embeds_owner ? m_input_embeds_owner->m_input_embeds.at(position + m_input_embeds_offset)
+                                    : m_input_embeds.at(position);
+    }
+
+    // First contiguous missing span of the scheduled prompt at or after cursor.
+    // A shifted draft can fill the middle of the main request's span first.
+    std::pair<size_t, size_t> get_missing_input_embeds_range(size_t cursor = 0) const {
+        if (!m_has_deferred_embeds) {
+            return {0, 0};
+        }
+        const size_t limit = std::min(get_num_processed_tokens() + get_num_scheduled_tokens(), get_prompt_len());
+        size_t begin = std::min(std::max(get_num_processed_tokens(), cursor), limit);
+        while (begin < limit && !get_input_embeds_row(begin).empty()) {
+            ++begin;
+        }
+        size_t end = begin;
+        while (end < limit && get_input_embeds_row(end).empty()) {
+            ++end;
+        }
+        return {begin, end};
+    }
+
+    void set_input_embeds(size_t begin, const ov::Tensor& embeds) {
+        const auto& shape = embeds.get_shape();
+        OPENVINO_ASSERT(m_has_deferred_embeds && shape.size() == 3 && shape[0] == 1 && shape[2] == m_hidden_size &&
+                            begin <= get_prompt_len() && shape[1] <= get_prompt_len() - begin,
+                        "Unexpected prompt embeddings of shape ", shape, " for row ", begin);
+        auto& rows = m_input_embeds_owner ? m_input_embeds_owner->m_input_embeds : m_input_embeds;
+        const float* data = embeds.data<const float>();
+        for (size_t i = 0; i < shape[1]; ++i, data += m_hidden_size) {
+            rows[m_input_embeds_offset + begin + i].assign(data, data + m_hidden_size);
+        }
     }
 
     void append_prompt_log_prob(float log_prob) {

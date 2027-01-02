@@ -52,11 +52,27 @@ EmbeddingsModel::EmbeddingsModel(const VLMModelSource& source,
 
     ov::CompiledModel compiled_model = core.compile_model(m_model, device, text_embeddings_props);
     ov::genai::utils::print_compiled_model_properties(compiled_model, "text embeddings model");
+    const auto& output_shape = compiled_model.output().get_partial_shape();
+    if (output_shape.rank().is_static() && output_shape.rank().get_length() > 0 &&
+        output_shape[output_shape.size() - 1].is_static()) {
+        m_hidden_size = output_shape[output_shape.size() - 1].get_length();
+    }
     m_embeddings_requests_queue = init(compiled_model);
 }
 
 std::unique_ptr<CircularBufferQueue<EmbeddingsRequest>>& EmbeddingsModel::get_request_queue() {
     return this->m_embeddings_requests_queue;
+}
+
+size_t EmbeddingsModel::get_hidden_size() {
+    std::call_once(m_hidden_size_once, [this] {
+        if (m_hidden_size == 0) {
+            int64_t token_id = 0;
+            CircularBufferQueueElementGuard<EmbeddingsRequest> guard(m_embeddings_requests_queue.get());
+            m_hidden_size = infer(guard.get(), ov::Tensor(ov::element::i64, {1, 1}, &token_id)).get_shape().back();
+        }
+    });
+    return m_hidden_size;
 }
 
 ov::Tensor EmbeddingsModel::infer(EmbeddingsRequest& req, const ov::Tensor& input_idx, bool return_remote_tensor) {

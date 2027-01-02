@@ -1,6 +1,8 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+
 #include "visual_language/qwen2vl/classes.hpp"
 #include "visual_language/qwen3_5/classes.hpp"
 
@@ -86,6 +88,29 @@ std::pair<ov::Tensor, std::optional<int64_t>> InputsEmbedderQwen3_5::get_generat
     std::memcpy(dst + inputs_embeds_size, src, 3 * inputs_embeds_size * sizeof(int64_t));
     
     return {position_ids, rope_delta};
+}
+
+std::optional<ov::Tensor> InputsEmbedderQwen3_5::get_text_prompt_ids(const std::string& prompt,
+                                                                    ov::genai::VLMPerfMetrics& metrics) {
+    if (m_cached_text_embeds_enabled) {
+        return std::nullopt;  // the EAGLE3 draft reads the embeddings of the whole prompt
+    }
+    const ov::Tensor input_ids = get_encoded_input_ids(prompt, metrics);
+    m_last_input_ids = input_ids;
+    std::tie(m_position_ids, m_rope_delta) =
+        create_position_ids(input_ids, {}, {}, 0, {}, {}, 0, m_vision_token_ids.at("vision_start"), {});
+    return input_ids;
+}
+
+bool InputsEmbedderQwen3_5::is_text_prompt(const ov::Tensor& prompt_ids) const {
+    if (m_cached_text_embeds_enabled) {
+        return false;  // like get_text_prompt_ids()
+    }
+    const int64_t image_pad = m_vision_token_ids.at("image_pad"), video_pad = m_vision_token_ids.at("video_pad");
+    const int64_t* ids = prompt_ids.data<const int64_t>();
+    return std::none_of(ids, ids + prompt_ids.get_size(), [&](int64_t id) {
+        return id == image_pad || id == video_pad;
+    });
 }
 
 const std::unordered_map<std::string, ov::Tensor>& InputsEmbedderQwen3_5::get_lm_extra_inputs() const {
