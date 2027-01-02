@@ -1304,6 +1304,11 @@ const std::vector<CacheRotationCalculatorInputTestStruct> CACHE_ROTATION_CALCULA
             {16, 256, 32, 665.0},
             {0, 1, 2},
             2
+        },
+        {   // rotation delta equal to LUT size (out of bounds)
+            {2, 4, 8, 10000.0},
+            {0, 1, 2, 3},
+            5
         }
 };
 // clang-format on
@@ -1317,7 +1322,8 @@ TEST_P(CacheRotationCalculatorInvalidInputParameterizedTest, ThrowsForInvalidEvi
                                                    init_params.kv_head_size,
                                                    init_params.rope_theta);
     EXPECT_THROW(calc.get_rotation_data(test_struct.evicted_block_logical_indices,
-                                                test_struct.num_logical_blocks_before_eviction),
+                                                test_struct.num_logical_blocks_before_eviction,
+                                                /* deltas_only = */ false),
                  ov::Exception);
 }
 
