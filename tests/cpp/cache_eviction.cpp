@@ -356,6 +356,31 @@ const std::vector<EvictionScoreManagerRegisterScoresTestStruct> REGISTER_SCORES_
       { {5, 4, 3, 2, 1},
         {5, 4, 3, 2, 1} }
     },
+    { "ignore_with_skip_in_start_area_init",
+      /* block_size =*/ 2, /* aggregation_mode = */ ov::genai::AggregationMode::SUM, /* max_pool_window_size = */ 1, /* ignore_first_n_blocks = */ 1, /* snapkv_window_size = */ 0,
+      {
+          { {{5.0, 5.0, 5.0, 5.0, 5.0, 5.0},
+             {5.0, 5.0, 5.0, 5.0, 5.0, 5.0}}, {0} },
+      },
+
+      { {5.0, 5.0, 5.0, 5.0, 5.0, 5.0},
+        {5.0, 5.0, 5.0, 5.0, 5.0, 5.0} },
+      { {}, {} }
+    },
+    { "ignore_with_skip_in_start_area_accum",
+      /* block_size =*/ 2, /* aggregation_mode = */ ov::genai::AggregationMode::NORM_SUM, /* max_pool_window_size = */ 1, /* ignore_first_n_blocks = */ 2, /* snapkv_window_size = */ 0,
+      {
+          { {{1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0},
+             {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}}, {} },
+          { {{2.0, 2.0, 2.0, 2.0, 2.0, 2.0},
+             {2.0, 2.0, 2.0, 2.0, 2.0, 2.0}}, {1} }
+      },
+
+      { {3.0, 3.0, 3.0, 3.0},
+        {3.0, 3.0, 3.0, 3.0} },
+      { {4, 3, 2, 1},
+        {4, 3, 2, 1} }
+    },
 };
 
 TEST_P(EvictionScoreManagerRegisterScoresParameterizedTest, ScoresAndCountersAfterRegistrationAreCorrect) {

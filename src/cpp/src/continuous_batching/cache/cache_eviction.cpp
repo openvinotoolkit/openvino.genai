@@ -191,16 +191,22 @@ namespace ov::genai {
         }
     }
 
-    void EvictionScoreManager::_accumulate_layer_scores_to(size_t decoder_layer_idx, const std::vector<double>& src, const std::set<size_t>& skipped_logical_block_ids, std::vector<double>& dst) {
-        std::set<size_t> skip_set_adjusted;
-
-        for (size_t skipped_block_id : skipped_logical_block_ids) {
-            if (skipped_block_id >= m_ignore_first_n_blocks) {
-                skip_set_adjusted.insert(skipped_block_id - m_ignore_first_n_blocks);
-            } // else do not include this block in the adjusted skip set since it is in the start area already
+    namespace {
+        std::set<size_t> adjust_skipped_block_ids(const std::set<size_t>& skipped_logical_block_ids, size_t ignore_first_n_blocks) {
+            std::set<size_t> adjusted;
+            for (size_t skipped_block_id : skipped_logical_block_ids) {
+                if (skipped_block_id >= ignore_first_n_blocks) {
+                    adjusted.insert(skipped_block_id - ignore_first_n_blocks);
+                }
+            }
+            return adjusted;
         }
+    }
+
+    void EvictionScoreManager::_accumulate_layer_scores_to(size_t decoder_layer_idx, const std::vector<double>& src, const std::set<size_t>& skipped_logical_block_ids, std::vector<double>& dst) {
+        std::set<size_t> skip_set_adjusted = adjust_skipped_block_ids(skipped_logical_block_ids, m_ignore_first_n_blocks);
         size_t old_size_in_tokens = dst.size();
-        size_t new_size_in_tokens = src.size() + m_block_size * skipped_logical_block_ids.size();
+        size_t new_size_in_tokens = src.size() + m_block_size * skip_set_adjusted.size();
 
         OPENVINO_ASSERT(new_size_in_tokens >= old_size_in_tokens);
         dst.resize(new_size_in_tokens);
@@ -232,17 +238,18 @@ namespace ov::genai {
     }
 
     void EvictionScoreManager::_initialize_score_with_skips(std::vector<double>& dst, const std::vector<double>& src, const std::set<size_t> skipped_logical_block_ids) {
+        std::set<size_t> skip_set_adjusted = adjust_skipped_block_ids(skipped_logical_block_ids, m_ignore_first_n_blocks);
         // New sequence to track
-        if (skipped_logical_block_ids.empty()) {
+        if (skip_set_adjusted.empty()) {
             dst = src;
         }
         else {
             dst.clear();
-            dst.resize(src.size() + m_block_size * skipped_logical_block_ids.size(), 0.0);
+            dst.resize(src.size() + m_block_size * skip_set_adjusted.size(), 0.0);
             size_t src_idx = 0;
             for (size_t dst_idx = 0; dst_idx < dst.size(); dst_idx++) {
                 size_t curr_logical_block_idx = dst_idx / m_block_size;
-                if (skipped_logical_block_ids.find(curr_logical_block_idx) != skipped_logical_block_ids.end()) {
+                if (skip_set_adjusted.find(curr_logical_block_idx) != skip_set_adjusted.end()) {
                     dst_idx = curr_logical_block_idx * m_block_size + m_block_size - 1;
                     continue;
                 }
