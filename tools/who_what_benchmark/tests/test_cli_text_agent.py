@@ -68,6 +68,44 @@ def test_resolve_json_dataset_path_supports_relative_paths(tmp_path, monkeypatch
     assert resolved == str(dataset_file.resolve())
 
 
+def _write_answers(path, origin, destination):
+    call = {"name": "search_flights", "arguments": {"origin": origin, "destination": destination}}
+    answers = [f"<tool_call>\n{json.dumps(call)}\n</tool_call>"]
+    pd.DataFrame({"prompts": ["Find a flight."], "answers": answers}).to_csv(path)
+    return str(path)
+
+
+def test_tool_call_metric_cli(tmp_path, monkeypatch, caplog):
+    from whowhatbench import wwb
+
+    gt_path = _write_answers(tmp_path / "gt.csv", "MAD", "LHR")
+    target_path = _write_answers(tmp_path / "target.csv", "LHR", "MAD")
+    output_dir = tmp_path / "output"
+    args = ["wwb", "--gt-data", gt_path, "--target-data", target_path, "--output", str(output_dir), "--verbose"]
+    monkeypatch.setattr(wwb, "load_tokenizer", lambda args: None)
+    monkeypatch.setattr(sys, "argv", args + ["--model-type", "text-agent", "--metrics", "tool_call"])
+
+    wwb.main()
+
+    metrics = pd.read_csv(output_dir / "metrics.csv")
+    assert metrics["tool_call"].tolist() == [0]
+    assert metrics["tool_call_invalid"].tolist() == [0]
+    assert "similarity" not in metrics
+    assert "## tool_call value:0.0000" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("model_type", "metric"), [("text", "tool_call"), ("text-chat", "tool_call"), ("text-agent", "divergency")]
+)
+def test_unsupported_metric_is_rejected(model_type, metric, monkeypatch):
+    from whowhatbench import wwb
+
+    monkeypatch.setattr(sys, "argv", ["wwb", "--gt-data", "gt.csv", "--model-type", model_type, "--metrics", metric])
+
+    with pytest.raises(ValueError, match=f"For --model-type {model_type}, only --metrics"):
+        wwb.check_args(wwb.parse_args())
+
+
 def _create_messages_dataset(path, as_jsonl=False, use_real_prompt=False):
     if use_real_prompt:
         record = json.loads(real_messages_path.read_text(encoding="utf-8").splitlines()[0])
