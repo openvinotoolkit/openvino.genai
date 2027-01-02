@@ -231,6 +231,35 @@ def normalize_lora_adapters_and_alphas(adapters, alphas):
     return list(adapters), list(alphas)
 
 
+def get_peft_lora_scale(adapter_path):
+    """Return the scale PEFT applies to a LoRA adapter (lora_alpha / r), or None if unknown.
+
+    PEFT reads lora_alpha and r from adapter_config.json, while OpenVINO GenAI uses
+    the user alpha as the final weight. This value tells how much they differ.
+    """
+    path = Path(adapter_path)
+    config_path = path / "adapter_config.json" if path.is_dir() else path.parent / "adapter_config.json"
+    if not config_path.is_file():
+        return None
+
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return None
+
+    r = config.get("r")
+    lora_alpha = config.get("lora_alpha")
+    if not r or lora_alpha is None:
+        return None
+    if config.get("rank_pattern") or config.get("alpha_pattern"):
+        return None
+
+    if config.get("use_rslora", False):
+        return lora_alpha / (r**0.5)
+    return lora_alpha / r
+
+
 def apply_peft_adapters(model, adapters, alphas, merged_adapter_name="merged_lora"):
     adapters, alphas = normalize_lora_adapters_and_alphas(adapters, alphas)
 

@@ -35,6 +35,7 @@ from .utils import (
     get_json_config,
     normalize_lora_adapters_and_alphas,
     patch_transformers_gguf_support,
+    get_peft_lora_scale,
 )
 
 # hide transformers progress bar
@@ -131,6 +132,15 @@ def _create_genai_adapter_config(adapters=None, alphas=None, *, none_if_empty=Fa
 
     adapters, alphas = normalize_lora_adapters_and_alphas(adapters, alphas)
     for adapter, alpha in zip(adapters, alphas):
+        peft_scale = get_peft_lora_scale(adapter)
+        if peft_scale is not None and abs(peft_scale - 1.0) > 1e-6:
+            logger.warning(
+                "LoRA adapter %s: adapter_config.json gives lora_alpha/r = %g. "
+                "With --alphas %g, PEFT (--hf) applies scale %g but OpenVINO GenAI applies %g "
+                "(GenAI uses alpha as the final weight). To compare against a --hf run with the "
+                "same --alphas, use --alphas %g for --genai.",
+                adapter, peft_scale, alpha, alpha * peft_scale, alpha, alpha * peft_scale,
+            )
         ov_adapter = openvino_genai.Adapter(adapter)
         adapter_config.add(ov_adapter, alpha)
     return adapter_config

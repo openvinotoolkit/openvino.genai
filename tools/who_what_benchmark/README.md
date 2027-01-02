@@ -76,6 +76,18 @@ wwb --target-model phi-3-openvino --gt-data gt.csv --model-type text --genai
 > **NOTE**: for llama.cpp in `--model-type text`, use `--llamacpp-n-ctx` to set context window size; if omitted, WWB uses 8192.<br>
 > **NOTE**: for Mixture-of-Experts models with MoE offloading on GPU, use `--les-predictor predictor.safetensors` (with `--genai`) to enable lookahead expert scheduling, e.g. `--ov-config '{"OFFLOAD_RATIO": 50}'`. It speeds up decoding without changing the outputs.<br>
 
+#### Text-generation models with LoRA
+```sh
+# Collect ground truth with the LoRA adapter applied through PEFT
+wwb --base-model Qwen/Qwen2.5-0.5B-Instruct --gt-data lora_gt.csv --model-type text --adapters path/to/lora_adapter --alphas 1.0 --hf
+
+# Measure similarity for OpenVINO GenAI with the same adapter
+wwb --target-model qwen2.5-0.5b-openvino --gt-data lora_gt.csv --model-type text --adapters path/to/lora_adapter/adapter_model.safetensors --alphas 2.0 --genai
+```
+
+> **NOTE**: PEFT (`--hf`) multiplies `--alphas` by `lora_alpha / r` from `adapter_config.json`, while OpenVINO GenAI (`--genai`) uses `--alphas` as the final weight.
+> To compare the same adapter, pass `--alphas` multiplied by `lora_alpha / r` for `--genai`. In the example above, `lora_alpha=16` and `r=8`, so `--genai` uses `2.0`. WWB prints a warning when the two differ.
+
 When speculative decoding is active, generated CSV files include draft processed, candidate,
 accepted and rejected token counts, plus acceptance and miss rates. Rates are unavailable
 when accepted tokens are reported without a candidate count. In the batched continuous
