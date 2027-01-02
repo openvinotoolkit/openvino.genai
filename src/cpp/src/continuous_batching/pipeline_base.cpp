@@ -383,7 +383,9 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
         }
 
         auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
+            encoded_images.empty() && encoded_videos.empty() && encoded_audios.empty()
+                ? normalize_text_only_prompt(prompt)
+                : m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
 
         m_inputs_embedder->set_prompt_formatting(
             sampling_params[i].apply_chat_template ? PromptFormatting::NeedsTemplate : PromptFormatting::Raw);
@@ -806,7 +808,9 @@ GenerationHandle ContinuousBatchingPipeline::IContinuousBatchingPipeline::add_re
         }
 
         const auto [unified_prompt, image_sequence, video_sequence, audio_sequence] =
-            m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
+            encoded_images.empty() && encoded_videos.empty() && encoded_audios.empty()
+                ? normalize_text_only_prompt(prompt)
+                : m_inputs_embedder->normalize_prompt(prompt, 0, 0, 0, encoded_images, encoded_videos, encoded_audios);
         const bool capture_prompt_ids = sampling_params.is_prompt_lookup() ||
                                         sampling_params.is_assisting_generation() ||
                                         reads_prompt_ids(sampling_params);
