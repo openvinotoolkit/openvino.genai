@@ -1,6 +1,7 @@
 // Copyright (C) 2023-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include "lazy_prompt_embeds.hpp"
 #include "continuous_batching/pipeline_base.hpp"
 #include "generation_stream.hpp"
 
@@ -330,6 +331,8 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
     std::vector<ov::Tensor> original_prompt_ids_list;
     std::vector<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs_list;
 
+    // Unregisters lazy prompts when generate() returns or throws; declared before the results so it outlives them.
+    std::vector<LazyPromptEmbedsRegistry::Guard> lazy_prompt_guards;
     std::vector<VLMPerfMetrics> vlm_perf_metrics(prompts.size());
     bool recalculate_merged_embeddings = images_vector.size() > 0 || videos_vector.size() > 0;
 
@@ -391,18 +394,33 @@ ContinuousBatchingPipeline::IContinuousBatchingPipeline::generate(
         size_t cache_size_before = prepare_prompt_ids(prompt, sampling_params[i]);
 
         prepare_inputs_embedder(sampling_params[i]);
-        input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
-            unified_prompt,
-            encoded_images,
-            encoded_videos,
-            encoded_audios,
-            vlm_perf_metrics[i],
-            recalculate_merged_embeddings,
-            image_sequence,
-            video_sequence,
-            audio_sequence,
-            {}
-        ));
+
+        // Text-only prompt: pass the token ids and let the sequence group embed them chunk by chunk, so the
+        // [1, prompt_len, hidden_size] f32 prompt embeddings (~3.5 GB at 128K) are never materialized.
+        std::shared_ptr<LazyPromptEmbeds> lazy_embeds;
+        ov::Tensor lazy_token_ids;
+        if (supports_lazy_prompt_embeds() && encoded_images.empty() && encoded_videos.empty() &&
+            encoded_audios.empty() && !utils::is_lazy_prompt_embeds_disabled()) {
+            lazy_embeds = m_inputs_embedder->get_lazy_text_inputs_embeds(unified_prompt, lazy_token_ids, vlm_perf_metrics[i]);
+        }
+        if (lazy_embeds) {
+            LazyPromptEmbedsRegistry::add(lazy_token_ids, lazy_embeds);
+            lazy_prompt_guards.emplace_back(lazy_token_ids);
+            input_embeds_list.emplace_back(lazy_token_ids);
+        } else {
+            input_embeds_list.emplace_back(m_inputs_embedder->get_inputs_embeds(
+                unified_prompt,
+                encoded_images,
+                encoded_videos,
+                encoded_audios,
+                vlm_perf_metrics[i],
+                recalculate_merged_embeddings,
+                image_sequence,
+                video_sequence,
+                audio_sequence,
+                {}
+            ));
+        }
 
         extract_audio_prompt_ids(sampling_params[i], cache_size_before);
 

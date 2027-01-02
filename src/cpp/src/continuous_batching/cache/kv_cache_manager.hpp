@@ -4,6 +4,7 @@
 #pragma once
 
 #include <vector>
+#include <algorithm>
 #include <list>
 
 #include "openvino/runtime/tensor.hpp"
@@ -29,6 +30,15 @@ class KVCacheManager : public ICacheManager {
         ov::Tensor tensor;
     };
     std::vector<QSAIndexCache> m_qsa_index_caches;
+    // Optional per-layer upper bound on the number of allocated KV blocks (sliding-window layers). Empty = unbounded.
+    std::vector<size_t> m_layer_block_caps;
+
+    size_t layer_num_blocks(size_t decoder_layer_id, size_t num_kv_blocks) const {
+        if (decoder_layer_id < m_layer_block_caps.size()) {
+            return std::min(num_kv_blocks, m_layer_block_caps[decoder_layer_id]);
+        }
+        return num_kv_blocks;
+    }
 
     static bool is_qsa_index_cache_input(const std::string& name) {
         // Per-layer caches of sparse attention (PagedQSAIndexer), paged by the same block table as the KV cache.
@@ -189,6 +199,12 @@ public:
         }
     }
 
+    /// Sets a per-layer cap on allocated KV blocks (used for sliding-window layers). Must be called before allocation.
+    void set_layer_block_caps(std::vector<size_t> caps) {
+        OPENVINO_ASSERT(m_num_allocated_kv_blocks == 0, "Layer block caps must be set before KV cache allocation");
+        m_layer_block_caps = std::move(caps);
+    }
+
     bool has_qsa_index_caches() const {
         return !m_qsa_index_caches.empty();
     }
@@ -249,8 +265,16 @@ public:
 
             if (m_context) {// Allocate KV caches
                 for (size_t decoder_layer_id = 0; decoder_layer_id < m_num_layers; ++decoder_layer_id) {
-                    ov::Shape value_cache_shape = set_kv_blocks(m_value_shapes[decoder_layer_id], num_kv_blocks);
-                    ov::Shape key_cache_shape = set_kv_blocks(m_key_shapes[decoder_layer_id], num_kv_blocks);
+                    const size_t layer_blocks = layer_num_blocks(decoder_layer_id, num_kv_blocks);
+                    ov::Shape value_cache_shape = set_kv_blocks(m_value_shapes[decoder_layer_id], layer_blocks);
+                    ov::Shape key_cache_shape = set_kv_blocks(m_key_shapes[decoder_layer_id], layer_blocks);
+
+                    if (m_key_cache.size() > decoder_layer_id && m_key_cache[decoder_layer_id] &&
+                        m_key_cache[decoder_layer_id].get_shape() == key_cache_shape &&
+                        m_value_cache[decoder_layer_id].get_shape() == value_cache_shape) {
+                        // this layer is already at its (capped) size
+                        continue;
+                    }
 
                     ov::Tensor key_cache = m_context.create_tensor(get_key_cache_precision(decoder_layer_id), key_cache_shape);
                     ov::Tensor value_cache = m_context.create_tensor(get_value_cache_precision(decoder_layer_id), value_cache_shape);
@@ -279,8 +303,9 @@ public:
                 }
             } else {
                 for (size_t decoder_layer_id = 0; decoder_layer_id < m_num_layers; ++decoder_layer_id) {
-                    ov::Shape value_cache_shape = set_kv_blocks(m_value_shapes[decoder_layer_id], num_kv_blocks);
-                    ov::Shape key_cache_shape = set_kv_blocks(m_key_shapes[decoder_layer_id], num_kv_blocks);
+                    const size_t layer_blocks = layer_num_blocks(decoder_layer_id, num_kv_blocks);
+                    ov::Shape value_cache_shape = set_kv_blocks(m_value_shapes[decoder_layer_id], layer_blocks);
+                    ov::Shape key_cache_shape = set_kv_blocks(m_key_shapes[decoder_layer_id], layer_blocks);
 
                     ov::element::Type key_precision = get_key_cache_precision(decoder_layer_id);
                     ov::element::Type value_precision = get_value_cache_precision(decoder_layer_id);
@@ -418,6 +443,12 @@ public:
     }
 
     void clear() override {
+        if (m_context) {
+            // Remote (GPU) tensors stay pinned by the infer request until the next infer, so dropping them here
+            // does not free memory and the next allocate_cache_if_needed() would keep old and new caches alive
+            // at once (2x peak). Keep the allocation; block manager reset makes the blocks reusable.
+            return;
+        }
         for (size_t decoder_layer_id = 0; decoder_layer_id < m_num_layers; ++decoder_layer_id) {
             m_key_cache[decoder_layer_id] = ov::Tensor();
             m_value_cache[decoder_layer_id] = ov::Tensor();

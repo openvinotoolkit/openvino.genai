@@ -936,7 +936,7 @@ public:
                         }
                     } else if (sequence_group_type == SequenceGroupType::EMBEDDINGS) {
                         const auto& generated_embeds = sequence->get_generated_ids_embeds();
-                        const float* src = position_id < prompt_len ? sequence_group->get_input_embeds()[position_id].data() :  generated_embeds[position_id - prompt_len].data();
+                        const float* src = position_id < prompt_len ? sequence_group->get_input_embed(position_id) :  generated_embeds[position_id - prompt_len].data();
                         std::copy_n(src, hidden_size, inputs_embeds_data + token_id * hidden_size);
                         if (m_mtp_draft_positions) {
                             position_ids_data[position_ids_idx] = position_id;
@@ -1633,7 +1633,7 @@ private:
                         block_indices_data += num_blocks;
                         filled_blocks_per_layer[layer_idx] += num_blocks;
                     } else {
-                        auto seq_id_to_select_logical_idx_map = seq_id_to_select_logical_idx_maps[layer_idx];
+                        const auto& seq_id_to_select_logical_idx_map = seq_id_to_select_logical_idx_maps[layer_idx];
                         if (seq_id_to_select_logical_idx_map.find(seq_id) == seq_id_to_select_logical_idx_map.end()) {
                             continue;  // sequence not being present in layer-specific map means it should be skipped entirely
                         }
@@ -1716,6 +1716,8 @@ private:
         std::vector<size_t> num_blocks_per_layer(num_layers);
 
         std::vector<std::map<size_t, std::vector<size_t>>> seq_id_to_select_logical_idx_map(m_num_decoder_layers);
+        // No skipped blocks: every block is selected in order, so no index vectors are needed (empty map = fill all).
+        const bool select_all = seq_id_to_skipped_blocks_map.empty();
         size_t num_sequence_groups = scheduler_output.m_scheduled_sequence_groups_ids.size();
         for (size_t layer_idx = 0; layer_idx < num_layers; layer_idx++) {
             for (size_t i = 0; i < num_sequence_groups; ++i) {
@@ -1744,9 +1746,11 @@ private:
                     }
                     else
                     {
-                        auto& vec = seq_id_to_select_logical_idx_map[layer_idx][seq_id];
-                        vec.resize(num_blocks);
-                        std::iota(vec.begin(), vec.end(), 0);
+                        if (!select_all) {
+                            auto& vec = seq_id_to_select_logical_idx_map[layer_idx][seq_id];
+                            vec.resize(num_blocks);
+                            std::iota(vec.begin(), vec.end(), 0);
+                        }
                         num_blocks_per_layer[layer_idx] += num_blocks;
                     }
                 }
@@ -1758,6 +1762,9 @@ private:
             m_request.get_tensor(tensor_names[i]).set_shape({num_blocks_per_layer[i]});
         }
 
+        if (select_all) {
+            seq_id_to_select_logical_idx_map.clear();
+        }
         _fill_indices_from_block_tables(tensor_names, sequence_groups, scheduler_output, seq_id_to_select_logical_idx_map);
     }
 

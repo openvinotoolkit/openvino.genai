@@ -185,7 +185,12 @@ private:
 public:
     struct Output {
         struct KVPagedAttentionData {
+            // Owned copy (set_kv_block_tables()) or, for the scheduler, a reference to the block manager's table
+            // (set_kv_block_tables_ref()): a copy is layers x blocks shared_ptr copies (atomic refcount updates) every
+            // step. A referenced table is only read while the step that scheduled it runs; the block manager does not
+            // change it in between.
             std::vector<BlocksPerLayer> block_tables;
+            const std::vector<BlocksPerLayer>* block_tables_ref = nullptr;
             size_t num_processed_tokens_before = 0;
             size_t score_aggregation_window = 0;
             bool has_score_aggregation_window = false;
@@ -226,6 +231,17 @@ public:
                                  size_t num_processed_tokens_before = 0) {
             KVPagedAttentionData& kv_data = m_kv_paged_attention_data[seq_id];
             kv_data.block_tables = block_tables;
+            kv_data.block_tables_ref = nullptr;
+            kv_data.num_processed_tokens_before = num_processed_tokens_before;
+        }
+
+        // Same as set_kv_block_tables(), without the copy: `block_tables` must outlive this Output's use.
+        void set_kv_block_tables_ref(uint64_t seq_id,
+                                     const std::vector<BlocksPerLayer>& block_tables,
+                                     size_t num_processed_tokens_before = 0) {
+            KVPagedAttentionData& kv_data = m_kv_paged_attention_data[seq_id];
+            kv_data.block_tables.clear();
+            kv_data.block_tables_ref = &block_tables;
             kv_data.num_processed_tokens_before = num_processed_tokens_before;
         }
 
@@ -259,7 +275,8 @@ public:
         }
 
         const std::vector<BlocksPerLayer>& get_kv_block_tables(uint64_t seq_id) const {
-            return get_kv_paged_attention_data(seq_id).block_tables;
+            const auto& kv_data = get_kv_paged_attention_data(seq_id);
+            return kv_data.block_tables_ref ? *kv_data.block_tables_ref : kv_data.block_tables;
         }
 
         const KVPagedAttentionData& get_kv_paged_attention_data(uint64_t seq_id) const {
@@ -478,6 +495,14 @@ public:
 
     void free_sequence(uint64_t seq_id) {
         m_cache_orchestrator->free_sequence(seq_id);
+    }
+
+    bool has_sliding_window_trimming() const {
+        return m_cache_orchestrator->has_sliding_window_trimming();
+    }
+
+    size_t trim_sliding_window(uint64_t seq_id, size_t processed_tokens) {
+        return m_cache_orchestrator->trim_sliding_window(seq_id, processed_tokens);
     }
 
     void fork_sequence(uint64_t parent_id, uint64_t child_id) {
@@ -1380,9 +1405,9 @@ private:
             return;
         }
 
-        scheduler_output.set_kv_block_tables(seq_id,
-                             m_cache_orchestrator->get_kv_block_tables(seq_id),
-                             sequence_group->get_num_processed_tokens());
+        scheduler_output.set_kv_block_tables_ref(seq_id,
+                                 m_cache_orchestrator->get_kv_block_tables(seq_id),
+                                 sequence_group->get_num_processed_tokens());
         scheduler_output.set_score_aggregation_window(seq_id, _schedule_scores_to_aggregate(sequence_group));
         const size_t num_processed_tokens_after_chunk = sequence_group->get_num_processed_tokens() +
                                                         sequence_group->get_num_scheduled_tokens();

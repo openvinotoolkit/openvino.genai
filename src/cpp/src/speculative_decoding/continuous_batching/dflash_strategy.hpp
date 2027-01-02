@@ -38,6 +38,8 @@ public:
              const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
              const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
 
+    bool supports_lazy_prompt_embeds() const override { return true; }
+
 protected:
     DFlashDecodingImpl() = default;
     void align_request_pair_processed_prefix(uint64_t request_id) override;

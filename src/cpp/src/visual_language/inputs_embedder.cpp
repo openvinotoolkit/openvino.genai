@@ -412,6 +412,12 @@ ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt, const st
     return m_impl->get_inputs_embeds(prompt, images, metrics, recalculate_merged_embeddings, image_sequence);
 }
 
+std::shared_ptr<LazyPromptEmbeds> InputsEmbedder::get_lazy_text_inputs_embeds(const std::string& prompt,
+                                                                              ov::Tensor& token_ids,
+                                                                              ov::genai::VLMPerfMetrics& metrics) {
+    return m_impl->get_lazy_text_inputs_embeds(prompt, token_ids, metrics);
+}
+
 ov::Tensor InputsEmbedder::get_inputs_embeds(const std::string& prompt,
                                              const std::vector<ov::genai::EncodedImage>& images,
                                              const std::vector<ov::genai::EncodedVideo>& videos,

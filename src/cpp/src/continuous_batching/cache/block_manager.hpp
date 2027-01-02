@@ -48,6 +48,11 @@ public:
         ++m_ref_count;
     }
 
+    /// Marks the block as permanently referenced (used for the sliding-window placeholder block).
+    void pin() {
+        m_ref_count = 1 << 30;
+    }
+
     void release() {
         OPENVINO_ASSERT(m_ref_count > 0);
         --m_ref_count;
@@ -229,6 +234,12 @@ class BlockAllocator {
     // see https://stackoverflow.com/questions/13157164/why-isnt-stdlist-size-constant-time
     std::vector<size_t> m_free_blocks_num;
     size_t m_total_num_blocks;
+    // Per-layer cap on the number of blocks (sliding-window layers); max() = uncapped. m_layer_total_blocks tracks actual per-layer totals.
+    std::vector<size_t> m_layer_block_caps;
+    std::vector<size_t> m_layer_total_blocks;
+    // Placeholder entry used in block tables for blocks of sliding-window layers that have left the window and were released.
+    CacheBlock::Ptr m_window_placeholder;
+    bool m_per_layer_release = false;
     friend class CacheStateDumper;
     size_t m_num_layers;
     bool m_enable_prefix_caching;
@@ -334,17 +345,31 @@ public:
      * @param num_layers The number of separate block-table layers associated with the allocator.
      * Blocks returned will be vectors with this size, each vector entry to be associated with a separate cache layer.
      */
-    BlockAllocator(size_t num_blocks, bool enable_prefix_caching, size_t num_layers = 1) :
-            m_total_num_blocks(num_blocks), m_num_layers(num_layers), m_enable_prefix_caching(enable_prefix_caching), m_overwriteable_blocks(num_layers) {
+    BlockAllocator(size_t num_blocks, bool enable_prefix_caching, size_t num_layers = 1,
+                   std::vector<size_t> layer_block_caps = {}) :
+            m_total_num_blocks(num_blocks), m_layer_block_caps(std::move(layer_block_caps)), m_num_layers(num_layers),
+            m_enable_prefix_caching(enable_prefix_caching), m_overwriteable_blocks(num_layers) {
         OPENVINO_ASSERT(num_layers != 0, "num_layers must be non-zero");
+        if (m_layer_block_caps.empty()) {
+            m_layer_block_caps.assign(num_layers, std::numeric_limits<size_t>::max());
+        }
+        OPENVINO_ASSERT(m_layer_block_caps.size() == num_layers, "layer_block_caps must have one entry per layer");
+        m_layer_total_blocks.resize(num_layers);
+        for (size_t l = 0; l < num_layers; ++l) {
+            m_layer_total_blocks[l] = std::min(num_blocks, m_layer_block_caps[l]);
+        }
+        m_per_layer_release = std::any_of(m_layer_block_caps.begin(), m_layer_block_caps.end(),
+                                          [](size_t cap) { return cap != std::numeric_limits<size_t>::max(); });
+        m_window_placeholder = std::make_shared<CacheBlock>(0);
+        m_window_placeholder->pin();
         OPENVINO_ASSERT(num_blocks <= static_cast<size_t>(std::numeric_limits<int>::max()),
                         "num_blocks ", num_blocks, " exceeds the maximum allowed block index (", std::numeric_limits<int>::max(), ")");
         m_free_blocks.resize(m_num_layers);
         if (num_blocks > 0) {
-            m_free_blocks_num = std::vector<size_t>(num_layers, num_blocks);
-            for (auto& per_layer_block_list : m_free_blocks) {
-                for (size_t block_id = 0; block_id < m_total_num_blocks; ++block_id) {
-                    per_layer_block_list.push_back(std::make_shared<CacheBlock>(static_cast<int>(block_id)));
+            m_free_blocks_num = m_layer_total_blocks;
+            for (size_t l = 0; l < m_num_layers; ++l) {
+                for (size_t block_id = 0; block_id < m_layer_total_blocks[l]; ++block_id) {
+                    m_free_blocks[l].push_back(std::make_shared<CacheBlock>(static_cast<int>(block_id)));
                 }
             }
         } else {
@@ -354,11 +379,11 @@ public:
 
     ~BlockAllocator() {
         // sanity check to validate that all blocks are freed
-        for (auto& free_block : m_free_blocks_num) {
-            const size_t free_and_overwritable_block_cnt = free_block + num_overwriteable_blocks();
-            if (m_total_num_blocks != free_and_overwritable_block_cnt) {
+        for (size_t l = 0; l < m_free_blocks_num.size(); ++l) {
+            const size_t free_and_overwritable_block_cnt = m_free_blocks_num[l] + num_overwriteable_blocks();
+            if (m_layer_total_blocks[l] != free_and_overwritable_block_cnt) {
                 GENAI_ERR("BlockAllocator leaked blocks. Expected num free blocks: %zu, actual: %zu",
-                          m_total_num_blocks,
+                          m_layer_total_blocks[l],
                           free_and_overwritable_block_cnt);
             }
         }
@@ -368,18 +393,28 @@ public:
         OPENVINO_ASSERT(new_block_count <= static_cast<size_t>(std::numeric_limits<int>::max()),
                         "new_block_count ", new_block_count, " exceeds the maximum allowed block index (", std::numeric_limits<int>::max(), ")");
         OPENVINO_ASSERT(new_block_count > m_total_num_blocks, "New blocks number should be more than previous blocks number.");
-        size_t added_blocks = new_block_count - m_total_num_blocks;
-        for (size_t idx = 0; idx < m_free_blocks_num.size(); ++idx) {
-            m_free_blocks_num[idx] += added_blocks;
-        }
-        for (auto& per_layer_block_list : m_free_blocks) {
-            for (size_t block_id = m_total_num_blocks; block_id < new_block_count; ++block_id) {
-                per_layer_block_list.push_back(std::make_shared<CacheBlock>(static_cast<int>(block_id)));
+        for (size_t l = 0; l < m_num_layers; ++l) {
+            const size_t layer_target = std::min(new_block_count, m_layer_block_caps[l]);
+            if (layer_target <= m_layer_total_blocks[l]) {
+                continue;
             }
+            for (size_t block_id = m_layer_total_blocks[l]; block_id < layer_target; ++block_id) {
+                m_free_blocks[l].push_back(std::make_shared<CacheBlock>(static_cast<int>(block_id)));
+            }
+            m_free_blocks_num[l] += layer_target - m_layer_total_blocks[l];
+            m_layer_total_blocks[l] = layer_target;
         }
         m_total_num_blocks = new_block_count;
     }
 
+
+    const CacheBlock::Ptr& get_window_placeholder() const {
+        return m_window_placeholder;
+    }
+
+    bool is_window_placeholder(const CacheBlock::Ptr& block) const {
+        return block.get() == m_window_placeholder.get();
+    }
 
     /**
      * Returns the number of free blocks for a given layer.
@@ -611,6 +646,26 @@ public:
     void free(const BlocksPerLayer& blocks_for_all_layers,
               std::map<uint64_t, BlocksPerLayer>& cached_blocks) {
         OPENVINO_ASSERT(blocks_for_all_layers.size() == m_num_layers);
+        if (m_per_layer_release ||
+            std::any_of(blocks_for_all_layers.begin(), blocks_for_all_layers.end(),
+                        [this](const CacheBlock::Ptr& b) { return is_window_placeholder(b); })) {
+            // Sliding-window trimming releases blocks per layer (a forked sibling may have trimmed a shared block
+            // in some layers only), so reference counts of the same logical block can differ between layers.
+            // Free each layer independently and skip placeholders.
+            OPENVINO_ASSERT(!m_enable_prefix_caching, "sliding-window block trimming is incompatible with prefix caching");
+            for (size_t layer_idx = 0; layer_idx < m_num_layers; ++layer_idx) {
+                const auto& block_ptr = blocks_for_all_layers[layer_idx];
+                if (is_window_placeholder(block_ptr)) {
+                    continue;
+                }
+                block_ptr->release();
+                if (block_ptr->is_free()) {
+                    m_free_blocks[layer_idx].push_back(block_ptr);
+                    ++m_free_blocks_num[layer_idx];
+                }
+            }
+            return;
+        }
         for (size_t i = 0; i < m_num_layers; i++) {
             auto& block_ptr = blocks_for_all_layers[i];
             block_ptr->release();
@@ -828,8 +883,12 @@ public:
      */
     float get_used_percentage() const {
         size_t sum = 0;
-        for (size_t layer_idx = 0; layer_idx < m_num_layers; layer_idx++) sum += num_free_blocks(layer_idx);
-        return static_cast<float>(m_num_layers * m_total_num_blocks - sum) / (m_num_layers * m_total_num_blocks) * 100;
+        size_t total = 0;
+        for (size_t layer_idx = 0; layer_idx < m_num_layers; layer_idx++) {
+            sum += num_free_blocks(layer_idx);
+            total += m_layer_total_blocks[layer_idx];
+        }
+        return static_cast<float>(total - sum) / total * 100;
     }
 
     /**
@@ -841,6 +900,7 @@ public:
 
     void clear() {
         m_total_num_blocks = 0;
+        std::fill(m_layer_total_blocks.begin(), m_layer_total_blocks.end(), size_t{0});
         m_free_blocks_num = std::vector<size_t>(m_num_layers, 0);
         for (auto& per_layer_block_list : m_free_blocks) {
             per_layer_block_list.clear();
@@ -892,6 +952,8 @@ private:
     }
     friend class CacheStateDumper;
     BlockAllocator m_allocator;
+    std::vector<size_t> m_layer_sliding_windows;  // 0 = full attention; empty = no trimming
+    size_t m_reference_layer = 0;
     bool m_enable_prefix_caching;
     size_t m_block_size;
     size_t m_num_layers;
@@ -1224,12 +1286,24 @@ public:
      */
     BlockManager(int num_blocks, bool enable_prefix_caching, size_t block_size, size_t num_layers = 1,
                  size_t fixed_blocks_per_sequence = 0, bool restore_latest_prefix_block_only = false,
-                 size_t max_total_blocks = 0)
-        : m_allocator(num_blocks, enable_prefix_caching, num_layers), m_enable_prefix_caching(enable_prefix_caching), m_block_size(block_size),
+                 size_t max_total_blocks = 0,
+                 std::vector<size_t> layer_block_caps = {},
+                 std::vector<size_t> layer_sliding_windows = {})
+        : m_allocator(num_blocks, enable_prefix_caching, num_layers, std::move(layer_block_caps)),
+        m_layer_sliding_windows(std::move(layer_sliding_windows)),
+        m_enable_prefix_caching(enable_prefix_caching), m_block_size(block_size),
         m_num_layers(num_layers), m_fixed_blocks_per_sequence(fixed_blocks_per_sequence),
         m_max_total_blocks(max_total_blocks),
         m_restore_latest_prefix_block_only(restore_latest_prefix_block_only) {
         OPENVINO_ASSERT(num_layers != 0, "num_layers must be non-zero");
+        for (size_t l = 0; l < m_layer_sliding_windows.size(); ++l) {
+            if (m_layer_sliding_windows[l] == 0) {
+                m_reference_layer = l;
+                break;
+            }
+        }
+        OPENVINO_ASSERT(m_layer_sliding_windows.empty() || (m_layer_sliding_windows.size() == num_layers && !enable_prefix_caching),
+                        "Sliding-window block trimming needs one window per block-table layer and disabled prefix caching");
         OPENVINO_ASSERT(!restore_latest_prefix_block_only || enable_prefix_caching,
                         "Latest prefix block restore requires prefix caching to be enabled");
         OPENVINO_ASSERT(max_total_blocks == 0 || static_cast<size_t>(num_blocks) <= max_total_blocks,
@@ -1715,7 +1789,59 @@ public:
      * @return The number of cache blocks available to be assigned to new sequences.
      */
     size_t num_free_blocks() const {
-        return m_allocator.num_free_blocks(0); // relying on the invariant that all layers have identical number of blocks
+        // All layers have the same number of logical blocks; with sliding-window trimming the full-attention
+        // layers (no window) are the reference since they hold the complete logical sequence.
+        return m_allocator.num_free_blocks(m_reference_layer);
+    }
+
+    /**
+     * Releases physical blocks of sliding-window layers that are no longer reachable by any future attention step.
+     * The logical block table keeps its full length: released entries are replaced by a shared placeholder block
+     * (the attention kernel skips the out-of-window blocks, so their content is never read).
+     * @param seq_id Sequence identifier.
+     * @param processed_tokens Number of tokens whose KV is already in the cache for this sequence.
+     * @param max_rollback_tokens Maximal number of tokens that can still be rolled back (speculative decoding).
+     * @return Number of physical blocks released (summed over layers).
+     */
+    size_t trim_sliding_window(uint64_t seq_id, size_t processed_tokens, size_t max_rollback_tokens) {
+        if (m_layer_sliding_windows.empty()) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        auto table_it = m_block_table.find(seq_id);
+        if (table_it == m_block_table.end() || table_it->second.size() != m_num_layers) {
+            return 0;
+        }
+        auto& tables = table_it->second;
+        const size_t logical_start = get_block_table_logical_start_unlocked(seq_id);
+        OPENVINO_ASSERT(logical_start == 0, "Sliding-window trimming does not support restored prefixes");
+        const size_t kept_tokens_from = processed_tokens > max_rollback_tokens ? processed_tokens - max_rollback_tokens : 0;
+        size_t released = 0;
+        for (size_t layer = 0; layer < m_num_layers; ++layer) {
+            const size_t window = m_layer_sliding_windows[layer];
+            if (window == 0 || kept_tokens_from + 1 <= window) {
+                continue;
+            }
+            // first token that can still be attended to by a step starting at kept_tokens_from, minus one block of slack
+            const size_t first_needed_token = kept_tokens_from + 1 - window;
+            const size_t first_needed_block = first_needed_token / m_block_size;
+            const size_t keep_from = first_needed_block > 0 ? first_needed_block - 1 : 0;
+            auto& table = tables[layer];
+            const size_t limit = std::min(keep_from, table.size());
+            for (size_t i = limit; i-- > 0;) {
+                if (m_allocator.is_window_placeholder(table[i])) {
+                    break;  // everything below is already released
+                }
+                m_allocator.free(table[i], layer);
+                table[i] = m_allocator.get_window_placeholder();
+                ++released;
+            }
+        }
+        return released;
+    }
+
+    bool has_sliding_window_trimming() const {
+        return !m_layer_sliding_windows.empty();
     }
 
     /// @return Number of blocks currently taken out of the pool.

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <list>
@@ -171,7 +172,9 @@ public:
             ov::InferRequest& infer_request,
             SchedulerConfig& config,
             std::function<size_t(const std::string&, size_t)> get_available_memory,
-            size_t hidden_state_bytes_per_token = 0) {
+            size_t hidden_state_bytes_per_token = 0,
+            std::vector<size_t> kv_sliding_windows = {},
+            bool force_per_layer_block_indices = false) {
         config.validate();
 
         auto orchestrator = std::make_shared<CacheOrchestrator>();
@@ -197,7 +200,7 @@ public:
         config.num_linear_attention_blocks = num_la_blocks;
 
         if (kv_mgr) {
-            orchestrator->register_kv_cache(std::move(kv_mgr), config);
+            orchestrator->register_kv_cache(std::move(kv_mgr), config, kv_sliding_windows, force_per_layer_block_indices);
         }
         if (la_mgr) {
             orchestrator->register_linear_attention_cache(std::move(la_mgr), config, cache_interval,
@@ -927,6 +930,33 @@ public:
         return it != m_cache_managers.end() ? it->second->get_num_layers() : 0;
     }
 
+    // Tokens by which a sequence can still be rolled back (speculative decoding) after a trim.
+    static constexpr size_t SWA_TRIM_ROLLBACK_TOKENS = 128;
+
+    static size_t swa_trim_max_sequences() {
+        if (const char* v = std::getenv("OV_GENAI_SWA_KV_TRIM_SEQS")) {
+            const long n = std::atol(v);
+            if (n > 0) {
+                return static_cast<size_t>(n);
+            }
+        }
+        return 1;
+    }
+
+    /// @brief Releases KV blocks of sliding-window layers that left the window (no-op if trimming is disabled).
+    size_t trim_sliding_window(uint64_t seq_id, size_t processed_tokens) {
+        const auto it = m_block_managers.find(CacheType::KV_CACHE);
+        if (it == m_block_managers.end() || !it->second->has_sliding_window_trimming()) {
+            return 0;
+        }
+        return it->second->trim_sliding_window(seq_id, processed_tokens, SWA_TRIM_ROLLBACK_TOKENS);
+    }
+
+    bool has_sliding_window_trimming() const {
+        const auto it = m_block_managers.find(CacheType::KV_CACHE);
+        return it != m_block_managers.end() && it->second->has_sliding_window_trimming();
+    }
+
     /**
      * @brief Whether the model requires per-layer KV block index inputs.
      *
@@ -1254,14 +1284,48 @@ private:
      * @brief Create a BlockManager for KV cache and register it with this orchestrator.
      */
     void register_kv_cache(std::unique_ptr<KVCacheManager> kv_manager,
-                           const SchedulerConfig& config) {
-        const bool per_layer_control = config.use_cache_eviction;
+                           const SchedulerConfig& config,
+                           const std::vector<size_t>& kv_sliding_windows = {},
+                           bool force_per_layer_block_indices = false) {
+        // Sliding-window KV trimming: each layer with a window keeps only the blocks that can still be attended to.
+        const bool swa_trim = !kv_sliding_windows.empty() && kv_sliding_windows.size() == kv_manager->get_num_layers() &&
+                              std::any_of(kv_sliding_windows.begin(), kv_sliding_windows.end(), [](size_t w) { return w > 0; });
+        if (swa_trim) {
+            OPENVINO_ASSERT(!config.enable_prefix_caching && !config.use_cache_eviction && !config.use_sparse_attention,
+                            "Sliding-window KV trimming requires prefix caching, cache eviction and sparse attention to be disabled");
+        }
+        const bool per_layer_control = config.use_cache_eviction || swa_trim || force_per_layer_block_indices;
         const size_t num_block_table_layers = per_layer_control ? kv_manager->get_num_layers() : 1;
+        std::vector<size_t> caps;
+        if (swa_trim) {
+            const size_t bs = kv_manager->get_block_size();
+            const size_t max_seqs = swa_trim_max_sequences();
+            const size_t chunk_blocks = (config.max_num_batched_tokens + bs - 1) / bs;
+            const size_t rollback_blocks = (SWA_TRIM_ROLLBACK_TOKENS + bs - 1) / bs;
+            caps.resize(kv_sliding_windows.size(), std::numeric_limits<size_t>::max());
+            for (size_t l = 0; l < kv_sliding_windows.size(); ++l) {
+                if (kv_sliding_windows[l] > 0) {
+                    const size_t window_blocks = (kv_sliding_windows[l] + bs - 1) / bs;
+                    // window + one chunk scheduled before the next trim + rollback margin + slack for partial blocks
+                    caps[l] = max_seqs * (window_blocks + chunk_blocks + rollback_blocks + 4);
+                }
+            }
+            kv_manager->set_layer_block_caps(caps);
+            GENAI_INFO("SWA KV trimming enabled: %zu sliding-window layers, max concurrent sequences %zu",
+                       static_cast<size_t>(std::count_if(kv_sliding_windows.begin(), kv_sliding_windows.end(),
+                                                         [](size_t w) { return w > 0; })),
+                       max_seqs);
+        }
         auto block_manager = std::make_unique<BlockManager>(
             config.num_kv_blocks,
             config.enable_prefix_caching,
             kv_manager->get_block_size(),
-            num_block_table_layers);
+            num_block_table_layers,
+            0,
+            false,
+            0,
+            caps,
+            swa_trim ? kv_sliding_windows : std::vector<size_t>{});
 
         register_cache_type(CacheType::KV_CACHE, std::move(kv_manager), std::move(block_manager),
                             per_layer_control);

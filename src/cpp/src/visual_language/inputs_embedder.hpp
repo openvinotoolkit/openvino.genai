@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "lazy_prompt_embeds.hpp"
 #include "lm_encoding.hpp"
 #include "openvino/genai/tokenizer.hpp"
 #include "openvino/genai/visual_language/pipeline.hpp"
@@ -68,6 +69,14 @@ public:
 
     // compute input embedding for prompt and multiple images
     ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {});
+
+    /// @brief For a text-only prompt, tokenizes it and returns a provider that embeds the tokens on demand,
+    ///        instead of materializing the whole [1, prompt_len, hidden_size] f32 tensor. `token_ids` receives the
+    ///        i64 ids [1, prompt_len]. Returns nullptr if the model does not support it; the caller then uses
+    ///        get_inputs_embeds().
+    std::shared_ptr<LazyPromptEmbeds> get_lazy_text_inputs_embeds(const std::string& prompt,
+                                                                  ov::Tensor& token_ids,
+                                                                  ov::genai::VLMPerfMetrics& metrics);
 
     ov::Tensor get_inputs_embeds(const std::string& prompt,
                                  const std::vector<ov::genai::EncodedImage>& images,
@@ -230,6 +239,12 @@ private:
         virtual void set_adapters(const std::optional<AdapterConfig>& adapters) {}
         virtual std::optional<std::string> get_lora_tensor_prefix() const { return std::nullopt; }
         virtual ov::Tensor get_inputs_embeds(const std::string& prompt, const std::vector<ov::genai::EncodedImage>& images, ov::genai::VLMPerfMetrics& metrics, bool recalculate_merged_embeddings = true, const std::vector<size_t>& image_sequence = {}) = 0;
+
+        virtual std::shared_ptr<LazyPromptEmbeds> get_lazy_text_inputs_embeds(const std::string& /*prompt*/,
+                                                                              ov::Tensor& /*token_ids*/,
+                                                                              ov::genai::VLMPerfMetrics& /*metrics*/) {
+            return nullptr;
+        }
 
         virtual ov::Tensor get_inputs_embeds(const std::string& prompt,
                                              const std::vector<ov::genai::EncodedImage>& images,

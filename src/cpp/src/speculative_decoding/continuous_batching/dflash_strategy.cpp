@@ -1,7 +1,9 @@
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 
+#include "lazy_prompt_embeds.hpp"
 #include "dflash_strategy.hpp"
+#include "continuous_batching/pipeline_impl.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -133,7 +135,16 @@ ContinuousBatchingPipeline::DFlashDecodingImpl::DFlashDecodingImpl(
     // The budget never limits a draft window, so the scheduler never splits a bidirectional block. A draft
     // step is still bounded by the target's previous step plus one block per request.
     draft_scheduler_config.num_linear_attention_blocks = 0;
-    draft_scheduler_config.max_num_batched_tokens = std::numeric_limits<size_t>::max();
+    // A draft step covers the target's previous step (<= main max_num_batched_tokens) plus one candidate block per
+    // request, so with sliding-window KV trimming (opt-in) a bounded budget with slack never limits a draft window
+    // and lets the draft's sliding-window layers be trimmed as well.
+    constexpr size_t kSwaTrimDraftBudgetSlack = 256;
+    if (is_swa_kv_trim_requested(main_scheduler_config)) {
+        draft_scheduler_config.max_num_batched_tokens =
+            main_scheduler_config.max_num_batched_tokens + kSwaTrimDraftBudgetSlack;
+    } else {
+        draft_scheduler_config.max_num_batched_tokens = std::numeric_limits<size_t>::max();
+    }
 
     m_tokenizer = main_model_desc.tokenizer;
     m_generation_config = main_model_desc.generation_config;
@@ -267,7 +278,11 @@ GenerationHandle ContinuousBatchingPipeline::DFlashDecodingImpl::add_request(
     std::lock_guard<std::mutex> lock(m_draft_generations_mutex);
     validate_request_config(sampling_params);
     const auto input_shape = input_ids.get_shape();
-    if (m_model_input_type == ModelInputType::EMBEDDINGS) {
+    if (m_model_input_type == ModelInputType::EMBEDDINGS && LazyPromptEmbedsRegistry::find(input_ids)) {
+        // Lazy prompt: the embeddings are produced chunk by chunk from the token ids [1, seq_len].
+        OPENVINO_ASSERT(input_shape.size() == 2 && input_shape[0] == 1 && input_shape[1] > 0,
+                        "DFlash expects lazy prompt token ids with shape [1, seq_len]; got ", input_shape);
+    } else if (m_model_input_type == ModelInputType::EMBEDDINGS) {
         OPENVINO_ASSERT(input_ids.get_element_type() == ov::element::f32 && input_shape.size() == 3 &&
                             input_shape[0] == 1 && input_shape[1] > 0,
                         "DFlash expects input embeddings with shape [1, rows, hidden]; got ", input_shape);

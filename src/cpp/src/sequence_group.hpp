@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <vector>
 #include <cassert>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include "openvino/genai/generation_handle.hpp"
 #include "openvino/genai/generation_config.hpp"
 #include "generation_stream.hpp"
+#include "lazy_prompt_embeds.hpp"
 #include "logger.hpp"
 #include "sampling/draft_proposal.hpp"
 
@@ -100,6 +102,7 @@ class Sequence {
     void truncate_prefix_hashes();
 
     static std::vector<int64_t> _reduce_embedding(const std::vector<float>& embedding);
+    static std::vector<int64_t> _reduce_embedding(const float* embedding, size_t size);
 
     explicit Sequence(const uint64_t id, const SequenceGroupType type, const size_t hidden_size) : m_grouped_id(id), m_type(type), m_hidden_size(hidden_size) {}
 
@@ -543,7 +546,18 @@ class SequenceGroup  : public std::enable_shared_from_this<SequenceGroup> {
     std::vector<Sequence::Ptr> m_sequences;
     ov::genai::GenerationConfig m_sampling_params;
     TokenIds m_prompt_ids;
-    std::vector<std::vector<float>> m_input_embeds;
+    // Prompt embeddings [prompt_len, hidden_size], f32, contiguous. Shares memory with the tensor produced by the
+    // embedder (no per-token heap copy).
+    ov::Tensor m_input_embeds;
+    size_t m_input_embeds_count = 0;
+    size_t m_input_embeds_hidden_size = 0;
+    // Lazy prompt embeddings: m_input_embeds stays empty, and only a window of `k_lazy_embeds_window` tokens
+    // is kept in m_lazy_cache (refilled on demand), so the whole-prompt f32 tensor is never held.
+    static constexpr size_t k_lazy_embeds_window = 1024;
+    std::shared_ptr<LazyPromptEmbeds> m_lazy_embeds;
+    mutable std::vector<float> m_lazy_cache;
+    mutable size_t m_lazy_cache_begin = 0;
+    mutable size_t m_lazy_cache_count = 0;
     std::optional<std::vector<int64_t>> m_token_type_ids;
 
     ov::Tensor m_deepstack_visual_embeds;
@@ -649,17 +663,31 @@ public:
         }
         OPENVINO_ASSERT(prompt_len > 0, "Prompt length cannot be 0");
 
-        if (input_ids.get_element_type() == ov::element::i64) {
+        auto lazy_embeds = LazyPromptEmbedsRegistry::find(input_ids);
+        if (input_ids.get_element_type() == ov::element::i64 && !lazy_embeds) {
             m_prompt_ids.resize(prompt_len);
             std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
             m_sequence_group_type = SequenceGroupType::TOKENS;
-        } else if (input_ids.get_element_type() == ov::element::f32) {
-            hidden_size = input_ids.get_shape()[2];
-            m_input_embeds.resize(prompt_len);
-            for (size_t i = 0; i < prompt_len; i++) {
-                m_input_embeds[i].resize(hidden_size);
-                std::copy_n(input_ids.data<const float>() + i * hidden_size, hidden_size, m_input_embeds[i].begin());
+        } else if (lazy_embeds || input_ids.get_element_type() == ov::element::f32) {
+            if (lazy_embeds) {
+                OPENVINO_ASSERT(lazy_embeds->num_tokens == prompt_len,
+                                "Lazy prompt embeddings cover ", lazy_embeds->num_tokens,
+                                " tokens, but the prompt has ", prompt_len);
+                hidden_size = lazy_embeds->hidden_size;
+                m_lazy_embeds = lazy_embeds;
+                m_prompt_ids.resize(prompt_len);
+                std::copy_n(input_ids.data<const int64_t>(), prompt_len, m_prompt_ids.begin());
+            } else {
+                hidden_size = input_ids.get_shape()[2];
+                if (input_ids.is_continuous()) {
+                    m_input_embeds = input_ids;  // shared ownership, no copy
+                } else {
+                    m_input_embeds = ov::Tensor(ov::element::f32, input_ids.get_shape());
+                    input_ids.copy_to(m_input_embeds);
+                }
             }
+            m_input_embeds_count = prompt_len;
+            m_input_embeds_hidden_size = hidden_size;
             if (prompt_ids.has_value()) {
                 const ov::Tensor& tokens = prompt_ids.value();
                 OPENVINO_ASSERT(tokens.get_element_type() == ov::element::i64);
@@ -742,7 +770,7 @@ public:
 
     size_t get_prompt_len() const {
         if (m_sequence_group_type == SequenceGroupType::EMBEDDINGS) {
-            return m_input_embeds.size();
+            return m_input_embeds_count;
         }
         else if (m_sequence_group_type == SequenceGroupType::TOKENS) {
             return m_prompt_ids.size();
@@ -1027,9 +1055,27 @@ public:
         return m_prompt_ids;
     }
 
-    const std::vector<std::vector<float>>& get_input_embeds() const {
+    size_t get_input_embeds_count() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
-        return m_input_embeds;
+        return m_input_embeds_count;
+    }
+
+    // Pointer to the embedding of prompt token `idx` (hidden_size floats).
+    const float* get_input_embed(size_t idx) const {
+        OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
+        OPENVINO_ASSERT(idx < m_input_embeds_count, "Prompt embedding index is out of range");
+        if (m_lazy_embeds) {
+            if (idx < m_lazy_cache_begin || idx >= m_lazy_cache_begin + m_lazy_cache_count) {
+                const size_t count = std::min(k_lazy_embeds_window, m_input_embeds_count - idx);
+                m_lazy_cache.resize(count * m_input_embeds_hidden_size);
+                m_lazy_embeds->fill(idx, count, m_lazy_cache.data());
+                m_lazy_cache_begin = idx;
+                m_lazy_cache_count = count;
+            }
+            // Valid until the next call that misses the window; callers copy the row immediately.
+            return m_lazy_cache.data() + (idx - m_lazy_cache_begin) * m_input_embeds_hidden_size;
+        }
+        return m_input_embeds.data<const float>() + idx * m_input_embeds_hidden_size;
     }
 
     std::optional<std::vector<int64_t>> get_token_type_ids() const {
@@ -1063,8 +1109,8 @@ public:
 
     size_t get_hidden_size() const {
         OPENVINO_ASSERT(m_sequence_group_type == SequenceGroupType::EMBEDDINGS);
-        OPENVINO_ASSERT(m_input_embeds.size() > 0, "Embeddings should be set to get hidden size.");
-        return m_input_embeds[0].size();
+        OPENVINO_ASSERT(m_input_embeds_count > 0, "Embeddings should be set to get hidden size.");
+        return m_input_embeds_hidden_size;
     }
 
     void append_prompt_log_prob(float log_prob) {

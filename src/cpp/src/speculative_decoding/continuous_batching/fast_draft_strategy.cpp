@@ -7,6 +7,7 @@
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "fast_draft_strategy.hpp"
+#include "continuous_batching/pipeline_impl.hpp"
 #include "continuous_batching/paged_attention_transformations.hpp"
 #include "utils.hpp"
 
@@ -78,14 +79,17 @@ ContinuousBatchingPipeline::SpeculativeDecodingImpl::init_speculative_models(con
     bool allow_adaptive_rkv = false;
     bool main_allow_qq_bias = main_model_desc.properties.count("query_to_query_bias") > 0 && main_model_desc.properties.at("query_to_query_bias").as<bool>();
 
-    ov::pass::SDPAToPagedAttention(main_model_desc.scheduler_config.use_cache_eviction,
+    // Sliding-window KV trimming (opt-in) needs per-layer block indices for the main model.
+    const bool main_per_layer_block_indices =
+        main_model_desc.scheduler_config.use_cache_eviction || is_swa_kv_trim_requested(main_model_desc.scheduler_config);
+    ov::pass::SDPAToPagedAttention(main_per_layer_block_indices,
                                    main_model_desc.scheduler_config.use_cache_eviction,
                                    allow_score_aggregation,
                                    allow_cache_rotation,
                                    allow_xattention,
                                    allow_adaptive_rkv,
                                    main_allow_qq_bias).run_on_model(main_model);
-    ov::pass::SDPAToPagedAttention(main_model_desc.scheduler_config.use_cache_eviction,
+    ov::pass::SDPAToPagedAttention(main_per_layer_block_indices,
                                    main_model_desc.scheduler_config.use_cache_eviction,
                                    allow_score_aggregation,
                                    allow_cache_rotation,
