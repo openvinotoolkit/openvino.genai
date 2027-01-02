@@ -219,7 +219,9 @@ def run_text_generation(
 
     # ===== Tokenization =====
     tok_encode_start = time.perf_counter()
-    input_data = tokenizer(input_text_list, return_tensors="pt")
+    # A chat template already adds the special tokens, such as BOS.
+    add_special_tokens = not args["apply_chat_template"]
+    input_data = tokenizer(input_text_list, add_special_tokens=add_special_tokens, return_tensors="pt")
     tok_encode_end = time.perf_counter()
     tok_encode_time = (tok_encode_end - tok_encode_start) * 1000
     input_data.pop("token_type_ids", None)
@@ -504,7 +506,8 @@ def run_text_generation_genai(
         input_text_list = apply_chat_template_genai(args, input_text, tokenizer)
 
     tokenization_start = time.perf_counter()
-    input_data = tokenizer.encode(input_text_list)
+    # A chat template already adds the special tokens, such as BOS.
+    input_data = tokenizer.encode(input_text_list, add_special_tokens=not args["apply_chat_template"])
     tokenization_end = time.perf_counter()
     tokenization_time = [(tokenization_end - tokenization_start) * 1000]
 
@@ -668,7 +671,8 @@ def run_text_generation_genai_with_stream(
     if args["apply_chat_template"]:
         input_text_list = apply_chat_template_genai(args, input_text, pipe_tokenizer)
     tok_encode_start = time.perf_counter()
-    input_data = pipe_tokenizer.encode(input_text_list)
+    # A chat template already adds the special tokens, such as BOS.
+    input_data = pipe_tokenizer.encode(input_text_list, add_special_tokens=not args["apply_chat_template"])
     tok_encode_end = time.perf_counter()
     input_token_size = input_data.input_ids.shape[1]
     tok_encode_time = (tok_encode_end - tok_encode_start) * 1000

@@ -224,7 +224,8 @@ class OptimumTextGenerationChatAdapter(ChatGenerationAdapter):
             self.chat_history, tokenize=False, add_generation_prompt=True
         )
         tok_encode_start = time.perf_counter()
-        tokenized_chat = self.tokenizer(templated_input_text, return_tensors="pt")
+        # The chat template already adds the special tokens, such as BOS.
+        tokenized_chat = self.tokenizer(templated_input_text, add_special_tokens=False, return_tensors="pt")
         tok_encode_end = time.perf_counter()
         tok_encode_time = (tok_encode_end - tok_encode_start) * 1000
         tokenized_chat.pop("token_type_ids", None)
